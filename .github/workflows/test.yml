@@ -10,13 +10,11 @@ permissions:
 jobs:
   test:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            go: '1.25.x'
           - os: ubuntu-latest
             go: stable
           - os: windows-latest
@@ -28,23 +26,26 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: ${{ matrix.go }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.x'
-      - name: Race tests
+      - name: Race tests (default)
         run: go test -race ./...
-      - name: Vet
+      - name: Race tests (sqlite)
+        run: go test -tags sqlite -race ./...
+      - name: Vet (default)
         run: go vet ./...
-      - name: Three-way benchmark harness unit tests
-        run: python -m unittest discover -s scripts -p 'test_*.py'
-      - name: Real-process resume integrity audit
-        if: matrix.os == 'ubuntu-latest' && matrix.go == 'stable'
+      - name: Vet (sqlite)
+        run: go vet -tags sqlite ./...
+
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Install UI dependencies
+        working-directory: ui
+        run: bun install --frozen-lockfile
+      - name: Typecheck & build Web UI
+        working-directory: ui
         run: |
-          go build -o "$RUNNER_TEMP/hydra-resume-audit" ./cmd/hydra
-          python scripts/audit_resume.py --hydra "$RUNNER_TEMP/hydra-resume-audit" --output "$RUNNER_TEMP/resume-audit.json"
-      - uses: actions/upload-artifact@v4
-        if: always() && matrix.os == 'ubuntu-latest' && matrix.go == 'stable'
-        with:
-          name: resume-integrity-audit
-          path: ${{ runner.temp }}/resume-audit.json
-          if-no-files-found: ignore
+          bunx tsc --noEmit
+          bun run build

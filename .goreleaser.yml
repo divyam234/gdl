@@ -1,16 +1,20 @@
 # .goreleaser.yml
 version: 2
 
-project_name: hydra
+project_name: gdl
 
 before:
   hooks:
     - go mod tidy
 
 builds:
-  - id: hydra
-    main: ./cmd/hydra
-    binary: hydra
+  - id: gdl
+    main: ./cmd/gdl
+    binary: gdl
+    tags:
+      - sqlite
+    flags:
+      - -trimpath
     ldflags:
       - -s -w -X main.Version={{.Version}}
     env:
@@ -24,7 +28,7 @@ builds:
       - arm64
 
 archives:
-  - format: tar.gz
+  - formats: [tar.gz]
     # this name template makes the OS and Arch compatible with the results of uname.
     name_template: >-
       {{ .ProjectName }}_
@@ -36,7 +40,7 @@ archives:
     # use zip for windows
     format_overrides:
       - goos: windows
-        format: zip
+        formats: [zip]
 
 checksum:
   name_template: 'checksums.txt'

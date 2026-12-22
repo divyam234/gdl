@@ -1,166 +1,934 @@
-package hydra
+package gdl
 
 import (
 	"context"
 	"errors"
-	"strconv"
+	"fmt"
+	"net/url"
+	"os"
+	"path"
+	"sort"
+	"strings"
 	"sync"
-	"sync/atomic"
-	"time"
 )
 
-// JobID identifies a queued download in Manager.
-type JobID string
+// Task represents a managed download in a Manager queue.
+type Task struct {
+	GID      string
+	Request  Request
+	Status   Status
+	Progress Progress
+	Result   *Result
+	Err      error
 
-// JobResult is returned by Manager.Wait/WaitAll.
-type JobResult struct {
-	ID     JobID
-	Result Result
-	Err    error
+	mu       sync.RWMutex
+	cancel   context.CancelFunc
+	done     chan struct{}
+	doneOnce sync.Once
 }
 
-type job struct {
-	id     JobID
-	req    Request
-	result *jobResult
+func (t *Task) closeDone() {
+	t.doneOnce.Do(func() { close(t.done) })
 }
 
-// Closing done publishes value to every waiter, including future Wait calls.
-type jobResult struct {
-	done  chan struct{}
-	value JobResult
+// Snapshot returns a thread-safe copy of the Task's current state.
+func (t *Task) Snapshot() TaskSnapshot {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return TaskSnapshot{
+		GID:              t.GID,
+		URIs:             append([]string(nil), t.Request.URIs...),
+		Dir:              t.Request.Dir,
+		Out:              t.Request.Out,
+		Category:         t.Request.Category,
+		Split:            t.Request.Split,
+		MaxConnPerServer: t.Request.MaxConnPerServer,
+		MinSplitSize:     t.Request.MinSplitSize,
+		RateLimit:        t.Request.RateLimit,
+		LowestSpeedLimit: t.Request.LowestSpeedLimit,
+		UserAgent:        t.Request.UserAgent,
+		Referer:          t.Request.Referer,
+		Status:           t.Status,
+		Progress:         t.Progress,
+		Result:           t.Result,
+		Err:              t.Err,
+	}
 }
 
-// Manager is a small production-oriented queue around Downloader. It is meant
-// for applications that need an importable safe engine rather than only a
-// one-shot function.
-type Manager struct {
-	downloader *Downloader
-	jobs       chan job
-	closed     chan struct{}
-	wg         sync.WaitGroup
-	mu         sync.Mutex
-	results    map[JobID]*jobResult
-	cancel     context.CancelFunc
-	closeOnce  sync.Once
-	ctx        context.Context
-}
-
-func NewManager(ctx context.Context, options Options) (*Manager, error) {
-	d, err := New(options)
-	if err != nil {
-		return nil, err
-	}
-	opts := d.opts
-	if opts.MaxConcurrentDownloads <= 0 {
-		opts.MaxConcurrentDownloads = 1
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	m := &Manager{
-		downloader: d,
-		jobs:       make(chan job),
-		closed:     make(chan struct{}),
-		results:    make(map[JobID]*jobResult),
-		cancel:     cancel,
-		ctx:        ctx,
-	}
-	for i := 0; i < opts.MaxConcurrentDownloads; i++ {
-		m.wg.Add(1)
-		go m.worker(ctx)
-	}
-	return m, nil
-}
-
-func (m *Manager) Enqueue(req Request) (JobID, error) {
-	if req.ID == "" {
-		req.ID = newJobID()
-	}
-	id := JobID(req.ID)
-	ch := &jobResult{done: make(chan struct{})}
-	m.mu.Lock()
-	if m.ctx.Err() != nil {
-		m.mu.Unlock()
-		return "", errors.New("manager is closed")
-	}
-	if _, exists := m.results[id]; exists {
-		m.mu.Unlock()
-		return "", errors.New("duplicate job id: " + string(id))
-	}
-	m.results[id] = ch
-	m.mu.Unlock()
-
-	j := job{id: id, req: req, result: ch}
+// Wait blocks until the task completes, fails, or is removed.
+func (t *Task) Wait(ctx context.Context) (*Result, error) {
 	select {
-	case <-m.ctx.Done():
-		m.mu.Lock()
-		delete(m.results, id)
-		m.mu.Unlock()
-		return "", errors.New("manager is closed")
-	case m.jobs <- j:
-		return id, nil
-	}
-}
-
-func (m *Manager) Wait(ctx context.Context, id JobID) (Result, error) {
-	m.mu.Lock()
-	ch := m.results[id]
-	m.mu.Unlock()
-	if ch == nil {
-		return Result{}, errors.New("unknown job id: " + string(id))
-	}
-	select {
-	case <-ch.done:
-		return ch.value.Result, ch.value.Err
 	case <-ctx.Done():
-		return Result{}, ctx.Err()
+		return nil, ctx.Err()
+	case <-t.done:
+		t.mu.RLock()
+		defer t.mu.RUnlock()
+		return t.Result, t.Err
 	}
 }
 
-func (m *Manager) WaitAll(ctx context.Context, ids ...JobID) []JobResult {
-	out := make([]JobResult, 0, len(ids))
-	for _, id := range ids {
-		res, err := m.Wait(ctx, id)
-		out = append(out, JobResult{ID: id, Result: res, Err: err})
+// TaskSnapshot is an immutable view of a Task.
+type TaskSnapshot struct {
+	GID              string
+	URIs             []string
+	Dir              string
+	Out              string
+	Category         string
+	Split            int
+	MaxConnPerServer int
+	MinSplitSize     int64
+	RateLimit        int64
+	LowestSpeedLimit int64
+	UserAgent        string
+	Referer          string
+	Status           Status
+	Progress         Progress
+	Result           *Result
+	Err              error
+}
+
+// Category groups downloads with an optional default save directory, color accent,
+// and file extensions used for automatic categorization.
+type Category struct {
+	Name       string   `json:"name"`
+	Dir        string   `json:"dir,omitempty"`
+	Color      string   `json:"color,omitempty"`
+	Extensions []string `json:"extensions,omitempty"`
+}
+
+// DefaultCategories returns the built-in IDM-style download categories and extensions.
+func DefaultCategories() []Category {
+	return []Category{
+		{
+			Name:       "Compressed",
+			Color:      "#f59e0b",
+			Extensions: []string{"zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "tgz", "tbz2", "lz4", "cab", "arj", "lzh"},
+		},
+		{
+			Name:       "Documents",
+			Color:      "#38bdf8",
+			Extensions: []string{"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "epub", "odt", "rtf"},
+		},
+		{
+			Name:       "Music",
+			Color:      "#a855f7",
+			Extensions: []string{"mp3", "flac", "wav", "aac", "ogg", "opus", "m4a", "wma", "alac"},
+		},
+		{
+			Name:       "Programs",
+			Color:      "#10b981",
+			Extensions: []string{"exe", "msi", "dmg", "pkg", "deb", "rpm", "appimage", "apk", "ipa", "iso", "img", "bin", "run", "sh", "flatpak", "snap"},
+		},
+		{
+			Name:       "Video",
+			Color:      "#f43f5e",
+			Extensions: []string{"mp4", "mkv", "avi", "mov", "webm", "flv", "wmv", "m4v", "ts", "m3u8"},
+		},
+	}
+}
+
+func normalizeExtensions(exts []string) []string {
+	if len(exts) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(exts))
+	out := make([]string, 0, len(exts))
+	for _, raw := range exts {
+		e := strings.ToLower(strings.TrimSpace(raw))
+		e = strings.TrimPrefix(e, "*")
+		e = strings.TrimPrefix(e, ".")
+		if e == "" {
+			continue
+		}
+		if _, ok := seen[e]; ok {
+			continue
+		}
+		seen[e] = struct{}{}
+		out = append(out, e)
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
 
-func (m *Manager) Close() error {
-	m.closeOnce.Do(func() {
-		close(m.closed)
-		m.cancel()
-		m.wg.Wait()
-		if m.downloader.opts.Transport == nil {
-			m.downloader.CloseIdleConnections()
-		}
-	})
-	return nil
+// TaskEdit describes mutable parameters for a paused, waiting, or stopped download.
+// Output filename (Out) and output path are intentionally excluded.
+type TaskEdit struct {
+	URIs             []string
+	Category         *string
+	Split            *int
+	MaxConnPerServer *int
+	MinSplitSize     *int64
+	RateLimit        *int64
+	LowestSpeedLimit *int64
+	UserAgent        *string
+	Referer          *string
 }
 
-func (m *Manager) worker(ctx context.Context) {
-	defer m.wg.Done()
-	for {
-		var j job
-		select {
-		case <-ctx.Done():
-			return
-		case j = <-m.jobs:
-		}
-		m.downloader.emitEvent(Event{Kind: EventQueued, ID: string(j.id), Time: time.Now()})
-		res, err := m.downloader.Download(ctx, j.req)
-		jr := JobResult{ID: j.id, Result: res, Err: err}
-		j.result.value = jr
-		close(j.result.done)
+// GlobalStat aggregates live statistics across all tasks in a Manager.
+type GlobalStat struct {
+	DownloadSpeed float64
+	NumActive     int
+	NumWaiting    int
+	NumStopped    int
+}
+
+// TaskRecord is a persistence-friendly snapshot of a managed download task.
+type TaskRecord struct {
+	GID              string
+	URIs             []string
+	Dir              string
+	Out              string
+	OutPath          string
+	Category         string
+	Status           Status
+	TotalBytes       int64
+	CompletedBytes   int64
+	ErrorMessage     string
+	Split            int
+	MaxConnPerServer int
+	MinSplitSize     int64
+	RateLimit        int64
+	LowestSpeedLimit int64
+	UserAgent        string
+	Referer          string
+	Resumed          bool
+}
+
+// Store is an optional persistence backend for Manager tasks and global options.
+// Implementations live in separate packages (e.g. SQLite behind the "sqlite" build tag)
+// so Go library consumers do not pull in database dependencies.
+type Store interface {
+	SaveTask(rec TaskRecord) error
+	DeleteTask(gid string) error
+	PurgeStopped() error
+	ListTasks() ([]TaskRecord, error)
+	GetOptions() (map[string]string, error)
+	SetOptions(opts map[string]string) error
+	ListCategories() ([]Category, error)
+	SaveCategory(cat Category) error
+	DeleteCategory(name string) error
+	Close() error
+}
+
+// Manager orchestrates a concurrent queue of downloads with pause/unpause/remove/session support.
+type Manager struct {
+	client *Client
+	sem    chan struct{}
+
+	mu      sync.RWMutex
+	tasks   map[string]*Task
+	order   []string
+	baseCtx context.Context
+	cancel  context.CancelFunc
+	wg           sync.WaitGroup
+	shutdownOnce sync.Once
+	store        Store
+	categories   map[string]Category
+}
+
+// NewManager creates a download queue manager backed by client.
+func NewManager(client *Client) *Manager {
+	ctx, cancel := context.WithCancel(context.Background())
+	maxConc := client.cfg.MaxConcurrent
+	if maxConc <= 0 {
+		maxConc = 5
+	}
+	cats := make(map[string]Category)
+	for _, c := range DefaultCategories() {
+		cats[c.Name] = c
+	}
+	return &Manager{
+		client:     client,
+		sem:        make(chan struct{}, maxConc),
+		tasks:      make(map[string]*Task),
+		categories: cats,
+		baseCtx:    ctx,
+		cancel:     cancel,
 	}
 }
 
-var jobSequence atomic.Uint64
+// Client returns the underlying Client.
+func (m *Manager) Client() *Client { return m.client }
 
-func newJobID() string {
-	// Clock timestamps alone collide under concurrent enqueue/download calls.
-	var buf [64]byte
-	id := time.Now().UTC().AppendFormat(buf[:0], "20060102T150405.000000000")
-	id = append(id, '-')
-	id = strconv.AppendUint(id, jobSequence.Add(1), 16)
-	return string(id)
+// SetStore attaches an optional persistence backend to the Manager.
+func (m *Manager) SetStore(s Store) {
+	m.mu.Lock()
+	m.store = s
+	m.mu.Unlock()
+}
+
+// Store returns the attached persistence backend, if any.
+func (m *Manager) Store() Store {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.store
+}
+
+// RestoreFromStore loads previously persisted tasks from the attached Store into memory.
+// Completed/errored/removed tasks are restored into history; interrupted active/waiting/paused
+// tasks are restored as paused with Continue=true so they can be safely resumed.
+func (m *Manager) RestoreFromStore() error {
+	s := m.Store()
+	if s == nil {
+		return nil
+	}
+	recs, err := s.ListTasks()
+	if err != nil {
+		return err
+	}
+	cats, err := s.ListCategories()
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.categories = make(map[string]Category, len(cats))
+	for _, c := range cats {
+		if c.Name != "" {
+			c.Extensions = normalizeExtensions(c.Extensions)
+			m.categories[c.Name] = c
+		}
+	}
+	for _, rec := range recs {
+		if rec.GID == "" {
+			continue
+		}
+		if _, exists := m.tasks[rec.GID]; exists {
+			continue
+		}
+		req := Request{
+			GID:              rec.GID,
+			URIs:             append([]string(nil), rec.URIs...),
+			Dir:              rec.Dir,
+			Out:              rec.Out,
+			Category:         rec.Category,
+			Split:            rec.Split,
+			MaxConnPerServer: rec.MaxConnPerServer,
+			MinSplitSize:     rec.MinSplitSize,
+			RateLimit:        rec.RateLimit,
+			LowestSpeedLimit: rec.LowestSpeedLimit,
+			UserAgent:        rec.UserAgent,
+			Referer:          rec.Referer,
+		}
+		st := rec.Status
+		isTerminal := st == StatusComplete || st == StatusError || st == StatusRemoved
+		if !isTerminal {
+			st = StatusPaused
+			cont := true
+			req.Continue = &cont
+			req.Paused = true
+		}
+		t := &Task{
+			GID:     rec.GID,
+			Request: req,
+			Status:  st,
+			Progress: Progress{
+				Filename:       rec.OutPath,
+				TotalBytes:     rec.TotalBytes,
+				CompletedBytes: rec.CompletedBytes,
+			},
+			done: make(chan struct{}),
+		}
+		if st == StatusComplete {
+			t.Result = &Result{
+				OutPath:    rec.OutPath,
+				TotalBytes: rec.TotalBytes,
+				Resumed:    rec.Resumed,
+			}
+		}
+		if rec.ErrorMessage != "" {
+			t.Err = errors.New(rec.ErrorMessage)
+		}
+		if isTerminal {
+			t.closeDone()
+		}
+		m.tasks[rec.GID] = t
+		m.order = append(m.order, rec.GID)
+	}
+	return nil
+}
+
+func (t *Task) toRecord() TaskRecord {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	outPath := t.Progress.Filename
+	total := t.Progress.TotalBytes
+	completed := t.Progress.CompletedBytes
+	resumed := false
+	if t.Result != nil {
+		if t.Result.OutPath != "" {
+			outPath = t.Result.OutPath
+		}
+		if t.Result.TotalBytes > 0 {
+			total = t.Result.TotalBytes
+		}
+		resumed = t.Result.Resumed
+	}
+	errMsg := ""
+	if t.Err != nil {
+		errMsg = t.Err.Error()
+	}
+	return TaskRecord{
+		GID:              t.GID,
+		URIs:             append([]string(nil), t.Request.URIs...),
+		Dir:              t.Request.Dir,
+		Out:              t.Request.Out,
+		OutPath:          outPath,
+		Category:         t.Request.Category,
+		Status:           t.Status,
+		TotalBytes:       total,
+		CompletedBytes:   completed,
+		ErrorMessage:     errMsg,
+		Split:            t.Request.Split,
+		MaxConnPerServer: t.Request.MaxConnPerServer,
+		MinSplitSize:     t.Request.MinSplitSize,
+		RateLimit:        t.Request.RateLimit,
+		LowestSpeedLimit: t.Request.LowestSpeedLimit,
+		UserAgent:        t.Request.UserAgent,
+		Referer:          t.Request.Referer,
+		Resumed:          resumed,
+	}
+}
+
+func (m *Manager) persistTask(t *Task) {
+	if s := m.Store(); s != nil && t != nil {
+		_ = s.SaveTask(t.toRecord())
+	}
+}
+
+// Add enqueues a new download task and starts it as soon as a concurrency slot is available.
+func (m *Manager) Add(req Request) (*Task, error) {
+	if len(req.URIs) == 0 {
+		return nil, fmt.Errorf("gdl: no URIs provided")
+	}
+	gid := req.GID
+	if gid == "" {
+		gid = newGID()
+	}
+	if req.Category == "" {
+		req.Category = m.matchCategory(req)
+	}
+	if req.Category != "" && req.Dir == "" {
+		m.mu.RLock()
+		if cat, ok := m.categories[req.Category]; ok && cat.Dir != "" {
+			req.Dir = cat.Dir
+		}
+		m.mu.RUnlock()
+	}
+	initStatus := StatusWaiting
+	if req.Paused {
+		initStatus = StatusPaused
+	}
+	task := &Task{
+		GID:     gid,
+		Request: req,
+		Status:  initStatus,
+		done:    make(chan struct{}),
+	}
+
+	m.mu.Lock()
+	m.tasks[gid] = task
+	m.order = append(m.order, gid)
+	m.mu.Unlock()
+	m.persistTask(task)
+
+	if !req.Paused {
+		m.startTask(task)
+	}
+	return task, nil
+}
+
+// AddURL is a convenience helper to enqueue a single URL with functional options.
+func (m *Manager) AddURL(rawURL string, opts ...Option) (*Task, error) {
+	req := Request{URIs: []string{rawURL}}
+	for _, opt := range opts {
+		opt(&req)
+	}
+	return m.Add(req)
+}
+
+func (m *Manager) startTask(task *Task) {
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+
+		// Acquire concurrency slot.
+		select {
+		case <-m.baseCtx.Done():
+			task.mu.Lock()
+			if task.Status == StatusWaiting {
+				task.Status = StatusPaused
+				task.Err = nil
+				task.closeDone()
+			}
+			task.mu.Unlock()
+			m.persistTask(task)
+			return
+		case m.sem <- struct{}{}:
+		}
+		defer func() { <-m.sem }()
+
+		task.mu.Lock()
+		if task.Status == StatusPaused || task.Status == StatusRemoved {
+			task.mu.Unlock()
+			return
+		}
+		tctx, tcancel := context.WithCancel(m.baseCtx)
+		task.cancel = tcancel
+		task.Status = StatusActive
+		req := task.Request
+		task.mu.Unlock()
+		m.persistTask(task)
+
+		userOnProgress := req.OnProgress
+		req.OnProgress = func(p Progress) {
+			task.mu.Lock()
+			task.Progress = p
+			task.mu.Unlock()
+			if userOnProgress != nil {
+				userOnProgress(p)
+			}
+			if m.client.cfg.Hooks.OnProgress != nil {
+				m.client.cfg.Hooks.OnProgress(task.GID, p)
+			}
+		}
+
+		if m.client.cfg.Hooks.OnStart != nil {
+			m.client.cfg.Hooks.OnStart(task.GID, &req)
+		}
+
+		res, err := m.client.Do(tctx, req)
+		tcancel()
+
+		task.mu.Lock()
+		if task.Status == StatusPaused {
+			// Paused intentionally; leave task.done open so Unpause can resume it!
+			task.mu.Unlock()
+			m.persistTask(task)
+			if m.client.cfg.Hooks.OnPause != nil {
+				m.client.cfg.Hooks.OnPause(task.GID)
+			}
+			return
+		}
+		if task.Status == StatusRemoved {
+			task.Err = context.Canceled
+			task.closeDone()
+			task.mu.Unlock()
+			m.persistTask(task)
+			if m.client.cfg.Hooks.OnStop != nil {
+				m.client.cfg.Hooks.OnStop(task.GID)
+			}
+			return
+		}
+		if err != nil {
+			if m.baseCtx.Err() != nil {
+				// Graceful manager shutdown: checkpoint progress as paused so it resumes cleanly on restart.
+				task.Status = StatusPaused
+				task.Err = nil
+				task.closeDone()
+				task.mu.Unlock()
+				m.persistTask(task)
+				return
+			}
+			task.Status = StatusError
+			task.Err = err
+			task.closeDone()
+			task.mu.Unlock()
+			m.persistTask(task)
+			if m.client.cfg.Hooks.OnError != nil {
+				m.client.cfg.Hooks.OnError(task.GID, err)
+			}
+			return
+		}
+		task.Status = StatusComplete
+		task.Result = res
+		task.Progress.CompletedBytes = res.TotalBytes
+		task.Progress.TotalBytes = res.TotalBytes
+		task.closeDone()
+		task.mu.Unlock()
+		m.persistTask(task)
+
+		if m.client.cfg.Hooks.OnComplete != nil {
+			m.client.cfg.Hooks.OnComplete(task.GID, res)
+		}
+	}()
+}
+
+// Pause pauses an active or waiting task (checkpointing progress for resume).
+func (m *Manager) Pause(gid string) error {
+	m.mu.RLock()
+	task, ok := m.tasks[gid]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("GID %s not found", gid)
+	}
+	task.mu.Lock()
+	if task.Status == StatusActive || task.Status == StatusWaiting {
+		task.Status = StatusPaused
+		if task.cancel != nil {
+			task.cancel()
+		}
+	}
+	task.mu.Unlock()
+	m.persistTask(task)
+	return nil
+}
+
+// Unpause resumes a paused task with Continue=true.
+func (m *Manager) Unpause(gid string) error {
+	m.mu.RLock()
+	task, ok := m.tasks[gid]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("GID %s not found", gid)
+	}
+	task.mu.Lock()
+	if task.Status != StatusPaused && task.Status != StatusError && task.Status != StatusRemoved {
+		task.mu.Unlock()
+		return nil
+	}
+	if task.Status == StatusError || task.Status == StatusRemoved {
+		task.Err = nil
+		task.done = make(chan struct{})
+		task.doneOnce = sync.Once{}
+	}
+	cont := true
+	task.Request.Continue = &cont
+	task.Status = StatusWaiting
+	task.mu.Unlock()
+	m.startTask(task)
+	return nil
+}
+
+// Remove cancels and marks a task as removed.
+func (m *Manager) Remove(gid string) error {
+	m.mu.RLock()
+	task, ok := m.tasks[gid]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("GID %s not found", gid)
+	}
+	task.mu.Lock()
+	prev := task.Status
+	task.Status = StatusRemoved
+	if task.cancel != nil {
+		task.cancel()
+	}
+	if prev == StatusPaused {
+		task.Err = context.Canceled
+		task.closeDone()
+	}
+	task.mu.Unlock()
+	m.persistTask(task)
+	return nil
+}
+
+// Get returns a snapshot of a task by GID.
+func (m *Manager) Get(gid string) (TaskSnapshot, bool) {
+	m.mu.RLock()
+	task, ok := m.tasks[gid]
+	m.mu.RUnlock()
+	if !ok {
+		return TaskSnapshot{}, false
+	}
+	return task.Snapshot(), true
+}
+
+// ListByStatus returns snapshots of tasks matching any of the provided statuses.
+func (m *Manager) ListByStatus(statuses ...Status) []TaskSnapshot {
+	want := make(map[Status]bool, len(statuses))
+	for _, s := range statuses {
+		want[s] = true
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []TaskSnapshot
+	for _, gid := range m.order {
+		snap := m.tasks[gid].Snapshot()
+		if len(want) == 0 || want[snap.Status] {
+			out = append(out, snap)
+		}
+	}
+	return out
+}
+
+// PurgeStopped removes completed/errored/removed tasks from memory.
+func (m *Manager) PurgeStopped() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	kept := m.order[:0]
+	for _, gid := range m.order {
+		t := m.tasks[gid]
+		t.mu.RLock()
+		st := t.Status
+		t.mu.RUnlock()
+		if st == StatusComplete || st == StatusError || st == StatusRemoved {
+			delete(m.tasks, gid)
+		} else {
+			kept = append(kept, gid)
+		}
+	}
+	m.order = kept
+	if m.store != nil {
+		_ = m.store.PurgeStopped()
+	}
+}
+
+// PauseAll pauses all active or waiting tasks.
+func (m *Manager) PauseAll() {
+	m.mu.RLock()
+	gids := append([]string(nil), m.order...)
+	m.mu.RUnlock()
+	for _, gid := range gids {
+		_ = m.Pause(gid)
+	}
+}
+
+// UnpauseAll resumes all paused tasks.
+func (m *Manager) UnpauseAll() {
+	m.mu.RLock()
+	gids := append([]string(nil), m.order...)
+	m.mu.RUnlock()
+	for _, gid := range gids {
+		_ = m.Unpause(gid)
+	}
+}
+
+// RemoveResult removes a single completed/errored/removed task from memory.
+func (m *Manager) RemoveResult(gid string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.tasks[gid]
+	if !ok {
+		return fmt.Errorf("GID %s not found", gid)
+	}
+	t.mu.RLock()
+	st := t.Status
+	t.mu.RUnlock()
+	if st != StatusComplete && st != StatusError && st != StatusRemoved {
+		return fmt.Errorf("GID %s is not stopped", gid)
+	}
+	delete(m.tasks, gid)
+	kept := m.order[:0]
+	for _, id := range m.order {
+		if id != gid {
+			kept = append(kept, id)
+		}
+	}
+	m.order = kept
+	if m.store != nil {
+		_ = m.store.DeleteTask(gid)
+	}
+	return nil
+}
+
+// UpdateTaskOption updates mutable per-download options (e.g. max-download-limit, out, dir).
+func (m *Manager) UpdateTaskOption(gid string, fn func(*Request)) error {
+	m.mu.RLock()
+	task, ok := m.tasks[gid]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("GID %s not found", gid)
+	}
+	task.mu.Lock()
+	fn(&task.Request)
+	task.mu.Unlock()
+	m.persistTask(task)
+	return nil
+}
+
+// EditTask updates editable parameters on a paused, waiting, errored, or removed download.
+// Active and completed downloads cannot be edited, and output filename (Out) is immutable.
+func (m *Manager) EditTask(gid string, edit TaskEdit) error {
+	m.mu.RLock()
+	task, ok := m.tasks[gid]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("GID %s not found", gid)
+	}
+	task.mu.Lock()
+	switch task.Status {
+	case StatusActive:
+		task.mu.Unlock()
+		return fmt.Errorf("cannot edit active download; pause it first")
+	case StatusComplete:
+		task.mu.Unlock()
+		return fmt.Errorf("cannot edit completed download")
+	}
+	if edit.URIs != nil {
+		cleaned := make([]string, 0, len(edit.URIs))
+		for _, u := range edit.URIs {
+			if u = strings.TrimSpace(u); u != "" {
+				cleaned = append(cleaned, u)
+			}
+		}
+		if len(cleaned) == 0 {
+			task.mu.Unlock()
+			return fmt.Errorf("at least one URI is required")
+		}
+		task.Request.URIs = cleaned
+	}
+	if edit.Category != nil {
+		task.Request.Category = strings.TrimSpace(*edit.Category)
+	}
+	if edit.Split != nil {
+		task.Request.Split = *edit.Split
+	}
+	if edit.MaxConnPerServer != nil {
+		task.Request.MaxConnPerServer = *edit.MaxConnPerServer
+	}
+	if edit.MinSplitSize != nil {
+		task.Request.MinSplitSize = *edit.MinSplitSize
+	}
+	if edit.RateLimit != nil {
+		task.Request.RateLimit = *edit.RateLimit
+	}
+	if edit.LowestSpeedLimit != nil {
+		task.Request.LowestSpeedLimit = *edit.LowestSpeedLimit
+	}
+	if edit.UserAgent != nil {
+		task.Request.UserAgent = *edit.UserAgent
+	}
+	if edit.Referer != nil {
+		task.Request.Referer = *edit.Referer
+	}
+	task.mu.Unlock()
+	m.persistTask(task)
+	return nil
+}
+
+// ListCategories returns all configured download categories sorted by name.
+func (m *Manager) ListCategories() []Category {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]Category, 0, len(m.categories))
+	for _, c := range m.categories {
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+	})
+	return out
+}
+
+// matchCategory auto-detects a category from req.Out or the first URI's filename extension.
+func (m *Manager) matchCategory(req Request) string {
+	filename := strings.TrimSpace(req.Out)
+	if filename == "" && len(req.URIs) > 0 {
+		if u, err := url.Parse(req.URIs[0]); err == nil && u.Path != "" {
+			filename = path.Base(u.Path)
+		}
+	}
+	ext := strings.ToLower(strings.TrimPrefix(path.Ext(filename), "."))
+	if ext == "" {
+		return ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	names := make([]string, 0, len(m.categories))
+	for name := range m.categories {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		cat := m.categories[name]
+		for _, ce := range cat.Extensions {
+			if ce == ext {
+				return cat.Name
+			}
+		}
+	}
+	return ""
+}
+
+// SaveCategory creates or updates a download category in memory and in the attached Store.
+func (m *Manager) SaveCategory(cat Category) error {
+	cat.Name = strings.TrimSpace(cat.Name)
+	cat.Dir = strings.TrimSpace(cat.Dir)
+	cat.Color = strings.TrimSpace(cat.Color)
+	cat.Extensions = normalizeExtensions(cat.Extensions)
+	if cat.Name == "" {
+		return fmt.Errorf("category name is required")
+	}
+	m.mu.Lock()
+	m.categories[cat.Name] = cat
+	st := m.store
+	m.mu.Unlock()
+	if st != nil {
+		return st.SaveCategory(cat)
+	}
+	return nil
+}
+
+// DeleteCategory removes a download category by name from memory and the attached Store.
+func (m *Manager) DeleteCategory(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("category name is required")
+	}
+	m.mu.Lock()
+	delete(m.categories, name)
+	st := m.store
+	m.mu.Unlock()
+	if st != nil {
+		return st.DeleteCategory(name)
+	}
+	return nil
+}
+
+// GlobalStat returns aggregate speed and task counts.
+func (m *Manager) GlobalStat() GlobalStat {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var gs GlobalStat
+	for _, gid := range m.order {
+		snap := m.tasks[gid].Snapshot()
+		switch snap.Status {
+		case StatusActive:
+			gs.NumActive++
+			gs.DownloadSpeed += snap.Progress.Speed
+		case StatusWaiting, StatusPaused:
+			gs.NumWaiting++
+		default:
+			gs.NumStopped++
+		}
+	}
+	return gs
+}
+
+// WaitAll blocks until all currently enqueued tasks finish.
+func (m *Manager) WaitAll() {
+	m.wg.Wait()
+}
+
+// SaveSession writes unfinished (waiting/active/paused/error) downloads in aria2c -i input format.
+func (m *Manager) SaveSession(path string) error {
+	if path == "" {
+		return nil
+	}
+	snaps := m.ListByStatus(StatusWaiting, StatusActive, StatusPaused, StatusError)
+	var sb strings.Builder
+	for _, s := range snaps {
+		sb.WriteString(strings.Join(s.URIs, "\t"))
+		sb.WriteByte('\n')
+		if s.Dir != "" {
+			fmt.Fprintf(&sb, "  dir=%s\n", s.Dir)
+		}
+		if s.Out != "" {
+			fmt.Fprintf(&sb, "  out=%s\n", s.Out)
+		}
+	}
+	return os.WriteFile(path, []byte(sb.String()), 0o644)
+}
+
+// Shutdown cancels all active tasks and waits for workers to checkpoint and exit.
+// It is safe to call more than once.
+func (m *Manager) Shutdown() {
+	m.shutdownOnce.Do(func() {
+		m.cancel()
+		m.wg.Wait()
+		m.client.Close()
+	})
 }

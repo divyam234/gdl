@@ -1,0 +1,1001 @@
+package rpc
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/divyam234/gdl"
+	"github.com/divyam234/gdl/checksum"
+	"github.com/divyam234/gdl/compat"
+	"github.com/divyam234/gdl/protocol"
+)
+
+// Server implements an embeddable aria2c-compatible JSON-RPC 2.0 server over HTTP and WebSocket.
+type Server struct {
+	mgr             *gdl.Manager
+	secret          string
+	user            string
+	password        string
+	allowOriginAll  bool
+	maxReqSize      int64
+	saveSessionPath string
+	sessionID       string
+	onShutdown      func()
+	uiHandler       http.Handler
+
+	wsMu    sync.Mutex
+	wsConns map[net.Conn]struct{}
+}
+
+// Options configures the RPC Server.
+type Options struct {
+	Secret          string
+	User            string
+	Password        string
+	AllowOriginAll  bool
+	MaxRequestSize  int64
+	SaveSessionPath string
+	OnShutdown      func()
+	UIHandler       http.Handler
+}
+
+// NewServer creates a new aria2c-compatible JSON-RPC 2.0 server backed by mgr.
+func NewServer(mgr *gdl.Manager, opts Options) *Server {
+	maxReq := opts.MaxRequestSize
+	if maxReq <= 0 {
+		maxReq = 2 << 20
+	}
+	return &Server{
+		mgr:             mgr,
+		secret:          opts.Secret,
+		user:            opts.User,
+		password:        opts.Password,
+		allowOriginAll:  opts.AllowOriginAll,
+		maxReqSize:      maxReq,
+		saveSessionPath: opts.SaveSessionPath,
+		sessionID:       "gdl-session-1",
+		onShutdown:      opts.OnShutdown,
+		uiHandler:       opts.UIHandler,
+		wsConns:         make(map[net.Conn]struct{}),
+	}
+}
+
+type rpcRequest struct {
+	JSONRPC string            `json:"jsonrpc"`
+	ID      any               `json:"id"`
+	Method  string            `json:"method"`
+	Params  []json.RawMessage `json:"params"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type rpcResponse struct {
+	JSONRPC string    `json:"jsonrpc"`
+	ID      any       `json:"id"`
+	Result  any       `json:"result,omitempty"`
+	Error   *rpcError `json:"error,omitempty"`
+}
+
+// ServeHTTP handles both HTTP POST /jsonrpc and WebSocket Upgrade /jsonrpc.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.allowOriginAll {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+	}
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	if s.secret == "" && s.user != "" {
+		u, p, ok := r.BasicAuth()
+		if !ok || u != s.user || p != s.password {
+			w.Header().Set("WWW-Authenticate", `Basic realm="gdl-rpc"`)
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+	}
+
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		s.handleWebSocket(w, r)
+		return
+	}
+
+	var body []byte
+	var err error
+	if r.Method == http.MethodGet {
+		// aria2c supports GET /jsonrpc?method=...&params=<base64>&id=...
+		q := r.URL.Query()
+		method := q.Get("method")
+		id := q.Get("id")
+		var params []json.RawMessage
+		if rawP := q.Get("params"); rawP != "" {
+			if decoded, derr := base64.StdEncoding.DecodeString(rawP); derr == nil {
+				_ = json.Unmarshal(decoded, &params)
+			}
+		}
+		resp := s.dispatch(rpcRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+		return
+	}
+
+	body, err = io.ReadAll(io.LimitReader(r.Body, s.maxReqSize))
+	if err != nil {
+		http.Error(w, "failed to read body", http.StatusBadRequest)
+		return
+	}
+	respBytes := s.processPayload(body)
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(respBytes)
+}
+
+func (s *Server) processPayload(body []byte) []byte {
+	trimmed := strings.TrimSpace(string(body))
+	if strings.HasPrefix(trimmed, "[") {
+		var batch []rpcRequest
+		if err := json.Unmarshal(body, &batch); err != nil {
+			b, _ := json.Marshal(rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "Parse error"}})
+			return b
+		}
+		resps := make([]rpcResponse, len(batch))
+		for i, req := range batch {
+			resps[i] = s.dispatch(req)
+		}
+		b, _ := json.Marshal(resps)
+		return b
+	}
+
+	var req rpcRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		b, _ := json.Marshal(rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "Parse error"}})
+		return b
+	}
+	resp := s.dispatch(req)
+	b, _ := json.Marshal(resp)
+	return b
+}
+
+func (s *Server) dispatch(req rpcRequest) rpcResponse {
+	params := req.Params
+	if s.secret != "" && req.Method != "system.multicall" && req.Method != "system.listMethods" && req.Method != "system.listNotifications" {
+		if len(params) == 0 {
+			return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: 1, Message: "Unauthorized"}}
+		}
+		var tok string
+		if err := json.Unmarshal(params[0], &tok); err != nil || tok != "token:"+s.secret {
+			return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: 1, Message: "Unauthorized"}}
+		}
+		params = params[1:]
+	}
+
+	var result any
+	var err error
+
+	switch req.Method {
+	case "aria2.addUri":
+		result, err = s.methodAddURI(params)
+	case "aria2.remove", "aria2.forceRemove":
+		result, err = s.methodSingleGID(params, s.mgr.Remove)
+	case "aria2.pause", "aria2.forcePause":
+		result, err = s.methodSingleGID(params, s.mgr.Pause)
+	case "aria2.unpause":
+		result, err = s.methodSingleGID(params, s.mgr.Unpause)
+	case "aria2.tellStatus":
+		result, err = s.methodTellStatus(params)
+	case "aria2.tellActive":
+		result = formatTasks(s.mgr.ListByStatus(gdl.StatusActive))
+	case "aria2.tellWaiting":
+		result = formatTasks(s.mgr.ListByStatus(gdl.StatusWaiting, gdl.StatusPaused))
+	case "aria2.tellStopped":
+		result = formatTasks(s.mgr.ListByStatus(gdl.StatusComplete, gdl.StatusError, gdl.StatusRemoved))
+	case "aria2.getGlobalStat":
+		gs := s.mgr.GlobalStat()
+		result = map[string]string{
+			"downloadSpeed": strconv.FormatInt(int64(gs.DownloadSpeed), 10),
+			"uploadSpeed":   "0",
+			"numActive":     strconv.Itoa(gs.NumActive),
+			"numWaiting":    strconv.Itoa(gs.NumWaiting),
+			"numStopped":    strconv.Itoa(gs.NumStopped),
+		}
+	case "aria2.changeGlobalOption":
+		result, err = s.methodChangeGlobalOption(params)
+	case "aria2.purgeDownloadResult":
+		s.mgr.PurgeStopped()
+		result = "OK"
+	case "aria2.getVersion":
+		result = map[string]any{
+			"version":         "1.37.0-gdl",
+			"enabledFeatures": []string{"Async DNS", "GZip", "HTTPS", "Message Digest", "Metalink", "SFTP", "JSON-RPC"},
+		}
+	case "aria2.shutdown", "aria2.forceShutdown":
+		result = "OK"
+		if s.onShutdown != nil {
+			go s.onShutdown()
+		}
+	case "aria2.addMetalink":
+		result, err = s.methodAddMetalink(params)
+	case "aria2.pauseAll", "aria2.forcePauseAll":
+		s.mgr.PauseAll()
+		result = "OK"
+	case "aria2.unpauseAll":
+		s.mgr.UnpauseAll()
+		result = "OK"
+	case "aria2.getUris":
+		result, err = s.methodGetUris(params)
+	case "aria2.getFiles":
+		result, err = s.methodGetFiles(params)
+	case "aria2.getOption":
+		result, err = s.methodGetOption(params)
+	case "aria2.changeOption":
+		result, err = s.methodChangeOption(params)
+	case "aria2.getGlobalOption":
+		result = s.methodGetGlobalOption()
+	case "aria2.removeDownloadResult":
+		result, err = s.methodRemoveDownloadResult(params)
+	case "aria2.getSessionInfo":
+		result = map[string]string{"sessionId": s.sessionID}
+	case "aria2.saveSession":
+		if s.mgr.Store() == nil && s.saveSessionPath != "" {
+			err = s.mgr.SaveSession(s.saveSessionPath)
+		}
+		result = "OK"
+	case "system.listMethods":
+		result = []string{
+			"aria2.addUri", "aria2.addMetalink",
+			"aria2.remove", "aria2.forceRemove",
+			"aria2.pause", "aria2.forcePause", "aria2.pauseAll", "aria2.forcePauseAll",
+			"aria2.unpause", "aria2.unpauseAll",
+			"aria2.tellStatus", "aria2.getUris", "aria2.getFiles",
+			"aria2.tellActive", "aria2.tellWaiting", "aria2.tellStopped",
+			"aria2.getOption", "aria2.changeOption",
+			"aria2.getGlobalOption", "aria2.changeGlobalOption",
+			"aria2.getGlobalStat",
+			"aria2.purgeDownloadResult", "aria2.removeDownloadResult",
+			"aria2.getVersion", "aria2.getSessionInfo", "aria2.saveSession",
+			"aria2.shutdown", "aria2.forceShutdown",
+			"system.multicall", "system.listMethods", "system.listNotifications",
+			"gdl.getTelemetry", "gdl.tellTaskDetail", "gdl.exportConfig",
+			"gdl.listCategories", "gdl.saveCategory", "gdl.deleteCategory", "gdl.editTask",
+		}
+	case "system.listNotifications":
+		result = []string{
+			"aria2.onDownloadStart", "aria2.onDownloadPause", "aria2.onDownloadStop",
+			"aria2.onDownloadComplete", "aria2.onDownloadError",
+		}
+	case "system.multicall":
+		result, err = s.methodMulticall(params)
+	case "gdl.getTelemetry":
+		result = s.methodGetTelemetry()
+	case "gdl.tellTaskDetail":
+		result, err = s.methodTellTaskDetail(params)
+	case "gdl.exportConfig":
+		result = s.methodExportConfig()
+	case "gdl.listCategories":
+		result = s.mgr.ListCategories()
+	case "gdl.saveCategory":
+		result, err = s.methodSaveCategory(params)
+	case "gdl.deleteCategory":
+		result, err = s.methodDeleteCategory(params)
+	case "gdl.editTask":
+		result, err = s.methodEditTask(params)
+	default:
+		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "Method not found: " + req.Method}}
+	}
+
+	if err != nil {
+		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: 1, Message: err.Error()}}
+	}
+	return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: result}
+}
+
+func (s *Server) methodAddURI(params []json.RawMessage) (string, error) {
+	if len(params) == 0 {
+		return "", fmt.Errorf("missing uris parameter")
+	}
+	var uris []string
+	if err := json.Unmarshal(params[0], &uris); err != nil {
+		return "", fmt.Errorf("invalid uris parameter: %w", err)
+	}
+	req := gdl.Request{URIs: uris}
+	if len(params) >= 2 {
+		var opts map[string]any
+		if err := json.Unmarshal(params[1], &opts); err == nil {
+			for k, rawVal := range opts {
+				v := fmt.Sprint(rawVal)
+				switch k {
+				case "dir":
+					req.Dir = v
+				case "out":
+					req.Out = v
+				case "split":
+					req.Split, _ = strconv.Atoi(v)
+				case "max-connection-per-server":
+					req.MaxConnPerServer, _ = strconv.Atoi(v)
+				case "min-split-size":
+					req.MinSplitSize, _ = compat.ParseSize(v)
+				case "checksum":
+					if cs, err := checksum.Parse(v); err == nil {
+						req.Checksum = cs
+					}
+				case "max-download-limit":
+					req.RateLimit, _ = compat.ParseSize(v)
+				case "user-agent":
+					req.UserAgent = v
+				case "referer":
+					req.Referer = v
+				case "category":
+					req.Category = strings.TrimSpace(v)
+				case "lowest-speed-limit":
+					req.LowestSpeedLimit, _ = compat.ParseSize(v)
+				case "pause":
+					if b, err := strconv.ParseBool(v); err == nil {
+						req.Paused = b
+					}
+				}
+			}
+		}
+	}
+	task, err := s.mgr.Add(req)
+	if err != nil {
+		return "", err
+	}
+	return task.GID, nil
+}
+
+func (s *Server) methodSingleGID(params []json.RawMessage, fn func(string) error) (string, error) {
+	if len(params) == 0 {
+		return "", fmt.Errorf("missing GID")
+	}
+	var gid string
+	if err := json.Unmarshal(params[0], &gid); err != nil {
+		return "", err
+	}
+	if err := fn(gid); err != nil {
+		return "", err
+	}
+	return gid, nil
+}
+
+func (s *Server) methodTellStatus(params []json.RawMessage) (map[string]any, error) {
+	if len(params) == 0 {
+		return nil, fmt.Errorf("missing GID")
+	}
+	var gid string
+	if err := json.Unmarshal(params[0], &gid); err != nil {
+		return nil, err
+	}
+	snap, ok := s.mgr.Get(gid)
+	if !ok {
+		return nil, fmt.Errorf("GID %s is not found", gid)
+	}
+	return formatTask(snap), nil
+}
+
+// ApplyGlobalOptions applies aria2-style global option key/value pairs onto a gdl.Config.
+func ApplyGlobalOptions(cfg *gdl.Config, opts map[string]string) {
+	for k, v := range opts {
+		switch k {
+		case "dir":
+			if v != "" {
+				cfg.Dir = v
+			}
+		case "max-concurrent-downloads":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.MaxConcurrent = n
+			}
+		case "max-connection-per-server":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.MaxConnPerServer = n
+			}
+		case "split":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Split = n
+			}
+		case "min-split-size":
+			if n, err := compat.ParseSize(v); err == nil && n > 0 {
+				cfg.MinSplitSize = n
+			}
+		case "max-overall-download-limit":
+			if n, err := compat.ParseSize(v); err == nil && n >= 0 {
+				cfg.GlobalRateLimit = n
+			}
+		case "file-allocation":
+			if v != "" {
+				cfg.FileAllocation = v
+			}
+		case "continue":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.Continue = b
+			}
+		case "allow-overwrite":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.AllowOverwrite = b
+			}
+		case "auto-file-renaming":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.AutoFileRename = b
+			}
+		case "user-agent":
+			cfg.UserAgent = v
+		}
+	}
+}
+
+func (s *Server) methodChangeGlobalOption(params []json.RawMessage) (string, error) {
+	if len(params) == 0 {
+		return "", fmt.Errorf("missing options")
+	}
+	var opts map[string]string
+	if err := json.Unmarshal(params[0], &opts); err != nil {
+		return "", err
+	}
+	s.mgr.Client().UpdateConfig(func(cfg *gdl.Config) {
+		ApplyGlobalOptions(cfg, opts)
+	})
+	if st := s.mgr.Store(); st != nil {
+		if err := st.SetOptions(opts); err != nil {
+			return "", err
+		}
+	}
+	return "OK", nil
+}
+
+func (s *Server) methodAddMetalink(params []json.RawMessage) ([]string, error) {
+	if len(params) == 0 {
+		return nil, fmt.Errorf("missing metalink parameter")
+	}
+	var b64 string
+	if err := json.Unmarshal(params[0], &b64); err != nil {
+		return nil, fmt.Errorf("invalid metalink parameter: %w", err)
+	}
+	xmlBytes, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return nil, fmt.Errorf("decode metalink base64: %w", err)
+	}
+	entries, err := protocol.ParseMetalink(xmlBytes)
+	if err != nil {
+		return nil, err
+	}
+	var gids []string
+	for _, e := range entries {
+		t, err := s.mgr.Add(gdl.Request{
+			URIs:     e.URIs,
+			Out:      e.Filename,
+			Checksum: e.Checksum,
+		})
+		if err != nil {
+			return nil, err
+		}
+		gids = append(gids, t.GID)
+	}
+	return gids, nil
+}
+
+func (s *Server) methodGetUris(params []json.RawMessage) ([]map[string]string, error) {
+	if len(params) == 0 {
+		return nil, fmt.Errorf("missing GID")
+	}
+	var gid string
+	if err := json.Unmarshal(params[0], &gid); err != nil {
+		return nil, err
+	}
+	snap, ok := s.mgr.Get(gid)
+	if !ok {
+		return nil, fmt.Errorf("GID %s is not found", gid)
+	}
+	out := make([]map[string]string, len(snap.URIs))
+	for i, u := range snap.URIs {
+		st := "waiting"
+		if i == 0 && (snap.Status == gdl.StatusActive || snap.Status == gdl.StatusComplete) {
+			st = "used"
+		}
+		out[i] = map[string]string{"uri": u, "status": st}
+	}
+	return out, nil
+}
+
+func (s *Server) methodGetFiles(params []json.RawMessage) ([]map[string]any, error) {
+	if len(params) == 0 {
+		return nil, fmt.Errorf("missing GID")
+	}
+	var gid string
+	if err := json.Unmarshal(params[0], &gid); err != nil {
+		return nil, err
+	}
+	snap, ok := s.mgr.Get(gid)
+	if !ok {
+		return nil, fmt.Errorf("GID %s is not found", gid)
+	}
+	return formatTaskFiles(snap), nil
+}
+
+func (s *Server) methodGetOption(params []json.RawMessage) (map[string]string, error) {
+	if len(params) == 0 {
+		return nil, fmt.Errorf("missing GID")
+	}
+	var gid string
+	if err := json.Unmarshal(params[0], &gid); err != nil {
+		return nil, err
+	}
+	snap, ok := s.mgr.Get(gid)
+	if !ok {
+		return nil, fmt.Errorf("GID %s is not found", gid)
+	}
+	return map[string]string{
+		"dir":                       snap.Dir,
+		"out":                       snap.Out,
+		"category":                  snap.Category,
+		"split":                     strconv.Itoa(snap.Split),
+		"max-connection-per-server": strconv.Itoa(snap.MaxConnPerServer),
+		"min-split-size":            strconv.FormatInt(snap.MinSplitSize, 10),
+		"max-download-limit":        strconv.FormatInt(snap.RateLimit, 10),
+		"lowest-speed-limit":        strconv.FormatInt(snap.LowestSpeedLimit, 10),
+		"user-agent":                snap.UserAgent,
+		"referer":                   snap.Referer,
+	}, nil
+}
+
+func (s *Server) methodChangeOption(params []json.RawMessage) (string, error) {
+	if len(params) < 2 {
+		return "", fmt.Errorf("missing GID or options")
+	}
+	var gid string
+	if err := json.Unmarshal(params[0], &gid); err != nil {
+		return "", err
+	}
+	var opts map[string]string
+	if err := json.Unmarshal(params[1], &opts); err != nil {
+		return "", err
+	}
+	err := s.mgr.UpdateTaskOption(gid, func(req *gdl.Request) {
+		if v, ok := opts["dir"]; ok {
+			req.Dir = v
+		}
+		if v, ok := opts["out"]; ok {
+			req.Out = v
+		}
+		if v, ok := opts["max-download-limit"]; ok {
+			req.RateLimit, _ = compat.ParseSize(v)
+		}
+		if v, ok := opts["lowest-speed-limit"]; ok {
+			req.LowestSpeedLimit, _ = compat.ParseSize(v)
+		}
+		if v, ok := opts["category"]; ok {
+			req.Category = strings.TrimSpace(v)
+		}
+		if v, ok := opts["split"]; ok {
+			req.Split, _ = strconv.Atoi(v)
+		}
+		if v, ok := opts["max-connection-per-server"]; ok {
+			req.MaxConnPerServer, _ = strconv.Atoi(v)
+		}
+		if v, ok := opts["min-split-size"]; ok {
+			req.MinSplitSize, _ = compat.ParseSize(v)
+		}
+		if v, ok := opts["user-agent"]; ok {
+			req.UserAgent = v
+		}
+		if v, ok := opts["referer"]; ok {
+			req.Referer = v
+		}
+	})
+	if err != nil {
+		return "", err
+	}
+	return "OK", nil
+}
+
+func (s *Server) methodSaveCategory(params []json.RawMessage) (gdl.Category, error) {
+	if len(params) == 0 {
+		return gdl.Category{}, fmt.Errorf("missing category parameter")
+	}
+	var cat gdl.Category
+	if err := json.Unmarshal(params[0], &cat); err != nil {
+		return gdl.Category{}, fmt.Errorf("invalid category parameter: %w", err)
+	}
+	if err := s.mgr.SaveCategory(cat); err != nil {
+		return gdl.Category{}, err
+	}
+	return cat, nil
+}
+
+func (s *Server) methodDeleteCategory(params []json.RawMessage) (string, error) {
+	if len(params) == 0 {
+		return "", fmt.Errorf("missing category name")
+	}
+	var name string
+	if err := json.Unmarshal(params[0], &name); err != nil {
+		return "", fmt.Errorf("invalid category name: %w", err)
+	}
+	if err := s.mgr.DeleteCategory(name); err != nil {
+		return "", err
+	}
+	return "OK", nil
+}
+
+func (s *Server) methodEditTask(params []json.RawMessage) (string, error) {
+	if len(params) < 2 {
+		return "", fmt.Errorf("missing GID or edit payload")
+	}
+	var gid string
+	if err := json.Unmarshal(params[0], &gid); err != nil {
+		return "", fmt.Errorf("invalid GID: %w", err)
+	}
+	var payload struct {
+		URIs             []string `json:"uris"`
+		Category         *string  `json:"category"`
+		Split            *int     `json:"split"`
+		MaxConnPerServer *int     `json:"maxConnectionPerServer"`
+		MinSplitSize     *string  `json:"minSplitSize"`
+		MaxDownloadLimit *string  `json:"maxDownloadLimit"`
+		LowestSpeedLimit *string  `json:"lowestSpeedLimit"`
+		UserAgent        *string  `json:"userAgent"`
+		Referer          *string  `json:"referer"`
+		Out              *string  `json:"out"`
+	}
+	if err := json.Unmarshal(params[1], &payload); err != nil {
+		return "", fmt.Errorf("invalid edit payload: %w", err)
+	}
+	if payload.Out != nil {
+		return "", fmt.Errorf("output filename cannot be edited")
+	}
+	edit := gdl.TaskEdit{
+		URIs:             payload.URIs,
+		Category:         payload.Category,
+		Split:            payload.Split,
+		MaxConnPerServer: payload.MaxConnPerServer,
+		UserAgent:        payload.UserAgent,
+		Referer:          payload.Referer,
+	}
+	if payload.MinSplitSize != nil {
+		v := strings.TrimSpace(*payload.MinSplitSize)
+		var parsed int64
+		if v != "" && v != "0" {
+			n, err := compat.ParseSize(v)
+			if err != nil {
+				return "", fmt.Errorf("invalid minSplitSize: %w", err)
+			}
+			parsed = n
+		}
+		edit.MinSplitSize = &parsed
+	}
+	if payload.MaxDownloadLimit != nil {
+		v := strings.TrimSpace(*payload.MaxDownloadLimit)
+		var parsed int64
+		if v != "" && v != "0" {
+			n, err := compat.ParseSize(v)
+			if err != nil {
+				return "", fmt.Errorf("invalid maxDownloadLimit: %w", err)
+			}
+			parsed = n
+		}
+		edit.RateLimit = &parsed
+	}
+	if payload.LowestSpeedLimit != nil {
+		v := strings.TrimSpace(*payload.LowestSpeedLimit)
+		var parsed int64
+		if v != "" && v != "0" {
+			n, err := compat.ParseSize(v)
+			if err != nil {
+				return "", fmt.Errorf("invalid lowestSpeedLimit: %w", err)
+			}
+			parsed = n
+		}
+		edit.LowestSpeedLimit = &parsed
+	}
+	if err := s.mgr.EditTask(gid, edit); err != nil {
+		return "", err
+	}
+	return "OK", nil
+}
+
+func (s *Server) methodGetGlobalOption() map[string]string {
+	cfg := s.mgr.Client().ConfigSnapshot()
+	return map[string]string{
+		"dir":                        cfg.Dir,
+		"max-concurrent-downloads":   strconv.Itoa(cfg.MaxConcurrent),
+		"max-connection-per-server":  strconv.Itoa(cfg.MaxConnPerServer),
+		"split":                      strconv.Itoa(cfg.Split),
+		"min-split-size":             strconv.FormatInt(cfg.MinSplitSize, 10),
+		"max-overall-download-limit": strconv.FormatInt(cfg.GlobalRateLimit, 10),
+		"file-allocation":            cfg.FileAllocation,
+		"continue":                   strconv.FormatBool(cfg.Continue),
+		"allow-overwrite":            strconv.FormatBool(cfg.AllowOverwrite),
+		"auto-file-renaming":         strconv.FormatBool(cfg.AutoFileRename),
+		"user-agent":                 cfg.UserAgent,
+	}
+}
+
+func (s *Server) methodRemoveDownloadResult(params []json.RawMessage) (string, error) {
+	if len(params) == 0 {
+		return "", fmt.Errorf("missing GID")
+	}
+	var gid string
+	if err := json.Unmarshal(params[0], &gid); err != nil {
+		return "", err
+	}
+	if err := s.mgr.RemoveResult(gid); err != nil {
+		return "", err
+	}
+	return "OK", nil
+}
+
+func (s *Server) methodMulticall(params []json.RawMessage) ([]any, error) {
+	if len(params) == 0 {
+		return nil, fmt.Errorf("missing calls")
+	}
+	var calls []struct {
+		MethodName string            `json:"methodName"`
+		Params     []json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(params[0], &calls); err != nil {
+		return nil, err
+	}
+	results := make([]any, len(calls))
+	for i, c := range calls {
+		resp := s.dispatch(rpcRequest{JSONRPC: "2.0", Method: c.MethodName, Params: c.Params})
+		if resp.Error != nil {
+			results[i] = map[string]any{"code": resp.Error.Code, "message": resp.Error.Message}
+		} else {
+			results[i] = []any{resp.Result}
+		}
+	}
+	return results, nil
+}
+
+func formatTasks(snaps []gdl.TaskSnapshot) []map[string]any {
+	out := make([]map[string]any, len(snaps))
+	for i, s := range snaps {
+		out[i] = formatTask(s)
+	}
+	return out
+}
+
+func formatTaskFiles(s gdl.TaskSnapshot) []map[string]any {
+	path := s.Out
+	if s.Result != nil && s.Result.OutPath != "" {
+		path = s.Result.OutPath
+	} else if path != "" && s.Dir != "" && !filepath.IsAbs(path) {
+		path = filepath.Join(s.Dir, path)
+	}
+	uris := make([]map[string]string, len(s.URIs))
+	for i, u := range s.URIs {
+		st := "waiting"
+		if i == 0 && (s.Status == gdl.StatusActive || s.Status == gdl.StatusComplete) {
+			st = "used"
+		}
+		uris[i] = map[string]string{"uri": u, "status": st}
+	}
+	return []map[string]any{{
+		"index":           "1",
+		"path":            path,
+		"length":          strconv.FormatInt(s.Progress.TotalBytes, 10),
+		"completedLength": strconv.FormatInt(s.Progress.CompletedBytes, 10),
+		"selected":        "true",
+		"uris":            uris,
+	}}
+}
+
+func formatTask(s gdl.TaskSnapshot) map[string]any {
+	m := map[string]any{
+		"gid":             s.GID,
+		"status":          string(s.Status),
+		"totalLength":     strconv.FormatInt(s.Progress.TotalBytes, 10),
+		"completedLength": strconv.FormatInt(s.Progress.CompletedBytes, 10),
+		"downloadSpeed":   strconv.FormatInt(int64(s.Progress.Speed), 10),
+		"connections":     strconv.Itoa(s.Progress.ActiveConns),
+		"dir":             s.Dir,
+		"files":           formatTaskFiles(s),
+	}
+	if s.Category != "" {
+		m["category"] = s.Category
+	}
+	if s.Err != nil {
+		m["errorCode"] = strconv.Itoa(compat.ExitCode(s.Err))
+		m["errorMessage"] = s.Err.Error()
+	}
+	return m
+}
+
+// Minimal RFC 6455 WebSocket handler (zero external dependencies).
+const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	key := r.Header.Get("Sec-WebSocket-Key")
+	if key == "" {
+		http.Error(w, "missing Sec-WebSocket-Key", http.StatusBadRequest)
+		return
+	}
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "hijacking not supported", http.StatusInternalServerError)
+		return
+	}
+	conn, rw, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	s.trackWSConn(conn, true)
+	defer func() {
+		s.trackWSConn(conn, false)
+		_ = conn.Close()
+	}()
+
+	sum := sha1.Sum([]byte(key + wsGUID))
+	accept := base64.StdEncoding.EncodeToString(sum[:])
+	_, _ = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
+	_ = rw.Flush()
+
+	for {
+		opcode, payload, rerr := readWSFrame(rw.Reader)
+		if rerr != nil {
+			return
+		}
+		switch opcode {
+		case 0x8: // close
+			_ = writeWSFrame(rw.Writer, 0x8, nil)
+			_ = rw.Flush()
+			return
+		case 0x9: // ping -> pong
+			_ = writeWSFrame(rw.Writer, 0xA, payload)
+			_ = rw.Flush()
+		case 0x1, 0x2: // text / binary
+			resp := s.processPayload(payload)
+			if err := writeWSFrame(rw.Writer, 0x1, resp); err != nil {
+				return
+			}
+			if err := rw.Flush(); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func readWSFrame(r *bufio.Reader) (byte, []byte, error) {
+	hdr := make([]byte, 2)
+	if _, err := io.ReadFull(r, hdr); err != nil {
+		return 0, nil, err
+	}
+	opcode := hdr[0] & 0x0F
+	masked := (hdr[1] & 0x80) != 0
+	length := uint64(hdr[1] & 0x7F)
+	switch length {
+	case 126:
+		var ext uint16
+		if err := binary.Read(r, binary.BigEndian, &ext); err != nil {
+			return 0, nil, err
+		}
+		length = uint64(ext)
+	case 127:
+		if err := binary.Read(r, binary.BigEndian, &length); err != nil {
+			return 0, nil, err
+		}
+	}
+	var maskKey [4]byte
+	if masked {
+		if _, err := io.ReadFull(r, maskKey[:]); err != nil {
+			return 0, nil, err
+		}
+	}
+	payload := make([]byte, length)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return 0, nil, err
+	}
+	if masked {
+		for i := range payload {
+			payload[i] ^= maskKey[i%4]
+		}
+	}
+	return opcode, payload, nil
+}
+
+func writeWSFrame(w *bufio.Writer, opcode byte, payload []byte) error {
+	if err := w.WriteByte(0x80 | opcode); err != nil {
+		return err
+	}
+	n := len(payload)
+	switch {
+	case n <= 125:
+		if err := w.WriteByte(byte(n)); err != nil {
+			return err
+		}
+	case n <= 65535:
+		if err := w.WriteByte(126); err != nil {
+			return err
+		}
+		if err := binary.Write(w, binary.BigEndian, uint16(n)); err != nil {
+			return err
+		}
+	default:
+		if err := w.WriteByte(127); err != nil {
+			return err
+		}
+		if err := binary.Write(w, binary.BigEndian, uint64(n)); err != nil {
+			return err
+		}
+	}
+	_, err := w.Write(payload)
+	return err
+}
+
+func (s *Server) trackWSConn(conn net.Conn, add bool) {
+	s.wsMu.Lock()
+	defer s.wsMu.Unlock()
+	if s.wsConns == nil {
+		s.wsConns = make(map[net.Conn]struct{})
+	}
+	if add {
+		s.wsConns[conn] = struct{}{}
+	} else {
+		delete(s.wsConns, conn)
+	}
+}
+
+func (s *Server) closeWebSockets() {
+	s.wsMu.Lock()
+	conns := make([]net.Conn, 0, len(s.wsConns))
+	for c := range s.wsConns {
+		conns = append(conns, c)
+	}
+	s.wsMu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+// ListenAndServe starts the HTTP/WS JSON-RPC server and shuts down gracefully when ctx is canceled.
+func (s *Server) ListenAndServe(ctx context.Context, addr, certFile, keyFile string) error {
+	mux := http.NewServeMux()
+	mux.Handle("/jsonrpc", s)
+	mux.Handle("/rpc", s)
+	if s.uiHandler != nil {
+		mux.Handle("/", s.uiHandler)
+	}
+	srv := &http.Server{Addr: addr, Handler: mux}
+	srv.RegisterOnShutdown(s.closeWebSockets)
+
+	errCh := make(chan error, 1)
+	go func() {
+		var err error
+		if certFile != "" && keyFile != "" {
+			err = srv.ListenAndServeTLS(certFile, keyFile)
+		} else {
+			err = srv.ListenAndServe()
+		}
+		if err != nil && err != http.ErrServerClosed {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			_ = srv.Close()
+		}
+		<-errCh
+		return nil
+	case err := <-errCh:
+		return err
+	}
+}

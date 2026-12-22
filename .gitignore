@@ -1,33 +1,21 @@
-# Build artifacts
-/build/
-/dist/
-
-# Test artifacts
-coverage.out
-coverage.html
+# Build outputs
+bin/
+*.exe
 *.test
-__pycache__/
+ui/node_modules/
+ui/.tanstack/
+ui/test-results/
+ui/playwright-report/
+*.out
+webui/dist/*
+!webui/dist/.gitkeep
 
-# IDE and editor files
+# Download artifacts & resume control files
+*.aria2
+downloads/
+
+# Editor / OS
+.DS_Store
 .idea/
 .vscode/
-*.swp
-*.swo
-*~
-
-# OS files
-.DS_Store
-Thumbs.db
-
-# Hydra control files
-*.hydra
-
-# Session files
-*.session.json
-
-# Binaries
-/hydra
-*.exe
-
-# Local benchmark output
-/benchmark-results/
+.direnv/

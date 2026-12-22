@@ -1,0 +1,544 @@
+@import "tailwindcss";
+@import "@heroui/styles";
+
+/* ============================================================================
+   gdl Bespoke Theme Token System
+   Overrides HeroUI v3 default theme completely across 4 custom palettes
+   x 2 modes (dark default, light supported).
+   Default: Obsidian & Glacial Sky (Dark)
+   ============================================================================ */
+
+@layer base {
+  /* --------------------------------------------------------------------------
+     1. OBSIDIAN & GLACIAL SKY (Default)
+     -------------------------------------------------------------------------- */
+  :root,
+  html[data-palette="obsidian"][data-theme="dark"],
+  html[data-palette="obsidian"].dark {
+    color-scheme: dark;
+    --background: #0b0d11;
+    --foreground: #f1f5f9;
+    --surface: #12161d;
+    --surface-foreground: #f1f5f9;
+    --surface-secondary: #1a2029;
+    --surface-secondary-foreground: #e2e8f0;
+    --surface-tertiary: #202733;
+    --surface-tertiary-foreground: #cbd5e1;
+    --overlay: #151a23;
+    --overlay-foreground: #f1f5f9;
+    --muted: #94a3b8;
+    --default: #1a2029;
+    --default-foreground: #e2e8f0;
+
+    --field-background: #0e1218;
+    --field-foreground: #f1f5f9;
+    --field-placeholder: #64748b;
+    --field-border: #232b38;
+    --border: #232b38;
+    --separator: #1e2633;
+    --focus: #60a5fa;
+    --link: #60a5fa;
+    --segment: #1a2029;
+    --segment-foreground: #f1f5f9;
+
+    --accent: #60a5fa;
+    --accent-foreground: #0b0d11;
+    --success: #34d399;
+    --success-foreground: #06281e;
+    --warning: #fbbf24;
+    --warning-foreground: #291a03;
+    --danger: #f87171;
+    --danger-foreground: #2a0a0a;
+
+    --gdl-done: #3b82f6;
+    --gdl-active: #60a5fa;
+    --gdl-steal: #34d399;
+    --gdl-track: #1e2532;
+    --gdl-glow: rgba(96, 165, 250, 0.16);
+    --gdl-grid: rgba(148, 163, 184, 0.08);
+  }
+
+  html[data-palette="obsidian"][data-theme="light"],
+  html[data-palette="obsidian"].light {
+    color-scheme: light;
+    --background: #f4f6f9;
+    --foreground: #0f172a;
+    --surface: #ffffff;
+    --surface-foreground: #0f172a;
+    --surface-secondary: #e9eef5;
+    --surface-secondary-foreground: #1e293b;
+    --surface-tertiary: #dfe7f1;
+    --surface-tertiary-foreground: #334155;
+    --overlay: #ffffff;
+    --overlay-foreground: #0f172a;
+    --muted: #475569;
+    --default: #e9eef5;
+    --default-foreground: #0f172a;
+
+    --field-background: #ffffff;
+    --field-foreground: #0f172a;
+    --field-placeholder: #94a3b8;
+    --field-border: #d5dce6;
+    --border: #d5dce6;
+    --separator: #e2e8f0;
+    --focus: #2563eb;
+    --link: #2563eb;
+    --segment: #e9eef5;
+    --segment-foreground: #0f172a;
+
+    --accent: #2563eb;
+    --accent-foreground: #ffffff;
+    --success: #059669;
+    --success-foreground: #ffffff;
+    --warning: #d97706;
+    --warning-foreground: #ffffff;
+    --danger: #dc2626;
+    --danger-foreground: #ffffff;
+
+    --gdl-done: #1d4ed8;
+    --gdl-active: #2563eb;
+    --gdl-steal: #059669;
+    --gdl-track: #e2e8f0;
+    --gdl-glow: rgba(37, 99, 235, 0.12);
+    --gdl-grid: rgba(15, 23, 42, 0.07);
+  }
+
+  /* --------------------------------------------------------------------------
+     2. MIDNIGHT PINE & BRUSHED COPPER
+     -------------------------------------------------------------------------- */
+  html[data-palette="pine"][data-theme="dark"],
+  html[data-palette="pine"].dark {
+    color-scheme: dark;
+    --background: #0a0f0d;
+    --foreground: #ecf2ef;
+    --surface: #111916;
+    --surface-foreground: #ecf2ef;
+    --surface-secondary: #18231f;
+    --surface-secondary-foreground: #d8e5df;
+    --surface-tertiary: #1f2e28;
+    --surface-tertiary-foreground: #bfd1c9;
+    --overlay: #141e1a;
+    --overlay-foreground: #ecf2ef;
+    --muted: #93a89f;
+    --default: #18231f;
+    --default-foreground: #d8e5df;
+
+    --field-background: #0d1411;
+    --field-foreground: #ecf2ef;
+    --field-placeholder: #5f756c;
+    --field-border: #22312b;
+    --border: #22312b;
+    --separator: #1c2a24;
+    --focus: #4ade80;
+    --link: #4ade80;
+    --segment: #18231f;
+    --segment-foreground: #ecf2ef;
+
+    --accent: #4ade80;
+    --accent-foreground: #0a0f0d;
+    --success: #22c55e;
+    --success-foreground: #052e16;
+    --warning: #e59f52;
+    --warning-foreground: #261504;
+    --danger: #f87171;
+    --danger-foreground: #2a0a0a;
+
+    --gdl-done: #22c55e;
+    --gdl-active: #4ade80;
+    --gdl-steal: #e59f52;
+    --gdl-track: #1a2621;
+    --gdl-glow: rgba(74, 222, 128, 0.16);
+    --gdl-grid: rgba(147, 168, 159, 0.09);
+  }
+
+  html[data-palette="pine"][data-theme="light"],
+  html[data-palette="pine"].light {
+    color-scheme: light;
+    --background: #f3f7f4;
+    --foreground: #0e1f18;
+    --surface: #ffffff;
+    --surface-foreground: #0e1f18;
+    --surface-secondary: #e5efe9;
+    --surface-secondary-foreground: #173126;
+    --surface-tertiary: #d8e6de;
+    --surface-tertiary-foreground: #2b493c;
+    --overlay: #ffffff;
+    --overlay-foreground: #0e1f18;
+    --muted: #445e53;
+    --default: #e5efe9;
+    --default-foreground: #0e1f18;
+
+    --field-background: #ffffff;
+    --field-foreground: #0e1f18;
+    --field-placeholder: #7a9488;
+    --field-border: #cedad3;
+    --border: #cedad3;
+    --separator: #dce7e0;
+    --focus: #0f6a4a;
+    --link: #0f6a4a;
+    --segment: #e5efe9;
+    --segment-foreground: #0e1f18;
+
+    --accent: #0f6a4a;
+    --accent-foreground: #ffffff;
+    --success: #15803d;
+    --success-foreground: #ffffff;
+    --warning: #b45309;
+    --warning-foreground: #ffffff;
+    --danger: #dc2626;
+    --danger-foreground: #ffffff;
+
+    --gdl-done: #15803d;
+    --gdl-active: #0f6a4a;
+    --gdl-steal: #b45309;
+    --gdl-track: #dfe9e3;
+    --gdl-glow: rgba(15, 106, 74, 0.13);
+    --gdl-grid: rgba(14, 31, 24, 0.07);
+  }
+
+  /* --------------------------------------------------------------------------
+     3. GRAPHITE & SIGNAL IRIS
+     -------------------------------------------------------------------------- */
+  html[data-palette="graphite"][data-theme="dark"],
+  html[data-palette="graphite"].dark {
+    color-scheme: dark;
+    --background: #0c0c0f;
+    --foreground: #f4f4f8;
+    --surface: #141419;
+    --surface-foreground: #f4f4f8;
+    --surface-secondary: #1c1c24;
+    --surface-secondary-foreground: #e3e3ee;
+    --surface-tertiary: #242430;
+    --surface-tertiary-foreground: #cbcbe0;
+    --overlay: #17171e;
+    --overlay-foreground: #f4f4f8;
+    --muted: #9b9bb0;
+    --default: #1c1c24;
+    --default-foreground: #e3e3ee;
+
+    --field-background: #0f0f14;
+    --field-foreground: #f4f4f8;
+    --field-placeholder: #67677e;
+    --field-border: #282834;
+    --border: #282834;
+    --separator: #21212c;
+    --focus: #8b8df8;
+    --link: #8b8df8;
+    --segment: #1c1c24;
+    --segment-foreground: #f4f4f8;
+
+    --accent: #8b8df8;
+    --accent-foreground: #0c0c0f;
+    --success: #34d399;
+    --success-foreground: #06281e;
+    --warning: #fbbf24;
+    --warning-foreground: #291a03;
+    --danger: #fb7185;
+    --danger-foreground: #2d0912;
+
+    --gdl-done: #6366f1;
+    --gdl-active: #8b8df8;
+    --gdl-steal: #38bdf8;
+    --gdl-track: #1f1f29;
+    --gdl-glow: rgba(139, 141, 248, 0.17);
+    --gdl-grid: rgba(155, 155, 176, 0.08);
+  }
+
+  html[data-palette="graphite"][data-theme="light"],
+  html[data-palette="graphite"].light {
+    color-scheme: light;
+    --background: #f6f6f9;
+    --foreground: #12121a;
+    --surface: #ffffff;
+    --surface-foreground: #12121a;
+    --surface-secondary: #eaeaf2;
+    --surface-secondary-foreground: #1f1f2e;
+    --surface-tertiary: #dedee9;
+    --surface-tertiary-foreground: #39394f;
+    --overlay: #ffffff;
+    --overlay-foreground: #12121a;
+    --muted: #525266;
+    --default: #eaeaf2;
+    --default-foreground: #12121a;
+
+    --field-background: #ffffff;
+    --field-foreground: #12121a;
+    --field-placeholder: #88889e;
+    --field-border: #d8d8e3;
+    --border: #d8d8e3;
+    --separator: #e4e4ee;
+    --focus: #4f46e5;
+    --link: #4f46e5;
+    --segment: #eaeaf2;
+    --segment-foreground: #12121a;
+
+    --accent: #4f46e5;
+    --accent-foreground: #ffffff;
+    --success: #059669;
+    --success-foreground: #ffffff;
+    --warning: #d97706;
+    --warning-foreground: #ffffff;
+    --danger: #e11d48;
+    --danger-foreground: #ffffff;
+
+    --gdl-done: #4338ca;
+    --gdl-active: #4f46e5;
+    --gdl-steal: #0284c7;
+    --gdl-track: #e6e6ef;
+    --gdl-glow: rgba(79, 70, 229, 0.12);
+    --gdl-grid: rgba(18, 18, 26, 0.07);
+  }
+
+  /* --------------------------------------------------------------------------
+     4. ABYSSAL SLATE & SEA TEAL
+     -------------------------------------------------------------------------- */
+  html[data-palette="abyssal"][data-theme="dark"],
+  html[data-palette="abyssal"].dark {
+    color-scheme: dark;
+    --background: #071117;
+    --foreground: #ecf4f8;
+    --surface: #0d1b24;
+    --surface-foreground: #ecf4f8;
+    --surface-secondary: #132633;
+    --surface-secondary-foreground: #d7e7f0;
+    --surface-tertiary: #193141;
+    --surface-tertiary-foreground: #bad3e2;
+    --overlay: #10202b;
+    --overlay-foreground: #ecf4f8;
+    --muted: #8aa6b8;
+    --default: #132633;
+    --default-foreground: #d7e7f0;
+
+    --field-background: #0a161e;
+    --field-foreground: #ecf4f8;
+    --field-placeholder: #587487;
+    --field-border: #1f3646;
+    --border: #1f3646;
+    --separator: #172b39;
+    --focus: #2dd4bf;
+    --link: #2dd4bf;
+    --segment: #132633;
+    --segment-foreground: #ecf4f8;
+
+    --accent: #2dd4bf;
+    --accent-foreground: #071117;
+    --success: #2dd4bf;
+    --success-foreground: #042f2e;
+    --warning: #fbbf24;
+    --warning-foreground: #291a03;
+    --danger: #f87171;
+    --danger-foreground: #2a0a0a;
+
+    --gdl-done: #14b8a6;
+    --gdl-active: #2dd4bf;
+    --gdl-steal: #7dd3fc;
+    --gdl-track: #162936;
+    --gdl-glow: rgba(45, 212, 191, 0.16);
+    --gdl-grid: rgba(138, 166, 184, 0.09);
+  }
+
+  html[data-palette="abyssal"][data-theme="light"],
+  html[data-palette="abyssal"].light {
+    color-scheme: light;
+    --background: #f2f6f8;
+    --foreground: #0a1d26;
+    --surface: #ffffff;
+    --surface-foreground: #0a1d26;
+    --surface-secondary: #e3edf2;
+    --surface-secondary-foreground: #14303e;
+    --surface-tertiary: #d4e3eb;
+    --surface-tertiary-foreground: #294959;
+    --overlay: #ffffff;
+    --overlay-foreground: #0a1d26;
+    --muted: #446170;
+    --default: #e3edf2;
+    --default-foreground: #0a1d26;
+
+    --field-background: #ffffff;
+    --field-foreground: #0a1d26;
+    --field-placeholder: #7a97a6;
+    --field-border: #cedce3;
+    --border: #cedce3;
+    --separator: #dce7ed;
+    --focus: #0f766e;
+    --link: #0f766e;
+    --segment: #e3edf2;
+    --segment-foreground: #0a1d26;
+
+    --accent: #0f766e;
+    --accent-foreground: #ffffff;
+    --success: #0d9488;
+    --success-foreground: #ffffff;
+    --warning: #d97706;
+    --warning-foreground: #ffffff;
+    --danger: #dc2626;
+    --danger-foreground: #ffffff;
+
+    --gdl-done: #0d9488;
+    --gdl-active: #0f766e;
+    --gdl-steal: #0369a1;
+    --gdl-track: #dde8ee;
+    --gdl-glow: rgba(15, 118, 110, 0.13);
+    --gdl-grid: rgba(10, 29, 38, 0.07);
+  }
+
+  * {
+    border-color: var(--border);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family:
+      "Inter",
+      -apple-system,
+      BlinkMacSystemFont,
+      "Segoe UI",
+      Roboto,
+      sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family:
+      "JetBrains Mono",
+      ui-monospace,
+      SFMono-Regular,
+      Menlo,
+      Monaco,
+      Consolas,
+      monospace;
+  }
+}
+
+/* Custom subtle scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+}
+
+.gdl-card {
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+}
+
+.gdl-card-subtle {
+  background-color: var(--surface-secondary);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.gdl-input {
+  background-color: var(--field-background);
+  color: var(--field-foreground);
+  border: 1px solid var(--field-border);
+  border-radius: 10px;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.gdl-input::placeholder {
+  color: var(--field-placeholder);
+}
+
+.gdl-input:focus {
+  outline: none;
+  border-color: var(--focus);
+  box-shadow: 0 0 0 3px var(--gdl-glow);
+}
+
+@keyframes gdl-pulse-seg {
+  0%,
+  100% {
+    opacity: 0.72;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.gdl-seg-active {
+  animation: gdl-pulse-seg 1.6s ease-in-out infinite;
+}
+
+/* Full-background rounded moving pill Tabs (no borders) across all 4 palettes */
+.gdl-tabs .tabs__list-container,
+.gdl-tabs [data-slot="tabs-list-container"] {
+  display: inline-flex;
+  max-width: 100%;
+  background-color: var(--surface-secondary);
+  border: none;
+  border-radius: 9999px;
+  padding: 4px;
+  box-shadow: none;
+}
+
+.gdl-tabs .tabs__list,
+.gdl-tabs [data-slot="tabs-list"] {
+  background-color: transparent;
+  border: none;
+  border-radius: 9999px;
+  padding: 0;
+  gap: 2px;
+  box-shadow: none;
+}
+
+.gdl-tabs .tabs__tab,
+.gdl-tabs [data-slot="tabs-tab"] {
+  border-radius: 9999px;
+  padding: 6px 14px;
+  height: auto;
+  min-height: 2rem;
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 500;
+  color: var(--muted);
+  border: none;
+  background-color: transparent;
+  transition: color 150ms ease;
+  white-space: nowrap;
+}
+
+.gdl-tabs .tabs__tab:hover:not([data-selected="true"]):not([aria-selected="true"]),
+.gdl-tabs [data-slot="tabs-tab"]:hover:not([data-selected="true"]):not([aria-selected="true"]) {
+  color: var(--foreground);
+  opacity: 1;
+}
+
+.gdl-tabs .tabs__tab[data-selected="true"],
+.gdl-tabs [data-slot="tabs-tab"][data-selected="true"],
+.gdl-tabs [data-slot="tabs-tab"][aria-selected="true"] {
+  color: var(--accent-foreground);
+  font-weight: 600;
+}
+
+.gdl-tabs .tabs__indicator,
+.gdl-tabs [data-slot="tabs-indicator"] {
+  background-color: var(--accent);
+  border: none;
+  border-radius: 9999px;
+  box-shadow: none;
+}
+
+.gdl-tabs .tabs__separator {
+  display: none;
+}

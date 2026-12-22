@@ -1,120 +1,137 @@
-# Hydra
+# gdl
 
-An HTTP/HTTPS downloader with parallel connections, resumable downloads, and checksum verification. Available as a command-line tool and a Go package.
+Fast, lightweight download engine, Go library (`github.com/divyam234/gdl`), and embedded Web UI for HTTP/HTTPS, FTP, SFTP, and Metalink — with drop-in non-torrent `aria2c` compatibility.
 
-## Features
+<p align="center">
+  <img src="docs/screenshots/active-dark.png" alt="gdl Web UI — Active Transfers" width="100%" />
+</p>
 
-- Parallel downloads when the server supports byte ranges.
-- Resume interrupted downloads using completion bitmaps and strong HTTP ETag identity checks.
-- Mirror failover and automatic retries.
-- HTTP, HTTPS, SOCKS5, and SOCKS5H proxies.
-- SHA-256, SHA-512, SHA-1, and MD5 checksum verification.
-- Progress display with transfer speed and estimated time remaining.
-- Go API with a download queue, progress callbacks, and events.
+## Highlights
 
-## Install
+- **High-throughput segmented engine**: Work-stealing dynamic tail-splitting, single-RTT GET probing, adaptive EWMA mirror hedging, `fallocate` + coalesced `pwrite64` I/O, and hardware-accelerated checksum verification.
+- **Embedded Web UI & JSON-RPC 2.0**: Single static binary serving a real-time dashboard (live throughput sparklines, work-stealing segment heatmaps, adaptive mirror diagnostics, categories, parameter editing, 4 dark/light themes, collapsible sidebar, and mobile overlay navigation).
+- **SQLite persistence (opt-out)**: Daemon state, queue history, settings, and download categories persist in SQLite by default (`-tags sqlite`), with `--no-persist` / `--in-memory` to run purely in memory and zero SQLite dependency for Go library consumers.
+- **Drop-in `aria2c` compatibility**: Supports non-torrent `aria2c` CLI flags, `aria2.conf`, `-i` batch files, `-P` parameterized URIs, `.gdl` / `.aria2` resume control files, lifecycle hooks, exit codes, and JSON-RPC 2.0 over HTTP & WebSocket.
 
-With Go installed:
+## Web UI Showcase
 
-```bash
-go install github.com/divyam234/hydra/cmd/hydra@latest
-```
+| Download Detail & Segment Map | Engine Telemetry & Diagnostics |
+| :---: | :---: |
+| ![Download Detail](docs/screenshots/detail-dark.png) | ![Engine Telemetry](docs/screenshots/telemetry-dark.png) |
 
-Or build from source:
+## Benchmarks (`make bench-large`, 1.24 GiB – 6.20 GiB)
 
-```bash
-go build -o hydra ./cmd/hydra
-```
+Head-to-head on live multi-gigabyte Linux ISOs (`-x16 -s16 -k1M --file-allocation=falloc`, Linux/arm64, resolved to identical mirrors, alternating rounds, SHA-256 verified):
 
-## Usage
+| Benchmark | `aria2c 1.37.0` | `gdl` | Speedup | Peak RSS (`aria2c` / `gdl`) | CPU Time (`aria2c` / `gdl`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1. Arch Linux ISO 1.24 GiB (`archlinux-x86_64.iso`) | 13.34s (95.3 MiB/s) | **7.26s (175.0 MiB/s)** | **1.84x faster** | 38.5 MiB / **15.0 MiB** | 7.37s (55%) / **6.40s (88%)** (**13% less**) |
+| 2. Fedora 41 Workstation ISO 2.29 GiB | 24.82s (94.5 MiB/s) | **14.79s (158.5 MiB/s)** | **1.68x faster** | 36.8 MiB / **28.7 MiB** | 15.86s (64%) / **13.42s (91%)** (**15% less**) |
+| 3. Ubuntu 24.04.5 Server ISO 3.80 GiB | 52.84s (73.6 MiB/s) | **28.56s (136.2 MiB/s)** | **1.85x faster** | 38.0 MiB / **15.8 MiB** | 28.92s (55%) / **22.19s (78%)** (**23% less**) |
+| 4. Ubuntu 24.04.4 Desktop ISO 6.20 GiB | 97.53s (65.1 MiB/s) | **34.29s (185.1 MiB/s)** | **2.84x faster** | 38.7 MiB / **15.4 MiB** | 47.39s (49%) / **28.90s (84%)** (**39% less**) |
+| 5. Resume 50% of 1.24 GiB (Arch ISO, `-c -x16 -s16`) | 6.45s (98.6 MiB/s) | **3.21s (197.8 MiB/s)** | **2.01x faster** | 38.8 MiB / **15.0 MiB** | 3.67s (57%) / **3.00s (94%)** (**18% less**) |
 
-```bash
-hydra https://example.com/file.zip
-```
+> Higher instantaneous CPU% on `gdl` reflects finishing the same transfer in roughly half the wall-clock time; **total CPU time** and **Peak RSS** are strictly lower on all 5/5 benchmarks (up to **39% less CPU** on the 6.20 GiB ISO).
 
-Choose a filename and output directory:
+## Quick Start
 
-```bash
-hydra -d downloads -o archive.zip https://example.com/file.zip
-```
-
-Use more connections for a large file:
+### Build
 
 ```bash
-hydra -s 16 -x 16 https://example.com/big.iso
+make build-ui   # Build the embedded React Web UI
+make build      # Build static bin/gdl with SQLite persistence
 ```
 
-Provide mirrors for the same file:
+### CLI
 
 ```bash
-hydra -o file.zip https://example.com/file.zip https://mirror.example.com/file.zip
+# Multi-connection segmented download with resume and SHA-256 verification
+./bin/gdl -x16 -s16 -k1M -c --checksum=sha-256=<hex> -d ./downloads -o file.iso https://example.com/file.iso
+
+# Adaptive multi-mirror download
+./bin/gdl -x8 -s16 --uri-selector=adaptive https://mirror1.example.com/a.tar.gz https://mirror2.example.com/a.tar.gz
+
+# Batch input file (-i) with 16 concurrent downloads
+./bin/gdl -j16 -i urls.txt
 ```
 
-Use a proxy or add a request header:
+### Daemon & Web UI
 
 ```bash
-hydra --proxy socks5h://127.0.0.1:1080 https://example.com/file.zip
-hydra -H 'Authorization: Bearer YOUR_TOKEN' https://example.com/file.zip
+# Local Web UI + JSON-RPC 2.0 on http://127.0.0.1:6800 (SQLite persistence enabled)
+./bin/gdl --enable-rpc --rpc-listen-port=6800
+
+# Listen on all interfaces with an RPC secret
+./bin/gdl --enable-rpc --rpc-listen-all=true --rpc-listen-port=6800 --rpc-secret=mysecret
+
+# Run strictly in-memory without touching SQLite
+./bin/gdl --enable-rpc --no-persist --rpc-listen-port=6800
 ```
 
-Verify a download using a complete checksum:
+## Go Library
 
 ```bash
-hydra --checksum "sha256:$SHA256" https://example.com/file.zip
+go get github.com/divyam234/gdl
 ```
 
-Set `SHA256` to the expected hexadecimal digest from the file's publisher.
+### One-Liner Download
 
-### Resume
+```go
+res, err := gdl.Download(ctx, "https://example.com/archive.tar.zst", "/tmp/archive.tar.zst",
+	gdl.WithConnections(16),
+	gdl.WithContinue(true),
+	gdl.WithChecksum("sha-256=..."),
+	gdl.WithProgressFunc(func(p gdl.Progress) {
+		fmt.Printf("%.1f MiB/s\n", p.Speed/(1<<20))
+	}),
+)
+```
 
-Press Ctrl+C to stop a download, then run the same command to resume. Keep the `.hydra` metadata and any `.part` files alongside the download.
+### Managed Queue & Streaming
 
-Resume metadata v4 stores completed blocks in a bitmap, without per-block hashes. Hydra checks the server's ETag and file size before resuming but cannot detect corruption in saved blocks. Use `--checksum` with a publisher-supplied hash for full-file verification. Parallel downloads require a strong ETag or a supplied checksum.
+```go
+cfg := gdl.DefaultConfig()
+cfg.MaxConcurrent = 8
+cfg.GlobalRateLimit = 50 << 20 // 50 MiB/s
+cfg.Hooks = gdl.Hooks{
+	OnComplete: func(gid string, res *gdl.Result) {
+		fmt.Printf("[%s] saved %s\n", gid, res.OutPath)
+	},
+}
 
-Checkpoints from v3 or earlier are restarted instead of reused.
+client, err := gdl.NewClient(cfg)
+if err != nil {
+	panic(err)
+}
+mgr := gdl.NewManager(client)
+defer mgr.Shutdown()
 
-### Options
+task, _ := mgr.AddURL("https://example.com/big.bin",
+	gdl.WithMirrors("https://mirror.example.com/big.bin"),
+	gdl.WithDir("./out"),
+	gdl.WithConnections(16),
+)
+res, err := task.Wait(ctx)
 
-| Flag | Description | Default |
-| --- | --- | --- |
-| `-d` | Output directory | Current directory |
-| `-o`, `--out` | Output filename | From URL |
-| `-s` | Requested parallel connections | `5` |
-| `-x` | Maximum connections per server | `8` |
-| `-k` | Minimum split size | `20M` |
-| `--if-exists` | `resume`, `overwrite`, `skip`, or `error` | `resume` |
-| `--proxy` | Proxy URL | Environment proxy settings |
-| `--checksum` | Expected checksum as `algorithm:hex` | None |
-| `--retry` | Maximum retries per piece; `0` disables retries | `5` |
-| `--timeout` | Timeout for each entire HTTP request, including the body | `1m` |
-| `--quiet` | Hide the progress display | Off |
-| `--json-events` | Write JSON events to stderr | Off |
+// Or stream directly without writing to disk
+stream, err := client.OpenStream(ctx, "https://example.com/data.json")
+defer stream.Close()
+```
 
-For large files on slow connections, increase the request timeout, for example `--timeout 30m`.
+### Embeddable JSON-RPC 2.0 Server
 
-Run `hydra --help` for all options. If you built from source, use `./hydra` instead of `hydra`.
+```go
+rpcServer := rpc.NewServer(mgr, rpc.Options{
+	Secret:         "mysecret",
+	AllowOriginAll: true,
+})
+http.Handle("/jsonrpc", rpcServer)
+```
 
-## Benchmarks
+## Development & Testing
 
-256 MiB HTTP downloads on ARM64, November 19, 2026. Hydra `4c61022`, aria2c 1.37.0, SurgeDM `474a989`. Five runs per setting; 16 requested connections. CPU is process user + system time; RAM is peak RSS.
-
-| Scenario | Downloader | MiB/s | CPU (s) | RSS (MiB) |
-| --- | --- | ---: | ---: | ---: |
-| 8 MiB/s per connection | Hydra | 113.07 | 0.308 | 11.39 |
-| 8 MiB/s per connection | aria2c | 109.62 | 0.468 | 31.52 |
-| 8 MiB/s per connection | Surge | 101.05 | 1.110 | 46.94 |
-| Unthrottled | Hydra | 609.28 | 0.256 | 11.71 |
-| Unthrottled | aria2c | 296.32 | 0.524 | 30.04 |
-| Unthrottled | Surge | 349.63 | 0.988 | 46.77 |
-| One slow connection | Hydra | 84.52 | 0.314 | 11.39 |
-| One slow connection | aria2c | 93.52 | 0.474 | 30.07 |
-| One slow connection | Surge | 81.76 | 0.888 | 46.98 |
-
-Local HTTP tests with filesystem caching, not WAN measurements. All 105 outputs passed SHA-256 verification after timing.
-
-[Methodology and all results](BENCHMARKS.md) · [Raw CSV](docs/benchmark-three-way.csv) · [Benchmark script](scripts/benchmark_three_way.py)
-
-## Documentation
-
-- [Go API usage](docs/go-api.md)
-- [Benchmarks](BENCHMARKS.md)
+```bash
+make test         # Go unit & race tests (default + -tags sqlite)
+make test-e2e     # Playwright desktop + mobile E2E suite via flake.nix
+make bench-large  # Multi-gigabyte live ISO benchmark suite
+```

@@ -18,6 +18,17 @@ jobs:
 
       - name: Set up Go
         uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Build embedded Web UI
+        run: |
+          cd ui
+          bun install --frozen-lockfile
+          bun run build
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v7

@@ -1,0 +1,262 @@
+export interface Aria2Uri {
+  uri: string;
+  status: string;
+}
+
+export interface Aria2File {
+  index: string;
+  path: string;
+  length: string;
+  completedLength: string;
+  selected: string;
+  uris: Aria2Uri[];
+}
+
+export interface Aria2TaskStatus {
+  gid: string;
+  status: "active" | "waiting" | "paused" | "error" | "complete" | "removed";
+  totalLength: string;
+  completedLength: string;
+  uploadLength: string;
+  downloadSpeed: string;
+  uploadSpeed: string;
+  connections: string;
+  dir: string;
+  category?: string;
+  files?: Aria2File[];
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export interface Aria2GlobalStat {
+  downloadSpeed: string;
+  uploadSpeed: string;
+  numActive: string;
+  numWaiting: string;
+  numStopped: string;
+  numStoppedTotal: string;
+}
+
+export interface Aria2Version {
+  version: string;
+  enabledFeatures: string[];
+}
+
+export interface GdlTelemetry {
+  downloadSpeed: number;
+  numActive: number;
+  numWaiting: number;
+  numStopped: number;
+  memAllocBytes: number;
+  memSysBytes: number;
+  rssBytes: number;
+  goroutines: number;
+  gomaxprocs: number;
+  numCPU: number;
+  uptimeSec: number;
+  hostConnections: Record<string, number>;
+  totalConns: number;
+  persistenceMode?: "sqlite" | "memory";
+}
+
+export interface SegmentBlock {
+  index: number;
+  start: number;
+  end: number;
+  status: "completed" | "active" | "pending";
+}
+
+export interface MirrorStats {
+  URI?: string;
+  uri?: string;
+  ActiveConns?: number;
+  activeConns?: number;
+  EWMA?: number;
+  ewma?: number;
+  BytesDone?: number;
+  bytesDone?: number;
+  Failures?: number;
+  failures?: number;
+  Cooldown?: boolean;
+  cooldown?: boolean;
+}
+
+export interface GdlTaskDetail {
+  gid: string;
+  status: string;
+  uris: string[];
+  dir: string;
+  out: string;
+  outPath: string;
+  totalLength: number;
+  completedLength: number;
+  downloadSpeed: number;
+  connections: number;
+  split: number;
+  maxConnPerServer: number;
+  category?: string;
+  minSplitSize?: number;
+  rateLimit?: number;
+  lowestSpeedLimit?: number;
+  userAgent?: string;
+  referer?: string;
+  checksum: string;
+  errorMessage?: string;
+  resumed: boolean;
+  segments: SegmentBlock[];
+  mirrors: MirrorStats[];
+}
+
+export interface GdlCategory {
+  name: string;
+  dir?: string;
+  color?: string;
+  extensions?: string[];
+}
+
+export interface GdlTaskEditPayload {
+  uris?: string[];
+  category?: string;
+  split?: number;
+  maxConnectionPerServer?: number;
+  minSplitSize?: string;
+  maxDownloadLimit?: string;
+  lowestSpeedLimit?: string;
+  userAgent?: string;
+  referer?: string;
+}
+
+export interface RpcConfig {
+  url: string;
+  secret: string;
+}
+
+let reqSeq = 1;
+
+export class RpcError extends Error {
+  code: number;
+  constructor(code: number, message: string) {
+    super(message);
+    this.name = "RpcError";
+    this.code = code;
+  }
+}
+
+export async function rpcCall<T>(
+  cfg: RpcConfig,
+  method: string,
+  params: unknown[] = [],
+  signal?: AbortSignal,
+): Promise<T> {
+  const finalParams =
+    cfg.secret && !method.startsWith("system.")
+      ? [`token:${cfg.secret}`, ...params]
+      : params;
+
+  const endpoint = cfg.url.trim() || "/jsonrpc";
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: `gdl-${reqSeq++}`,
+      method,
+      params: finalParams,
+    }),
+    signal,
+  });
+
+  if (!res.ok) {
+    throw new RpcError(res.status, `HTTP ${res.status} from ${endpoint}`);
+  }
+
+  const payload = (await res.json()) as {
+    result?: T;
+    error?: { code: number; message: string };
+  };
+
+  if (payload.error) {
+    throw new RpcError(payload.error.code, payload.error.message);
+  }
+  return payload.result as T;
+}
+
+export const gdlRpc = {
+  tellActive: (cfg: RpcConfig, signal?: AbortSignal) =>
+    rpcCall<Aria2TaskStatus[]>(cfg, "aria2.tellActive", [], signal),
+
+  tellWaiting: (cfg: RpcConfig, offset = 0, num = 100, signal?: AbortSignal) =>
+    rpcCall<Aria2TaskStatus[]>(cfg, "aria2.tellWaiting", [offset, num], signal),
+
+  tellStopped: (cfg: RpcConfig, offset = 0, num = 200, signal?: AbortSignal) =>
+    rpcCall<Aria2TaskStatus[]>(cfg, "aria2.tellStopped", [offset, num], signal),
+
+  getGlobalStat: (cfg: RpcConfig, signal?: AbortSignal) =>
+    rpcCall<Aria2GlobalStat>(cfg, "aria2.getGlobalStat", [], signal),
+
+  getTelemetry: (cfg: RpcConfig, signal?: AbortSignal) =>
+    rpcCall<GdlTelemetry>(cfg, "gdl.getTelemetry", [], signal),
+
+  tellTaskDetail: (cfg: RpcConfig, gid: string, signal?: AbortSignal) =>
+    rpcCall<GdlTaskDetail>(cfg, "gdl.tellTaskDetail", [gid], signal),
+
+  getOption: (cfg: RpcConfig, gid: string, signal?: AbortSignal) =>
+    rpcCall<Record<string, string>>(cfg, "aria2.getOption", [gid], signal),
+
+  changeOption: (cfg: RpcConfig, gid: string, options: Record<string, string>) =>
+    rpcCall<string>(cfg, "aria2.changeOption", [gid, options]),
+
+  getGlobalOption: (cfg: RpcConfig, signal?: AbortSignal) =>
+    rpcCall<Record<string, string>>(cfg, "aria2.getGlobalOption", [], signal),
+
+  changeGlobalOption: (cfg: RpcConfig, options: Record<string, string>) =>
+    rpcCall<string>(cfg, "aria2.changeGlobalOption", [options]),
+
+  exportConfig: (cfg: RpcConfig) => rpcCall<string>(cfg, "gdl.exportConfig", []),
+
+  getVersion: (cfg: RpcConfig, signal?: AbortSignal) =>
+    rpcCall<Aria2Version>(cfg, "aria2.getVersion", [], signal),
+
+  addUri: (cfg: RpcConfig, uris: string[], options: Record<string, string> = {}) =>
+    rpcCall<string>(cfg, "aria2.addUri", [uris, options]),
+
+  addMetalink: (
+    cfg: RpcConfig,
+    metalinkBase64: string,
+    options: Record<string, string> = {},
+  ) => rpcCall<string[]>(cfg, "aria2.addMetalink", [metalinkBase64, options]),
+
+  pause: (cfg: RpcConfig, gid: string) =>
+    rpcCall<string>(cfg, "aria2.pause", [gid]),
+
+  unpause: (cfg: RpcConfig, gid: string) =>
+    rpcCall<string>(cfg, "aria2.unpause", [gid]),
+
+  remove: (cfg: RpcConfig, gid: string) =>
+    rpcCall<string>(cfg, "aria2.remove", [gid]),
+
+  forceRemove: (cfg: RpcConfig, gid: string) =>
+    rpcCall<string>(cfg, "aria2.forceRemove", [gid]),
+
+  pauseAll: (cfg: RpcConfig) => rpcCall<string>(cfg, "aria2.pauseAll", []),
+
+  unpauseAll: (cfg: RpcConfig) => rpcCall<string>(cfg, "aria2.unpauseAll", []),
+
+  purgeDownloadResult: (cfg: RpcConfig) =>
+    rpcCall<string>(cfg, "aria2.purgeDownloadResult", []),
+
+  removeDownloadResult: (cfg: RpcConfig, gid: string) =>
+    rpcCall<string>(cfg, "aria2.removeDownloadResult", [gid]),
+
+  listCategories: (cfg: RpcConfig, signal?: AbortSignal) =>
+    rpcCall<GdlCategory[]>(cfg, "gdl.listCategories", [], signal),
+
+  saveCategory: (cfg: RpcConfig, cat: GdlCategory) =>
+    rpcCall<GdlCategory>(cfg, "gdl.saveCategory", [cat]),
+
+  deleteCategory: (cfg: RpcConfig, name: string) =>
+    rpcCall<string>(cfg, "gdl.deleteCategory", [name]),
+
+  editTask: (cfg: RpcConfig, gid: string, edit: GdlTaskEditPayload) =>
+    rpcCall<string>(cfg, "gdl.editTask", [gid, edit]),
+};

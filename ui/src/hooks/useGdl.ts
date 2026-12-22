@@ -1,0 +1,323 @@
+import { useEffect, useRef } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useStore } from "@tanstack/react-store";
+import { toast } from "sonner";
+import {
+  gdlRpc,
+  type GdlCategory,
+  type GdlTaskEditPayload,
+  type RpcConfig,
+} from "../lib/rpc";
+import { uiActions, uiStore } from "../store/uiStore";
+
+export function useRpcConfig(): RpcConfig {
+  const url = useStore(uiStore, (s) => s.rpcUrl);
+  const secret = useStore(uiStore, (s) => s.rpcSecret);
+  return { url, secret };
+}
+
+export function useTelemetry() {
+  const cfg = useRpcConfig();
+  const prevCountsRef = useRef<{ active: number; stopped: number } | null>(null);
+
+  const query = useQuery({
+    queryKey: ["gdl", "telemetry", cfg.url, cfg.secret],
+    queryFn: ({ signal }) => gdlRpc.getTelemetry(cfg, signal),
+    refetchInterval: (q) => ((q.state.data?.numActive ?? 0) > 0 ? 750 : 2000),
+    retry: 1,
+  });
+
+  useEffect(() => {
+    if (!query.data) return;
+    uiActions.pushSpeedSample(query.data.downloadSpeed, query.data.totalConns);
+
+    const prev = prevCountsRef.current;
+    if (prev) {
+      if (query.data.numActive > prev.active) {
+        uiActions.pushEngineEvent(
+          "STATE",
+          `Active transfers: ${query.data.numActive} (${query.data.totalConns} TCP sockets)`,
+        );
+      } else if (query.data.numStopped > prev.stopped) {
+        uiActions.pushEngineEvent(
+          "STATE",
+          `Transfer finished (history total: ${query.data.numStopped})`,
+        );
+      }
+    }
+    prevCountsRef.current = {
+      active: query.data.numActive,
+      stopped: query.data.numStopped,
+    };
+  }, [query.dataUpdatedAt, query.data]);
+
+  return query;
+}
+
+export function useActiveDownloads() {
+  const cfg = useRpcConfig();
+  return useQuery({
+    queryKey: ["gdl", "active", cfg.url, cfg.secret],
+    queryFn: ({ signal }) => gdlRpc.tellActive(cfg, signal),
+    refetchInterval: (q) => ((q.state.data?.length ?? 0) > 0 ? 600 : 1800),
+    retry: 1,
+  });
+}
+
+export function useWaitingDownloads() {
+  const cfg = useRpcConfig();
+  return useQuery({
+    queryKey: ["gdl", "waiting", cfg.url, cfg.secret],
+    queryFn: ({ signal }) => gdlRpc.tellWaiting(cfg, 0, 200, signal),
+    refetchInterval: 2000,
+    retry: 1,
+  });
+}
+
+export function useStoppedDownloads() {
+  const cfg = useRpcConfig();
+  return useQuery({
+    queryKey: ["gdl", "stopped", cfg.url, cfg.secret],
+    queryFn: ({ signal }) => gdlRpc.tellStopped(cfg, 0, 200, signal),
+    refetchInterval: 3000,
+    retry: 1,
+  });
+}
+
+export function useTaskDetail(gid: string | null) {
+  const cfg = useRpcConfig();
+  return useQuery({
+    queryKey: ["gdl", "detail", gid, cfg.url, cfg.secret],
+    queryFn: ({ signal }) => gdlRpc.tellTaskDetail(cfg, gid!, signal),
+    enabled: Boolean(gid),
+    refetchInterval: (q) => {
+      const status = q.state.data?.status;
+      if (status === "active") return 700;
+      if (status === "waiting" || status === "paused") return 2500;
+      return false;
+    },
+    retry: 1,
+  });
+}
+
+export function useTaskOption(gid: string | null) {
+  const cfg = useRpcConfig();
+  return useQuery({
+    queryKey: ["gdl", "taskOption", gid, cfg.url, cfg.secret],
+    queryFn: ({ signal }) => gdlRpc.getOption(cfg, gid!, signal),
+    enabled: Boolean(gid),
+    staleTime: 5_000,
+    retry: 1,
+  });
+}
+
+export function useGlobalOptions() {
+  const cfg = useRpcConfig();
+  return useQuery({
+    queryKey: ["gdl", "globalOption", cfg.url, cfg.secret],
+    queryFn: ({ signal }) => gdlRpc.getGlobalOption(cfg, signal),
+    staleTime: 10_000,
+    retry: 1,
+  });
+}
+
+export function useEngineVersion() {
+  const cfg = useRpcConfig();
+  return useQuery({
+    queryKey: ["gdl", "version", cfg.url, cfg.secret],
+    queryFn: ({ signal }) => gdlRpc.getVersion(cfg, signal),
+    staleTime: 60_000,
+    retry: 1,
+  });
+}
+
+export function useCategories() {
+  const cfg = useRpcConfig();
+  return useQuery({
+    queryKey: ["gdl", "categories", cfg.url, cfg.secret],
+    queryFn: ({ signal }) => gdlRpc.listCategories(cfg, signal),
+    staleTime: 10_000,
+    retry: 1,
+  });
+}
+
+export function useDownloadMutations() {
+  const cfg = useRpcConfig();
+  const qc = useQueryClient();
+
+  const invalidateAll = () => {
+    void qc.invalidateQueries({ queryKey: ["gdl"] });
+  };
+
+  const addUri = useMutation({
+    mutationFn: ({ uris, options }: { uris: string[]; options?: Record<string, string> }) =>
+      gdlRpc.addUri(cfg, uris, options),
+    onSuccess: (gid, vars) => {
+      uiActions.pushEngineEvent(
+        "QUEUE",
+        `Added #${gid.slice(0, 8)} (${vars.uris.length} URI${vars.uris.length === 1 ? "" : "s"})`,
+      );
+      toast.success("Download queued");
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const addMetalink = useMutation({
+    mutationFn: ({ base64, options }: { base64: string; options?: Record<string, string> }) =>
+      gdlRpc.addMetalink(cfg, base64, options),
+    onSuccess: (gids) => {
+      uiActions.pushEngineEvent("QUEUE", `Queued ${gids.length} metalink job(s)`);
+      toast.success(`Queued ${gids.length} metalink download(s)`);
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const pause = useMutation({
+    mutationFn: (gid: string) => gdlRpc.pause(cfg, gid),
+    onSuccess: (_res, gid) => {
+      uiActions.pushEngineEvent("STATE", `Paused #${gid.slice(0, 8)}`);
+      toast.info("Download paused");
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const unpause = useMutation({
+    mutationFn: (gid: string) => gdlRpc.unpause(cfg, gid),
+    onSuccess: (_res, gid) => {
+      uiActions.pushEngineEvent("STATE", `Resumed #${gid.slice(0, 8)}`);
+      toast.success("Download resumed");
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const remove = useMutation({
+    mutationFn: (gid: string) => gdlRpc.forceRemove(cfg, gid),
+    onSuccess: (_res, gid) => {
+      uiActions.pushEngineEvent("STATE", `Removed #${gid.slice(0, 8)}`);
+      toast.info("Download removed");
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const pauseAll = useMutation({
+    mutationFn: () => gdlRpc.pauseAll(cfg),
+    onSuccess: () => {
+      uiActions.pushEngineEvent("STATE", "Paused all active downloads");
+      toast.info("Paused all active downloads");
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const unpauseAll = useMutation({
+    mutationFn: () => gdlRpc.unpauseAll(cfg),
+    onSuccess: () => {
+      uiActions.pushEngineEvent("STATE", "Resumed all downloads");
+      toast.success("Resumed all downloads");
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const purgeStopped = useMutation({
+    mutationFn: () => gdlRpc.purgeDownloadResult(cfg),
+    onSuccess: () => {
+      uiActions.pushEngineEvent("STATE", "Purged completed/stopped history");
+      toast.success("History purged");
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const removeStopped = useMutation({
+    mutationFn: (gid: string) => gdlRpc.removeDownloadResult(cfg, gid),
+    onSuccess: () => {
+      toast.info("Removed from history");
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const changeTaskOption = useMutation({
+    mutationFn: ({ gid, options }: { gid: string; options: Record<string, string> }) =>
+      gdlRpc.changeOption(cfg, gid, options),
+    onSuccess: (_res, vars) => {
+      uiActions.pushEngineEvent("OPT", `Updated options for #${vars.gid.slice(0, 8)}`);
+      toast.success("Transfer options updated");
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const saveGlobalOptions = useMutation({
+    mutationFn: (options: Record<string, string>) => gdlRpc.changeGlobalOption(cfg, options),
+    onSuccess: (_res, options) => {
+      uiActions.pushEngineEvent(
+        "OPT",
+        `Applied ${Object.keys(options).length} global option(s)`,
+      );
+      toast.success("Global engine options updated");
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const exportConfig = useMutation({
+    mutationFn: () => gdlRpc.exportConfig(cfg),
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const saveCategory = useMutation({
+    mutationFn: (cat: GdlCategory) => gdlRpc.saveCategory(cfg, cat),
+    onSuccess: (saved) => {
+      uiActions.pushEngineEvent("OPT", `Saved category "${saved.name}"`);
+      toast.success(`Category "${saved.name}" saved`);
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const deleteCategory = useMutation({
+    mutationFn: (name: string) => gdlRpc.deleteCategory(cfg, name),
+    onSuccess: (_res, name) => {
+      uiActions.pushEngineEvent("OPT", `Deleted category "${name}"`);
+      toast.info(`Category "${name}" deleted`);
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const editTask = useMutation({
+    mutationFn: ({ gid, edit }: { gid: string; edit: GdlTaskEditPayload }) =>
+      gdlRpc.editTask(cfg, gid, edit),
+    onSuccess: (_res, vars) => {
+      uiActions.pushEngineEvent("OPT", `Updated parameters for #${vars.gid.slice(0, 8)}`);
+      toast.success("Download parameters updated");
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  return {
+    addUri,
+    addMetalink,
+    pause,
+    unpause,
+    remove,
+    pauseAll,
+    unpauseAll,
+    purgeStopped,
+    removeStopped,
+    changeTaskOption,
+    saveGlobalOptions,
+    exportConfig,
+    saveCategory,
+    deleteCategory,
+    editTask,
+  };
+}

@@ -1,0 +1,481 @@
+package gdl
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/divyam234/gdl/engine"
+	"github.com/divyam234/gdl/protocol"
+	"github.com/divyam234/gdl/ratelimit"
+)
+
+// Status represents a download task's lifecycle state (matching aria2c RPC states).
+type Status string
+
+const (
+	StatusWaiting  Status = "waiting"
+	StatusActive   Status = "active"
+	StatusPaused   Status = "paused"
+	StatusComplete Status = "complete"
+	StatusError    Status = "error"
+	StatusRemoved  Status = "removed"
+)
+
+// Client is a reusable, high-performance download client with pooled HTTP/1.1 & HTTP/2 transports.
+type Client struct {
+	cfg           Config
+	globalLimiter *ratelimit.Limiter
+	http1Client   *http.Client
+	http2Client   *http.Client
+	cookieJar     http.CookieJar
+	netrc         *engine.Netrc
+	mu            sync.RWMutex
+	closed        bool
+}
+
+// NewClient constructs a configured Client ready for concurrent downloads.
+func NewClient(cfg Config) (*Client, error) {
+	if cfg.MaxConcurrent <= 0 {
+		cfg.MaxConcurrent = 5
+	}
+	if cfg.Split <= 0 {
+		cfg.Split = 8
+	}
+	if cfg.MaxConnPerServer <= 0 {
+		cfg.MaxConnPerServer = cfg.Split
+	}
+	if cfg.MinSplitSize <= 0 {
+		cfg.MinSplitSize = 1 << 20
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 60 * time.Second
+	}
+	if cfg.ConnectTimeout <= 0 {
+		cfg.ConnectTimeout = 30 * time.Second
+	}
+	if cfg.UserAgent == "" {
+		cfg.UserAgent = "gdl/1.0 (aria2-compat)"
+	}
+
+	jar, err := engine.LoadCookiesFile(cfg.LoadCookiesPath)
+	if err != nil {
+		return nil, fmt.Errorf("load cookies: %w", err)
+	}
+
+	var netrc *engine.Netrc
+	if !cfg.NoNetrc {
+		netrc, _ = engine.LoadNetrc(cfg.NetrcPath)
+	}
+
+	trCfg := engine.TransportConfig{
+		ConnectTimeout:   cfg.ConnectTimeout,
+		Timeout:          cfg.Timeout,
+		DisableIPv6:      cfg.DisableIPv6,
+		Interface:        cfg.Interface,
+		CheckCertificate: cfg.CheckCertificate,
+		CACertPath:       cfg.CACertPath,
+		ClientCertPath:   cfg.ClientCertPath,
+		ClientKeyPath:    cfg.ClientKeyPath,
+		AllProxy:         cfg.AllProxy,
+		AllProxyUser:     cfg.AllProxyUser,
+		AllProxyPasswd:   cfg.AllProxyPasswd,
+		HTTPProxy:        cfg.HTTPProxy,
+		HTTPProxyUser:    cfg.HTTPProxyUser,
+		HTTPProxyPasswd:  cfg.HTTPProxyPasswd,
+		HTTPSProxy:       cfg.HTTPSProxy,
+		HTTPSProxyUser:   cfg.HTTPSProxyUser,
+		HTTPSProxyPasswd: cfg.HTTPSProxyPasswd,
+		NoProxy:          cfg.NoProxy,
+		MinTLSVersion:    cfg.MinTLSVersion,
+		DisableKeepAlive: cfg.DisableKeepAlive,
+		MaxConnsPerHost:  max(cfg.MaxConnPerServer*cfg.MaxConcurrent, 64),
+		RecvBufSize:      cfg.SocketRecvBufSize,
+	}
+
+	tr1Cfg := trCfg
+	tr1Cfg.ForceHTTP1 = true
+	tr1, err := engine.BuildTransport(tr1Cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	var http2Client *http.Client
+	if cfg.UseHTTP2Batch {
+		tr2Cfg := trCfg
+		tr2Cfg.ForceHTTP1 = false
+		tr2, err := engine.BuildTransport(tr2Cfg)
+		if err != nil {
+			return nil, err
+		}
+		http2Client = &http.Client{Transport: tr2, Jar: jar}
+	}
+
+	return &Client{
+		cfg:           cfg,
+		globalLimiter: ratelimit.New(cfg.GlobalRateLimit),
+		http1Client:   &http.Client{Transport: tr1, Jar: jar},
+		http2Client:   http2Client,
+		cookieJar:     jar,
+		netrc:         netrc,
+	}, nil
+}
+
+// Download is a convenience one-liner that downloads rawURL to destPath (or directory if destPath is empty).
+func Download(ctx context.Context, rawURL, destPath string, opts ...Option) (*Result, error) {
+	c, err := NewClient(DefaultConfig())
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	req := Request{URIs: []string{rawURL}}
+	if destPath != "" {
+		req.Dir = filepath.Dir(destPath)
+		req.Out = filepath.Base(destPath)
+	}
+	for _, opt := range opts {
+		opt(&req)
+	}
+	return c.Do(ctx, req)
+}
+
+// DownloadMirrors downloads a single file from multiple mirror URIs to destPath.
+func DownloadMirrors(ctx context.Context, uris []string, destPath string, opts ...Option) (*Result, error) {
+	c, err := NewClient(DefaultConfig())
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	req := Request{URIs: append([]string(nil), uris...)}
+	if destPath != "" {
+		req.Dir = filepath.Dir(destPath)
+		req.Out = filepath.Base(destPath)
+	}
+	for _, opt := range opts {
+		opt(&req)
+	}
+	return c.Do(ctx, req)
+}
+
+// SetGlobalRateLimit dynamically updates the client-wide download speed cap (bytes/sec, 0 = unlimited).
+func (c *Client) SetGlobalRateLimit(bytesPerSec int64) {
+	c.mu.Lock()
+	c.cfg.GlobalRateLimit = bytesPerSec
+	c.mu.Unlock()
+	c.globalLimiter.SetLimit(bytesPerSec)
+}
+
+// ConfigSnapshot returns a copy of the client's current Config.
+func (c *Client) ConfigSnapshot() Config {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.cfg
+}
+
+// UpdateConfig atomically updates the client's Config under the write lock.
+func (c *Client) UpdateConfig(fn func(*Config)) {
+	c.mu.Lock()
+	fn(&c.cfg)
+	limit := c.cfg.GlobalRateLimit
+	c.mu.Unlock()
+	c.globalLimiter.SetLimit(limit)
+}
+
+// Do executes a single Request synchronously using the appropriate protocol handler.
+func (c *Client) Do(ctx context.Context, req Request) (*Result, error) {
+	if len(req.URIs) == 0 {
+		return nil, errors.New("gdl: no URIs specified")
+	}
+
+	// Reject torrents / magnets explicitly.
+	for _, u := range req.URIs {
+		lu := strings.ToLower(strings.TrimSpace(u))
+		if strings.HasPrefix(lu, "magnet:") || strings.HasSuffix(lu, ".torrent") {
+			return nil, engine.ErrTorrentUnsupported
+		}
+	}
+
+	first := strings.ToLower(strings.TrimSpace(req.URIs[0]))
+	switch {
+	case strings.HasPrefix(first, "ftp://"):
+		return c.doFTP(ctx, req)
+	case strings.HasPrefix(first, "sftp://"):
+		return c.doSFTP(ctx, req)
+	default:
+		return c.doHTTP(ctx, req)
+	}
+}
+
+func (c *Client) doHTTP(ctx context.Context, req Request) (*Result, error) {
+	c.mu.RLock()
+	cfg := c.cfg
+	c.mu.RUnlock()
+
+	jcfg := engine.JobConfig{
+		URIs:            req.URIs,
+		Dir:             coalesceStr(req.Dir, cfg.Dir),
+		Out:             req.Out,
+		Split:           coalesceInt(req.Split, cfg.Split),
+		MaxConnPerServ:  coalesceInt(req.MaxConnPerServer, cfg.MaxConnPerServer),
+		MinSplitSize:    coalesceInt64(req.MinSplitSize, cfg.MinSplitSize),
+		FileAllocation:  coalesceStr(req.FileAllocation, cfg.FileAllocation),
+		Continue:        coalesceBool(req.Continue, cfg.Continue),
+		AllowOverwrite:  coalesceBool(req.AllowOverwrite, cfg.AllowOverwrite),
+		AutoFileRename:  coalesceBool(req.AutoFileRename, cfg.AutoFileRename),
+		RemoveControl:   coalesceBool(req.RemoveControl, cfg.RemoveControl),
+		Checksum:        req.Checksum,
+		DryRun:          req.DryRun,
+		RemoteTime:      coalesceBool(req.RemoteTime, cfg.RemoteTime),
+		ConditionalGet:  coalesceBool(req.ConditionalGet, cfg.ConditionalGet),
+		AcceptGzip:      coalesceBool(req.AcceptGzip, cfg.AcceptGzip),
+		NoCache:         coalesceBool(req.NoCache, cfg.NoCache),
+		URISelector:     coalesceStr(req.URISelector, cfg.URISelector),
+		UserAgent:       coalesceStr(req.UserAgent, cfg.UserAgent),
+		Referer:         coalesceStr(req.Referer, cfg.Referer),
+		Headers:         mergeHeaders(cfg.Headers, req.Headers),
+		HTTPUser:        coalesceStr(req.HTTPUser, cfg.HTTPUser),
+		HTTPPasswd:      coalesceStr(req.HTTPPasswd, cfg.HTTPPasswd),
+		MaxTries:        coalesceInt(req.MaxTries, cfg.MaxTries),
+		RetryWait:       coalesceDur(req.RetryWait, cfg.RetryWait),
+		Timeout:         coalesceDur(req.Timeout, cfg.Timeout),
+		LowestSpeed:     coalesceInt64(req.LowestSpeedLimit, cfg.LowestSpeedLimit),
+		MaxFileNotFound:       coalesceInt(req.MaxFileNotFound, cfg.MaxFileNotFound),
+		NoFileAllocationLimit: cfg.NoFileAllocationLimit,
+		RetryOn400:            cfg.RetryOn400,
+		RetryOn403:            cfg.RetryOn403,
+		RetryOn406:            cfg.RetryOn406,
+		RetryOnUnknown:        cfg.RetryOnUnknown,
+		UseHead:               cfg.UseHead,
+		GlobalLimiter:   c.globalLimiter,
+		CookieJar:       c.cookieJar,
+		Netrc:           c.netrc,
+		HTTP1Client:     c.http1Client,
+		HTTP2Client:     c.http2Client,
+		UseHTTP2:        req.UseHTTP2 || cfg.UseHTTP2Batch,
+		OnProgress:      req.OnProgress,
+		ProgressTick:    req.ProgressTick,
+	}
+	if req.RateLimit > 0 {
+		jcfg.JobLimiter = ratelimit.New(req.RateLimit)
+	}
+	res, err := engine.Execute(ctx, jcfg)
+	if err == nil && cfg.SaveCookiesPath != "" {
+		_ = engine.SaveCookiesFile(cfg.SaveCookiesPath, c.cookieJar, req.URIs)
+	}
+	return res, err
+}
+
+func (c *Client) doFTP(ctx context.Context, req Request) (*Result, error) {
+	start := time.Now()
+	dir := coalesceStr(req.Dir, c.cfg.Dir)
+	out := req.Out
+	if out == "" {
+		out = filepath.Base(req.URIs[0])
+	}
+	outPath := out
+	if !filepath.IsAbs(outPath) {
+		outPath = filepath.Join(dir, outPath)
+	}
+	var jobLim *ratelimit.Limiter
+	if req.RateLimit > 0 {
+		jobLim = ratelimit.New(req.RateLimit)
+	}
+	n, err := protocol.DownloadFTP(ctx, protocol.FTPConfig{
+		URI:           req.URIs[0],
+		OutPath:       outPath,
+		User:          coalesceStr(req.FTPUser, c.cfg.FTPUser),
+		Password:      coalesceStr(req.FTPPasswd, c.cfg.FTPPasswd),
+		Timeout:       coalesceDur(req.Timeout, c.cfg.Timeout),
+		Continue:      coalesceBool(req.Continue, c.cfg.Continue),
+		Checksum:      req.Checksum,
+		GlobalLimiter: c.globalLimiter,
+		JobLimiter:    jobLim,
+	})
+	if err != nil {
+		return nil, err
+	}
+	dur := time.Since(start)
+	return &Result{
+		OutPath:      outPath,
+		TotalBytes:   n,
+		Downloaded:   n,
+		Duration:     dur,
+		AverageSpeed: float64(n) / max(dur.Seconds(), 1e-6),
+	}, nil
+}
+
+func (c *Client) doSFTP(ctx context.Context, req Request) (*Result, error) {
+	start := time.Now()
+	dir := coalesceStr(req.Dir, c.cfg.Dir)
+	out := req.Out
+	if out == "" {
+		out = filepath.Base(req.URIs[0])
+	}
+	outPath := out
+	if !filepath.IsAbs(outPath) {
+		outPath = filepath.Join(dir, outPath)
+	}
+	var jobLim *ratelimit.Limiter
+	if req.RateLimit > 0 {
+		jobLim = ratelimit.New(req.RateLimit)
+	}
+	n, err := protocol.DownloadSFTP(ctx, protocol.SFTPConfig{
+		URI:           req.URIs[0],
+		OutPath:       outPath,
+		User:          coalesceStr(req.HTTPUser, c.cfg.HTTPUser),
+		Password:      coalesceStr(req.HTTPPasswd, c.cfg.HTTPPasswd),
+		PrivateKey:    c.cfg.ClientKeyPath,
+		Timeout:       coalesceDur(req.Timeout, c.cfg.Timeout),
+		Continue:      coalesceBool(req.Continue, c.cfg.Continue),
+		Checksum:      req.Checksum,
+		GlobalLimiter: c.globalLimiter,
+		JobLimiter:    jobLim,
+	})
+	if err != nil {
+		return nil, err
+	}
+	dur := time.Since(start)
+	return &Result{
+		OutPath:      outPath,
+		TotalBytes:   n,
+		Downloaded:   n,
+		Duration:     dur,
+		AverageSpeed: float64(n) / max(dur.Seconds(), 1e-6),
+	}, nil
+}
+
+// Stream provides direct streaming access to a remote HTTP/HTTPS resource.
+type Stream struct {
+	io.ReadCloser
+	ContentLength int64
+	ContentType   string
+	StatusCode    int
+	Header        http.Header
+}
+
+// OpenStream opens a direct streaming reader for rawURL with client headers, auth, cookies, and proxy.
+func (c *Client) OpenStream(ctx context.Context, rawURL string, opts ...Option) (*Stream, error) {
+	reqOpt := Request{URIs: []string{rawURL}}
+	for _, opt := range opts {
+		opt(&reqOpt)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("User-Agent", coalesceStr(reqOpt.UserAgent, c.cfg.UserAgent))
+	for k, vals := range mergeHeaders(c.cfg.Headers, reqOpt.Headers) {
+		for _, v := range vals {
+			httpReq.Header.Add(k, v)
+		}
+	}
+	if u := coalesceStr(reqOpt.HTTPUser, c.cfg.HTTPUser); u != "" {
+		httpReq.SetBasicAuth(u, coalesceStr(reqOpt.HTTPPasswd, c.cfg.HTTPPasswd))
+	}
+	hc := c.http2Client
+	if hc == nil {
+		hc = c.http1Client
+	}
+	resp, err := hc.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		resp.Body.Close()
+		return nil, &engine.HTTPStatusError{StatusCode: resp.StatusCode, URI: rawURL}
+	}
+	return &Stream{
+		ReadCloser:    resp.Body,
+		ContentLength: resp.ContentLength,
+		ContentType:   resp.Header.Get("Content-Type"),
+		StatusCode:    resp.StatusCode,
+		Header:        resp.Header,
+	}, nil
+}
+
+// Close releases idle network connections.
+func (c *Client) Close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	c.closed = true
+	if tr, ok := c.http1Client.Transport.(*http.Transport); ok {
+		tr.CloseIdleConnections()
+	}
+	if c.http2Client != nil {
+		if tr, ok := c.http2Client.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
+}
+
+func newGID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func coalesceStr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+func coalesceInt(a, b int) int {
+	if a > 0 {
+		return a
+	}
+	return b
+}
+
+func coalesceInt64(a, b int64) int64 {
+	if a > 0 {
+		return a
+	}
+	return b
+}
+
+func coalesceDur(a, b time.Duration) time.Duration {
+	if a > 0 {
+		return a
+	}
+	return b
+}
+
+func coalesceBool(a *bool, def bool) bool {
+	if a != nil {
+		return *a
+	}
+	return def
+}
+
+func mergeHeaders(base, over http.Header) http.Header {
+	if len(base) == 0 && len(over) == 0 {
+		return nil
+	}
+	out := make(http.Header, len(base)+len(over))
+	for k, vals := range base {
+		out[k] = append([]string(nil), vals...)
+	}
+	for k, vals := range over {
+		out[k] = append([]string(nil), vals...)
+	}
+	return out
+}
+
+// unused import guard for atomic if needed in sibling file
+var _ = atomic.Int64{}
