@@ -319,6 +319,24 @@ export function useDownloadMutations() {
     onError: (err: Error) => toast.error(err.message),
   });
 
+  const pruneMissing = useMutation({
+    mutationFn: () => gdlRpc.pruneMissing(cfg),
+    onSuccess: (res) => {
+      const n = res?.removed ?? 0;
+      uiActions.pushEngineEvent(
+        "STATE",
+        `Cleaned ${n} missing file record${n === 1 ? "" : "s"} from history`,
+      );
+      toast.success(
+        n > 0
+          ? `Cleaned ${n} missing record${n === 1 ? "" : "s"}`
+          : "Database is already in sync with disk",
+      );
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
   return {
     addUri,
     addMetalink,
@@ -336,5 +354,6 @@ export function useDownloadMutations() {
     deleteCategory,
     editTask,
     deleteTask,
+    pruneMissing,
   };
 }

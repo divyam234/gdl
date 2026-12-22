@@ -60,6 +60,7 @@ export interface DeleteModalTarget {
   filename: string;
   status: string;
   path?: string;
+  fileMissing?: boolean;
   onDeleted?: () => void;
 }
 

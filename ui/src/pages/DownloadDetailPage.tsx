@@ -13,6 +13,7 @@ import {
   TextField,
 } from "@heroui/react";
 import {
+  AlertTriangle,
   ArrowLeft,
   CheckCircle2,
   Copy,
@@ -57,7 +58,7 @@ export function DownloadDetailPage() {
   const { data: detail, isLoading, isError } = useTaskDetail(gid);
   const { data: taskOpts } = useTaskOption(gid);
   const { data: categories = [] } = useCategories();
-  const { pause, unpause, changeTaskOption, editTask } = useDownloadMutations();
+  const { addUri, pause, unpause, changeTaskOption, editTask } = useDownloadMutations();
 
   const [activeTab, setActiveTab] = useState<DetailTab>("segments");
   const [speedLimit, setSpeedLimit] = useState("");
@@ -188,6 +189,7 @@ export function DownloadDetailPage() {
       path:
         detail.outPath ||
         (detail.dir && detail.out ? `${detail.dir}/${detail.out}` : undefined),
+      fileMissing: detail.fileMissing,
       onDeleted: () => {
         void navigate({ to: "/" });
       },
@@ -376,6 +378,43 @@ export function DownloadDetailPage() {
             <div className="rounded-xl border border-[var(--danger)]/40 bg-[var(--danger)]/10 p-3.5 text-xs text-[var(--danger)]">
               <div className="font-semibold">Transfer Error</div>
               <div className="mt-1 font-mono break-all">{detail.errorMessage}</div>
+            </div>
+          )}
+
+          {/* Warning banner if file was moved or deleted from disk */}
+          {detail.fileMissing && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--warning)]/40 bg-[var(--warning)]/10 p-3.5 text-xs text-[var(--warning)]">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <div>
+                  <div className="font-semibold">File missing on disk</div>
+                  <div className="mt-0.5 text-[var(--foreground)]/80">
+                    {detail.status === "complete"
+                      ? "The downloaded file was moved or deleted outside gdl. You can re-download it or delete this history entry."
+                      : "The partial file was deleted outside gdl. Resuming will restart the transfer from byte 0."}
+                  </div>
+                </div>
+              </div>
+              {detail.status === "complete" && detail.uris && detail.uris.length > 0 && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  isPending={addUri.isPending}
+                  onPress={() =>
+                    addUri.mutate({
+                      uris: detail.uris,
+                      options: {
+                        ...(detail.dir ? { dir: detail.dir } : {}),
+                        ...(detail.out ? { out: detail.out } : {}),
+                        ...(detail.category ? { category: detail.category } : {}),
+                      },
+                    })
+                  }
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Re-download
+                </Button>
+              )}
             </div>
           )}
 

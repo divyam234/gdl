@@ -63,6 +63,7 @@ type taskDetailResponse struct {
 	Checksum         string            `json:"checksum"`
 	ErrorMessage     string            `json:"errorMessage,omitempty"`
 	Resumed          bool              `json:"resumed"`
+	FileMissing      bool              `json:"fileMissing,omitempty"`
 	Segments         []segmentBlock    `json:"segments"`
 	Mirrors          []gdl.MirrorStats `json:"mirrors"`
 }
@@ -199,6 +200,7 @@ func (s *Server) methodTellTaskDetail(params []json.RawMessage) (*taskDetailResp
 		Referer:          snap.Referer,
 		ErrorMessage:     errMsg,
 		Resumed:          snap.Result != nil && snap.Result.Resumed,
+		FileMissing:      snap.FileMissing,
 		Segments:         segments,
 		Mirrors:          mirrors,
 	}, nil

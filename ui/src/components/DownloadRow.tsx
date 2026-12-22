@@ -1,6 +1,7 @@
 import { Button, Chip } from "@heroui/react";
 import {
   Activity,
+  AlertTriangle,
   ChevronRight,
   Globe,
   Layers,
@@ -86,6 +87,14 @@ export function DownloadRow({
             <Chip size="sm" variant="soft" color={statusColor} className="capitalize">
               {task.status}
             </Chip>
+            {task.fileMissing && (
+              <Chip size="sm" variant="soft" color="warning">
+                <span className="inline-flex items-center gap-1">
+                  <AlertTriangle className="h-3 w-3" />
+                  File missing
+                </span>
+              </Chip>
+            )}
             {task.category && (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface-secondary)] px-2 py-0.5 text-[11px] font-medium text-[var(--foreground)]">
                 <span

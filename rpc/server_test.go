@@ -7,11 +7,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/divyam234/gdl"
 	"github.com/divyam234/gdl/rpc"
+	"github.com/divyam234/gdl/state"
 )
 
 func TestJSONRPCAddURIAndTellStatus(t *testing.T) {
@@ -399,5 +401,182 @@ func TestDeleteTaskCleansFilesOnDisk(t *testing.T) {
 	call("gdl.deleteTask", dropGID, map[string]any{"deleteFiles": true})
 	if _, err := os.Stat(dropPath); !os.IsNotExist(err) {
 		t.Fatalf("expected completed file %s to be deleted when deleteFiles=true, err=%v", dropPath, err)
+	}
+}
+
+type memStore struct {
+	mu    sync.Mutex
+	tasks map[string]gdl.TaskRecord
+}
+
+func (s *memStore) SaveTask(rec gdl.TaskRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tasks[rec.GID] = rec
+	return nil
+}
+func (s *memStore) DeleteTask(gid string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.tasks, gid)
+	return nil
+}
+func (s *memStore) PurgeStopped() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for gid, rec := range s.tasks {
+		if rec.Status == gdl.StatusComplete || rec.Status == gdl.StatusError || rec.Status == gdl.StatusRemoved {
+			delete(s.tasks, gid)
+		}
+	}
+	return nil
+}
+func (s *memStore) ListTasks() ([]gdl.TaskRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]gdl.TaskRecord, 0, len(s.tasks))
+	for _, rec := range s.tasks {
+		out = append(out, rec)
+	}
+	return out, nil
+}
+func (s *memStore) GetOptions() (map[string]string, error)  { return nil, nil }
+func (s *memStore) SetOptions(map[string]string) error      { return nil }
+func (s *memStore) ListCategories() ([]gdl.Category, error) { return nil, nil }
+func (s *memStore) SaveCategory(gdl.Category) error         { return nil }
+func (s *memStore) DeleteCategory(string) error             { return nil }
+func (s *memStore) Close() error                            { return nil }
+
+func TestDiskSyncFileMissingAndPruneMissing(t *testing.T) {
+	payload := bytes.Repeat([]byte("disk-sync-test-"), 2048)
+	fileSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "asset.bin", time.Now(), bytes.NewReader(payload))
+	}))
+	defer fileSrv.Close()
+
+	client, err := gdl.NewClient(gdl.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	st := &memStore{tasks: make(map[string]gdl.TaskRecord)}
+	mgr := gdl.NewManager(client)
+	mgr.SetStore(st)
+	defer mgr.Shutdown()
+
+	rpcSrv := httptest.NewServer(rpc.NewServer(mgr, rpc.Options{AllowOriginAll: true}))
+	defer rpcSrv.Close()
+
+	call := func(method string, params ...any) map[string]any {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      "1",
+			"method":  method,
+			"params":  params,
+		})
+		resp, err := http.Post(rpcSrv.URL+"/jsonrpc", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		if out["error"] != nil {
+			t.Fatalf("%s returned error: %v", method, out["error"])
+		}
+		return out
+	}
+
+	dir := t.TempDir()
+	keepPath := filepath.Join(dir, "intact.bin")
+	gonePath := filepath.Join(dir, "deleted_outside.bin")
+
+	keepGID := call("aria2.addUri", []string{fileSrv.URL + "/asset.bin"}, map[string]string{"dir": dir, "out": "intact.bin"})["result"].(string)
+	goneGID := call("aria2.addUri", []string{fileSrv.URL + "/asset.bin"}, map[string]string{"dir": dir, "out": "deleted_outside.bin"})["result"].(string)
+	mgr.WaitAll()
+
+	// Delete one file directly from disk outside gdl.
+	if err := os.Remove(gonePath); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. aria2.tellStopped and gdl.tellTaskDetail should flag fileMissing=true only for the deleted file.
+	stopped := call("aria2.tellStopped", 0, 10)["result"].([]any)
+	if len(stopped) != 2 {
+		t.Fatalf("expected 2 stopped tasks, got %d", len(stopped))
+	}
+	for _, raw := range stopped {
+		item := raw.(map[string]any)
+		gid := item["gid"].(string)
+		missing, _ := item["fileMissing"].(bool)
+		if gid == goneGID && !missing {
+			t.Fatalf("expected fileMissing=true for externally deleted file %s", goneGID)
+		}
+		if gid == keepGID && missing {
+			t.Fatalf("expected fileMissing=false for intact file %s", keepGID)
+		}
+	}
+	detail := call("gdl.tellTaskDetail", goneGID)["result"].(map[string]any)
+	if missing, _ := detail["fileMissing"].(bool); !missing {
+		t.Fatalf("expected tellTaskDetail fileMissing=true, got %+v", detail)
+	}
+
+	// 2. gdl.pruneMissing should remove only the missing record from memory and store.
+	pruneRes := call("gdl.pruneMissing")["result"].(map[string]any)
+	if removed, _ := pruneRes["removed"].(float64); int(removed) != 1 {
+		t.Fatalf("expected removed=1, got %+v", pruneRes)
+	}
+	stoppedAfter := call("aria2.tellStopped", 0, 10)["result"].([]any)
+	if len(stoppedAfter) != 1 || stoppedAfter[0].(map[string]any)["gid"] != keepGID {
+		t.Fatalf("expected only %s to remain after pruneMissing, got %+v", keepGID, stoppedAfter)
+	}
+	if _, exists := st.tasks[goneGID]; exists {
+		t.Fatalf("expected %s to be deleted from store after pruneMissing", goneGID)
+	}
+	if _, err := os.Stat(keepPath); err != nil {
+		t.Fatalf("expected intact file to remain on disk: %v", err)
+	}
+
+	// 3. RestoreFromStore reconciles a paused task whose partial file was deleted from disk.
+	partialPath := filepath.Join(dir, "partial.bin")
+	if err := os.WriteFile(partialPath+".gdl", []byte(`{"version":1}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st2 := &memStore{
+		tasks: map[string]gdl.TaskRecord{
+			"paused-missing": {
+				GID:            "paused-missing",
+				URIs:           []string{fileSrv.URL + "/asset.bin"},
+				Dir:            dir,
+				Out:            "partial.bin",
+				OutPath:        partialPath,
+				Status:         gdl.StatusPaused,
+				TotalBytes:     int64(len(payload)),
+				CompletedBytes: 4096,
+			},
+		},
+	}
+	mgr2 := gdl.NewManager(client)
+	mgr2.SetStore(st2)
+	defer mgr2.Shutdown()
+	if err := mgr2.RestoreFromStore(); err != nil {
+		t.Fatal(err)
+	}
+	snap, ok := mgr2.Get("paused-missing")
+	if !ok {
+		t.Fatal("expected paused-missing task to be restored")
+	}
+	if snap.Progress.CompletedBytes != 0 {
+		t.Fatalf("expected reconciled CompletedBytes=0, got %d", snap.Progress.CompletedBytes)
+	}
+	if st2.tasks["paused-missing"].CompletedBytes != 0 {
+		t.Fatalf("expected reconciled CompletedBytes=0 persisted to store, got %d", st2.tasks["paused-missing"].CompletedBytes)
+	}
+	if _, err := os.Stat(state.ControlPath(partialPath)); !os.IsNotExist(err) {
+		t.Fatalf("expected orphaned .gdl control file to be removed, stat err=%v", err)
 	}
 }

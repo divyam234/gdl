@@ -13,11 +13,12 @@ const INCOMPLETE_STATUSES = new Set(["active", "waiting", "paused", "error"]);
 export function DeleteDownloadModal({ target }: DeleteDownloadModalProps) {
   const { deleteTask } = useDownloadMutations();
   const isIncomplete = target ? INCOMPLETE_STATUSES.has(target.status) : false;
-  const [deleteFiles, setDeleteFiles] = useState(isIncomplete);
+  const isMissing = Boolean(target?.fileMissing);
+  const [deleteFiles, setDeleteFiles] = useState(!isMissing && isIncomplete);
 
   useEffect(() => {
     if (target) {
-      setDeleteFiles(INCOMPLETE_STATUSES.has(target.status));
+      setDeleteFiles(!target.fileMissing && INCOMPLETE_STATUSES.has(target.status));
     }
   }, [target]);
 
@@ -36,7 +37,7 @@ export function DeleteDownloadModal({ target }: DeleteDownloadModalProps) {
 
   const handleConfirm = () => {
     deleteTask.mutate(
-      { gid: target.gid, deleteFiles },
+      { gid: target.gid, deleteFiles: isMissing ? false : deleteFiles },
       {
         onSuccess: () => {
           const cb = target.onDeleted;
@@ -105,31 +106,40 @@ export function DeleteDownloadModal({ target }: DeleteDownloadModalProps) {
             )}
           </div>
 
-          <div className="flex items-start justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-secondary)]/35 px-3.5 py-3">
-            <div className="min-w-0 space-y-0.5">
-              <p className="text-sm font-medium text-[var(--foreground)]">
-                {isIncomplete
-                  ? "Also delete partial file(s) from disk"
-                  : "Also delete file from disk"}
-              </p>
-              <p className="text-xs text-[var(--muted)]">
-                {isIncomplete
-                  ? "Cleans up incomplete data and .gdl resume checkpoint files."
-                  : "Permanently deletes the downloaded file from disk."}
-              </p>
+          {isMissing ? (
+            <div className="flex items-start gap-2.5 rounded-xl border border-[var(--warning)]/35 bg-[var(--warning)]/10 px-3.5 py-3 text-xs text-[var(--warning)]">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                File is already missing from disk — only the database record will be removed.
+              </span>
             </div>
-            <Switch
-              isSelected={deleteFiles}
-              onChange={setDeleteFiles}
-              aria-label="Also delete file from disk"
-            >
-              <Switch.Control>
-                <Switch.Thumb />
-              </Switch.Control>
-            </Switch>
-          </div>
+          ) : (
+            <div className="flex items-start justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-secondary)]/35 px-3.5 py-3">
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-sm font-medium text-[var(--foreground)]">
+                  {isIncomplete
+                    ? "Also delete partial file(s) from disk"
+                    : "Also delete file from disk"}
+                </p>
+                <p className="text-xs text-[var(--muted)]">
+                  {isIncomplete
+                    ? "Cleans up incomplete data and .gdl resume checkpoint files."
+                    : "Permanently deletes the downloaded file from disk."}
+                </p>
+              </div>
+              <Switch
+                isSelected={deleteFiles}
+                onChange={setDeleteFiles}
+                aria-label="Also delete file from disk"
+              >
+                <Switch.Control>
+                  <Switch.Thumb />
+                </Switch.Control>
+              </Switch>
+            </div>
+          )}
 
-          {deleteFiles && target.status === "complete" && (
+          {!isMissing && deleteFiles && target.status === "complete" && (
             <div className="flex items-center gap-2 rounded-lg border border-[var(--danger)]/30 bg-[var(--danger)]/10 px-3 py-2 text-xs text-[var(--danger)]">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
               <span>This permanently deletes the completed file and cannot be undone.</span>
@@ -153,7 +163,7 @@ export function DeleteDownloadModal({ target }: DeleteDownloadModalProps) {
             onPress={handleConfirm}
           >
             <Trash2 className="h-3.5 w-3.5" />
-            {deleteFiles ? "Delete & Clean Files" : "Delete"}
+            {!isMissing && deleteFiles ? "Delete & Clean Files" : "Delete"}
           </Button>
         </div>
       </div>

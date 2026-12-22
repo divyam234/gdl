@@ -24,7 +24,7 @@ type FilterMode = "all" | "complete" | "error";
 export function HistoryPage() {
   const navigate = useNavigate();
   const { data: stopped = [] } = useStoppedDownloads();
-  const { addUri, purgeStopped } = useDownloadMutations();
+  const { addUri, purgeStopped, pruneMissing } = useDownloadMutations();
   const searchQuery = useStore(uiStore, (s) => s.searchQuery);
   const [filter, setFilter] = useState<FilterMode>("all");
   const { data: categories = [] } = useCategories();
@@ -60,16 +60,18 @@ export function HistoryPage() {
   const stats = useMemo(() => {
     let complete = 0;
     let error = 0;
+    let missing = 0;
     let totalBytes = 0;
     for (const t of stopped) {
       if (t.status === "complete") {
         complete++;
+        if (t.fileMissing) missing++;
         totalBytes += Number(t.totalLength) || Number(t.completedLength) || 0;
       } else {
         error++;
       }
     }
-    return { all: stopped.length, complete, error, totalBytes };
+    return { all: stopped.length, complete, error, missing, totalBytes };
   }, [stopped]);
 
   return (
@@ -84,15 +86,28 @@ export function HistoryPage() {
           </p>
         </div>
 
-        <Button
-          size="sm"
-          variant="danger-soft"
-          isDisabled={stopped.length === 0}
-          onPress={() => purgeStopped.mutate()}
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-          Purge History
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {stats.missing > 0 && (
+            <Button
+              size="sm"
+              variant="secondary"
+              isPending={pruneMissing.isPending}
+              onPress={() => pruneMissing.mutate()}
+            >
+              <AlertTriangle className="h-3.5 w-3.5 text-[var(--warning)]" />
+              Clean Missing ({stats.missing})
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="danger-soft"
+            isDisabled={stopped.length === 0}
+            onPress={() => purgeStopped.mutate()}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            Purge History
+          </Button>
+        </div>
       </div>
 
       {/* Filter Tabs + Category Filter */}
@@ -152,6 +167,7 @@ export function HistoryPage() {
                   const name = extractFilename(f?.path || uri, task.gid);
                   const total = Number(task.totalLength) || Number(task.completedLength) || 0;
                   const isOk = task.status === "complete";
+                  const isMissing = Boolean(task.fileMissing);
 
                   return (
                     <tr
@@ -179,7 +195,11 @@ export function HistoryPage() {
                             </span>
                           )}
                         </div>
-                        <div className="truncate font-mono text-[11px] text-[var(--muted)]">
+                        <div
+                          className={`truncate font-mono text-[11px] text-[var(--muted)] ${
+                            isMissing ? "line-through opacity-70" : ""
+                          }`}
+                        >
                           {f?.path || task.dir}
                         </div>
                       </td>
@@ -187,17 +207,19 @@ export function HistoryPage() {
                         <Chip
                           size="sm"
                           variant="soft"
-                          color={isOk ? "success" : "danger"}
+                          color={isOk ? (isMissing ? "warning" : "success") : "danger"}
                           className="capitalize"
                         >
                           <span className="inline-flex items-center gap-1">
-                            {isOk ? (
+                            {isOk && !isMissing ? (
                               <CheckCircle2 className="h-3 w-3" />
                             ) : (
                               <AlertTriangle className="h-3 w-3" />
                             )}
                             {isOk
-                              ? "Verified"
+                              ? isMissing
+                                ? "Missing on disk"
+                                : "Verified"
                               : task.errorCode && task.errorCode !== "0"
                                 ? `Exit ${task.errorCode}`
                                 : task.status}
@@ -269,6 +291,7 @@ export function HistoryPage() {
                                 filename: name,
                                 status: task.status,
                                 path: f?.path,
+                                fileMissing: task.fileMissing,
                               })
                             }
                           >

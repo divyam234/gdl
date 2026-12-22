@@ -90,6 +90,7 @@ type TaskSnapshot struct {
 	Progress         Progress
 	Result           *Result
 	Err              error
+	FileMissing      bool
 }
 
 // Category groups downloads with an optional default save directory, color accent,
@@ -288,7 +289,6 @@ func (m *Manager) RestoreFromStore() error {
 		return err
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.categories = make(map[string]Category, len(cats))
 	for _, c := range cats {
 		if c.Name != "" {
@@ -296,6 +296,7 @@ func (m *Manager) RestoreFromStore() error {
 			m.categories[c.Name] = c
 		}
 	}
+	var reconciled []TaskRecord
 	for _, rec := range recs {
 		if rec.GID == "" {
 			continue
@@ -319,11 +320,23 @@ func (m *Manager) RestoreFromStore() error {
 		}
 		st := rec.Status
 		isTerminal := st == StatusComplete || st == StatusError || st == StatusRemoved
+		completedBytes := rec.CompletedBytes
+		wasReconciled := false
 		if !isTerminal {
 			st = StatusPaused
 			cont := true
 			req.Continue = &cont
 			req.Paused = true
+			if completedBytes > 0 {
+				outPath := resolveOutPath(rec.Dir, rec.Out, rec.OutPath, "", rec.URIs, m.client.cfg.Dir)
+				if outPath != "" {
+					if _, err := os.Stat(outPath); errors.Is(err, os.ErrNotExist) {
+						_ = state.RemoveAll(outPath)
+						completedBytes = 0
+						wasReconciled = true
+					}
+				}
+			}
 		}
 		t := &Task{
 			GID:     rec.GID,
@@ -332,7 +345,7 @@ func (m *Manager) RestoreFromStore() error {
 			Progress: Progress{
 				Filename:       rec.OutPath,
 				TotalBytes:     rec.TotalBytes,
-				CompletedBytes: rec.CompletedBytes,
+				CompletedBytes: completedBytes,
 			},
 			done: make(chan struct{}),
 		}
@@ -351,6 +364,13 @@ func (m *Manager) RestoreFromStore() error {
 		}
 		m.tasks[rec.GID] = t
 		m.order = append(m.order, rec.GID)
+		if wasReconciled {
+			reconciled = append(reconciled, t.toRecord())
+		}
+	}
+	m.mu.Unlock()
+	for _, rec := range reconciled {
+		_ = s.SaveTask(rec)
 	}
 	return nil
 }
@@ -760,19 +780,16 @@ func (m *Manager) DeleteTask(gid string, deleteFiles bool) error {
 	return nil
 }
 
-func (m *Manager) taskResolvedOutPath(task *Task) string {
-	task.mu.RLock()
-	defer task.mu.RUnlock()
-
-	if task.Result != nil && task.Result.OutPath != "" {
-		return task.Result.OutPath
+func resolveOutPath(dir, out, progressFilename, resultOutPath string, uris []string, defaultDir string) string {
+	if resultOutPath != "" {
+		return resultOutPath
 	}
-	name := strings.TrimSpace(task.Request.Out)
+	name := strings.TrimSpace(out)
 	if name == "" {
-		name = strings.TrimSpace(task.Progress.Filename)
+		name = strings.TrimSpace(progressFilename)
 	}
-	if name == "" && len(task.Request.URIs) > 0 {
-		if u, err := url.Parse(task.Request.URIs[0]); err == nil && u.Path != "" {
+	if name == "" && len(uris) > 0 {
+		if u, err := url.Parse(uris[0]); err == nil && u.Path != "" {
 			base := path.Base(u.Path)
 			if base != "" && base != "/" && base != "." {
 				if unescaped, uerr := url.PathUnescape(base); uerr == nil && unescaped != "" {
@@ -788,11 +805,39 @@ func (m *Manager) taskResolvedOutPath(task *Task) string {
 	if filepath.IsAbs(name) {
 		return name
 	}
-	dir := coalesceStr(task.Request.Dir, m.client.cfg.Dir)
-	if dir == "" {
+	d := coalesceStr(dir, defaultDir)
+	if d == "" {
 		return name
 	}
-	return filepath.Join(dir, name)
+	return filepath.Join(d, name)
+}
+
+func (m *Manager) taskResolvedOutPath(task *Task) string {
+	task.mu.RLock()
+	defer task.mu.RUnlock()
+
+	var resPath string
+	if task.Result != nil {
+		resPath = task.Result.OutPath
+	}
+	return resolveOutPath(task.Request.Dir, task.Request.Out, task.Progress.Filename, resPath, task.Request.URIs, m.client.cfg.Dir)
+}
+
+func (m *Manager) populateFileMissing(snap *TaskSnapshot) {
+	if snap.Status != StatusComplete && !(snap.Status == StatusPaused && snap.Progress.CompletedBytes > 0) {
+		return
+	}
+	var resPath string
+	if snap.Result != nil {
+		resPath = snap.Result.OutPath
+	}
+	outPath := resolveOutPath(snap.Dir, snap.Out, snap.Progress.Filename, resPath, snap.URIs, m.client.cfg.Dir)
+	if outPath == "" {
+		return
+	}
+	if _, err := os.Stat(outPath); errors.Is(err, os.ErrNotExist) {
+		snap.FileMissing = true
+	}
 }
 
 // Get returns a snapshot of a task by GID.
@@ -803,7 +848,9 @@ func (m *Manager) Get(gid string) (TaskSnapshot, bool) {
 	if !ok {
 		return TaskSnapshot{}, false
 	}
-	return task.Snapshot(), true
+	snap := task.Snapshot()
+	m.populateFileMissing(&snap)
+	return snap, true
 }
 
 // ListByStatus returns snapshots of tasks matching any of the provided statuses.
@@ -813,7 +860,6 @@ func (m *Manager) ListByStatus(statuses ...Status) []TaskSnapshot {
 		want[s] = true
 	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	var out []TaskSnapshot
 	for _, gid := range m.order {
 		snap := m.tasks[gid].Snapshot()
@@ -821,7 +867,90 @@ func (m *Manager) ListByStatus(statuses ...Status) []TaskSnapshot {
 			out = append(out, snap)
 		}
 	}
+	m.mu.RUnlock()
+	for i := range out {
+		m.populateFileMissing(&out[i])
+	}
 	return out
+}
+
+// PruneMissing removes completed tasks whose output files are missing from disk
+// (from both memory and the attached store) and reconciles paused tasks whose
+// partial files were deleted from disk by cleaning orphaned control files and
+// resetting their completed progress to zero. Returns the number of removed tasks.
+func (m *Manager) PruneMissing() int {
+	m.mu.RLock()
+	tasks := make([]*Task, 0, len(m.order))
+	for _, gid := range m.order {
+		if t, ok := m.tasks[gid]; ok {
+			tasks = append(tasks, t)
+		}
+	}
+	st := m.store
+	m.mu.RUnlock()
+
+	toRemove := make(map[string]struct{})
+	var reconciled []TaskRecord
+
+	for _, t := range tasks {
+		snap := t.Snapshot()
+		outPath := m.taskResolvedOutPath(t)
+		if outPath == "" {
+			continue
+		}
+		if _, err := os.Stat(outPath); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		switch snap.Status {
+		case StatusComplete:
+			toRemove[snap.GID] = struct{}{}
+		case StatusPaused:
+			if snap.Progress.CompletedBytes > 0 {
+				_ = state.RemoveAll(outPath)
+				t.mu.Lock()
+				if t.Status == StatusPaused {
+					t.Progress.CompletedBytes = 0
+					t.mu.Unlock()
+					reconciled = append(reconciled, t.toRecord())
+				} else {
+					t.mu.Unlock()
+				}
+			}
+		}
+	}
+
+	var removedGIDs []string
+	if len(toRemove) > 0 {
+		m.mu.Lock()
+		kept := m.order[:0]
+		for _, gid := range m.order {
+			if _, drop := toRemove[gid]; drop {
+				if t, ok := m.tasks[gid]; ok {
+					t.mu.RLock()
+					isComplete := t.Status == StatusComplete
+					t.mu.RUnlock()
+					if isComplete {
+						delete(m.tasks, gid)
+						removedGIDs = append(removedGIDs, gid)
+						continue
+					}
+				}
+			}
+			kept = append(kept, gid)
+		}
+		m.order = kept
+		m.mu.Unlock()
+	}
+
+	if st != nil {
+		for _, gid := range removedGIDs {
+			_ = st.DeleteTask(gid)
+		}
+		for _, rec := range reconciled {
+			_ = st.SaveTask(rec)
+		}
+	}
+	return len(removedGIDs)
 }
 
 // PurgeStopped removes completed/errored/removed tasks from memory.

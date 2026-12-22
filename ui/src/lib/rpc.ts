@@ -26,6 +26,7 @@ export interface Aria2TaskStatus {
   files?: Aria2File[];
   errorCode?: string;
   errorMessage?: string;
+  fileMissing?: boolean;
 }
 
 export interface Aria2GlobalStat {
@@ -103,6 +104,7 @@ export interface GdlTaskDetail {
   checksum: string;
   errorMessage?: string;
   resumed: boolean;
+  fileMissing?: boolean;
   segments: SegmentBlock[];
   mirrors: MirrorStats[];
 }
@@ -262,4 +264,7 @@ export const gdlRpc = {
 
   deleteTask: (cfg: RpcConfig, gid: string, deleteFiles = false) =>
     rpcCall<string>(cfg, "gdl.deleteTask", [gid, { deleteFiles }]),
+
+  pruneMissing: (cfg: RpcConfig) =>
+    rpcCall<{ removed: number }>(cfg, "gdl.pruneMissing", []),
 };

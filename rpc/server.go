@@ -280,7 +280,7 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 			"aria2.shutdown", "aria2.forceShutdown",
 			"system.multicall", "system.listMethods", "system.listNotifications",
 			"gdl.getTelemetry", "gdl.tellTaskDetail", "gdl.exportConfig",
-			"gdl.listCategories", "gdl.saveCategory", "gdl.deleteCategory", "gdl.editTask", "gdl.deleteTask",
+			"gdl.listCategories", "gdl.saveCategory", "gdl.deleteCategory", "gdl.editTask", "gdl.deleteTask", "gdl.pruneMissing",
 		}
 	case "system.listNotifications":
 		result = []string{
@@ -305,6 +305,8 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 		result, err = s.methodEditTask(params)
 	case "gdl.deleteTask":
 		result, err = s.methodDeleteTask(params)
+	case "gdl.pruneMissing":
+		result = map[string]any{"removed": s.mgr.PruneMissing()}
 	default:
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "Method not found: " + req.Method}}
 	}
@@ -849,6 +851,9 @@ func formatTask(s gdl.TaskSnapshot) map[string]any {
 	}
 	if s.Category != "" {
 		m["category"] = s.Category
+	}
+	if s.FileMissing {
+		m["fileMissing"] = true
 	}
 	if s.Err != nil {
 		m["errorCode"] = strconv.Itoa(compat.ExitCode(s.Err))

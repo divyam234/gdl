@@ -107,6 +107,7 @@ export function WaitingPage() {
                   filename: extractFilename(f?.path || f?.uris?.[0]?.uri, task.gid),
                   status: task.status,
                   path: f?.path,
+                  fileMissing: task.fileMissing,
                 });
               }}
             />
