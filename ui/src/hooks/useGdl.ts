@@ -303,6 +303,22 @@ export function useDownloadMutations() {
     onError: (err: Error) => toast.error(err.message),
   });
 
+  const deleteTask = useMutation({
+    mutationFn: ({ gid, deleteFiles }: { gid: string; deleteFiles: boolean }) =>
+      gdlRpc.deleteTask(cfg, gid, deleteFiles),
+    onSuccess: (_res, vars) => {
+      uiActions.pushEngineEvent(
+        "STATE",
+        vars.deleteFiles
+          ? `Deleted #${vars.gid.slice(0, 8)} and files from disk`
+          : `Deleted #${vars.gid.slice(0, 8)}`,
+      );
+      toast.info(vars.deleteFiles ? "Download and files deleted" : "Download removed");
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
   return {
     addUri,
     addMetalink,
@@ -319,5 +335,6 @@ export function useDownloadMutations() {
     saveCategory,
     deleteCategory,
     editTask,
+    deleteTask,
   };
 }

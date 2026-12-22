@@ -15,7 +15,7 @@ import { uiActions, uiStore } from "../store/uiStore";
 export function WaitingPage() {
   const { data: waiting = [] } = useWaitingDownloads();
   const { data: categories = [] } = useCategories();
-  const { pause, unpause, remove, unpauseAll } = useDownloadMutations();
+  const { pause, unpause, unpauseAll } = useDownloadMutations();
 
   const navigate = useNavigate();
   const searchQuery = useStore(uiStore, (s) => s.searchQuery);
@@ -100,7 +100,15 @@ export function WaitingPage() {
               }
               onPause={(gid) => pause.mutate(gid)}
               onResume={(gid) => unpause.mutate(gid)}
-              onRemove={(gid) => remove.mutate(gid)}
+              onRemove={() => {
+                const f = task.files?.[0];
+                uiActions.openDeleteModal({
+                  gid: task.gid,
+                  filename: extractFilename(f?.path || f?.uris?.[0]?.uri, task.gid),
+                  status: task.status,
+                  path: f?.path,
+                });
+              }}
             />
           ))}
         </div>

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -166,5 +167,237 @@ func TestJSONRPCExtendedMethods(t *testing.T) {
 	notifs := call("system.listNotifications")["result"].([]any)
 	if len(notifs) == 0 {
 		t.Fatal("expected notifications list")
+	}
+}
+
+func TestContentDispositionTaskListFilenameAndAutoCategory(t *testing.T) {
+	payload := bytes.Repeat([]byte("zip-payload-data"), 16384) // 256 KiB
+	releaseBody := make(chan struct{})
+	fileSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Disposition", `attachment; filename="release.zip"`)
+		w.Header().Set("Content-Length", "262144")
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload[:4096])
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		<-releaseBody
+		_, _ = w.Write(payload[4096:])
+	}))
+	defer fileSrv.Close()
+
+	client, err := gdl.NewClient(gdl.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	mgr := gdl.NewManager(client)
+	defer mgr.Shutdown()
+
+	rpcSrv := httptest.NewServer(rpc.NewServer(mgr, rpc.Options{AllowOriginAll: true}))
+	defer rpcSrv.Close()
+
+	call := func(method string, params ...any) map[string]any {
+		body, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      "1",
+			"method":  method,
+			"params":  params,
+		})
+		resp, err := http.Post(rpcSrv.URL+"/jsonrpc", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	dir := t.TempDir()
+	addRes := call("aria2.addUri", []string{fileSrv.URL + "/download?id=99"}, map[string]string{
+		"dir":   dir,
+		"split": "1",
+	})
+	gid, ok := addRes["result"].(string)
+	if !ok || gid == "" {
+		t.Fatalf("unexpected addUri response: %+v", addRes)
+	}
+
+	// Poll tellActive (used by the task list) while the download is still in flight.
+	deadline := time.Now().Add(5 * time.Second)
+	var seenActiveFilename, seenActiveCategory bool
+	for time.Now().Before(deadline) {
+		res := call("aria2.tellActive")
+		items, _ := res["result"].([]any)
+		if len(items) == 1 {
+			item, _ := items[0].(map[string]any)
+			files, _ := item["files"].([]any)
+			if len(files) > 0 {
+				f0, _ := files[0].(map[string]any)
+				if p, _ := f0["path"].(string); filepath.Base(p) == "release.zip" {
+					seenActiveFilename = true
+				}
+			}
+			if cat, _ := item["category"].(string); cat == "Compressed" {
+				seenActiveCategory = true
+			}
+			if seenActiveFilename && seenActiveCategory {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	close(releaseBody)
+
+	if !seenActiveFilename {
+		t.Fatal("expected tellActive files[0].path to expose Content-Disposition filename release.zip while active")
+	}
+	if !seenActiveCategory {
+		t.Fatal("expected tellActive category to auto-assign Compressed from Content-Disposition filename while active")
+	}
+
+	// Wait for completion and verify tellStopped as well.
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		res := call("aria2.tellStopped", 0, 10)
+		items, _ := res["result"].([]any)
+		if len(items) == 1 {
+			item, _ := items[0].(map[string]any)
+			files, _ := item["files"].([]any)
+			f0, _ := files[0].(map[string]any)
+			if p, _ := f0["path"].(string); filepath.Base(p) != "release.zip" {
+				t.Fatalf("tellStopped files[0].path = %q, want basename release.zip", p)
+			}
+			if cat, _ := item["category"].(string); cat != "Compressed" {
+				t.Fatalf("tellStopped category = %q, want Compressed", cat)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for task to appear in tellStopped")
+}
+
+func TestDeleteTaskCleansFilesOnDisk(t *testing.T) {
+	payload := bytes.Repeat([]byte("delete-test-payload-"), 16384) // 320 KiB
+	releaseBody := make(chan struct{})
+	fileSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow.bin" {
+			w.Header().Set("Content-Length", "327680")
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload[:8192])
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-releaseBody:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = w.Write(payload[8192:])
+			return
+		}
+		http.ServeContent(w, r, "fast.bin", time.Now(), bytes.NewReader(payload))
+	}))
+	defer func() {
+		close(releaseBody)
+		fileSrv.Close()
+	}()
+
+	client, err := gdl.NewClient(gdl.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	mgr := gdl.NewManager(client)
+	defer mgr.Shutdown()
+
+	rpcSrv := httptest.NewServer(rpc.NewServer(mgr, rpc.Options{AllowOriginAll: true}))
+	defer rpcSrv.Close()
+
+	call := func(method string, params ...any) map[string]any {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      "1",
+			"method":  method,
+			"params":  params,
+		})
+		resp, err := http.Post(rpcSrv.URL+"/jsonrpc", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		if out["error"] != nil {
+			t.Fatalf("%s returned error: %v", method, out["error"])
+		}
+		return out
+	}
+
+	dir := t.TempDir()
+
+	// 1. Active download deleted with deleteFiles: true cleans partial file + .gdl sidecar.
+	activePath := filepath.Join(dir, "slow.bin")
+	addActive := call("aria2.addUri", []string{fileSrv.URL + "/slow.bin"}, map[string]string{
+		"dir":   dir,
+		"out":   "slow.bin",
+		"split": "1",
+	})
+	activeGID := addActive["result"].(string)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, err := os.Stat(activePath); err == nil && st.Size() > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	if res := call("gdl.deleteTask", activeGID, map[string]any{"deleteFiles": true})["result"]; res != "OK" {
+		t.Fatalf("deleteTask(active) result = %v, want OK", res)
+	}
+	if _, err := os.Stat(activePath); !os.IsNotExist(err) {
+		t.Fatalf("expected active partial file %s to be deleted, stat err=%v", activePath, err)
+	}
+	if _, err := os.Stat(activePath + ".gdl"); !os.IsNotExist(err) {
+		t.Fatalf("expected active .gdl sidecar to be deleted, stat err=%v", err)
+	}
+	if items := call("aria2.tellActive")["result"].([]any); len(items) != 0 {
+		t.Fatalf("expected 0 active tasks after delete, got %d", len(items))
+	}
+
+	// 2. Completed download deleted with deleteFiles: false keeps file on disk.
+	keepPath := filepath.Join(dir, "keep.bin")
+	keepGID := call("aria2.addUri", []string{fileSrv.URL + "/fast.bin"}, map[string]string{
+		"dir": dir,
+		"out": "keep.bin",
+	})["result"].(string)
+	mgr.WaitAll()
+
+	call("gdl.deleteTask", keepGID, map[string]any{"deleteFiles": false})
+	if _, err := os.Stat(keepPath); err != nil {
+		t.Fatalf("expected completed file %s to remain on disk when deleteFiles=false, err=%v", keepPath, err)
+	}
+
+	// 3. Completed download deleted with deleteFiles: true removes file from disk.
+	dropPath := filepath.Join(dir, "drop.bin")
+	dropGID := call("aria2.addUri", []string{fileSrv.URL + "/fast.bin"}, map[string]string{
+		"dir": dir,
+		"out": "drop.bin",
+	})["result"].(string)
+	mgr.WaitAll()
+
+	call("gdl.deleteTask", dropGID, map[string]any{"deleteFiles": true})
+	if _, err := os.Stat(dropPath); !os.IsNotExist(err) {
+		t.Fatalf("expected completed file %s to be deleted when deleteFiles=true, err=%v", dropPath, err)
 	}
 }

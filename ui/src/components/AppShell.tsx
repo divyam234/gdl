@@ -34,6 +34,7 @@ import { useCategories, useTelemetry } from "../hooks/useGdl";
 import { formatBytes, formatSpeed } from "../lib/format";
 import { PALETTES, uiActions, uiStore } from "../store/uiStore";
 import { AddDownloadModal } from "./AddDownloadModal";
+import { DeleteDownloadModal } from "./DeleteDownloadModal";
 
 const DESKTOP_BREAKPOINT = 1024;
 
@@ -481,6 +482,7 @@ function Sidebar({ collapsed, mobile, onNavigate, onClose }: SidebarProps) {
 export function AppShell({ children }: AppShellProps) {
   const sidebarCollapsed = useStore(uiStore, (s) => s.sidebarCollapsed);
   const addModalOpen = useStore(uiStore, (s) => s.addModalOpen);
+  const deleteTarget = useStore(uiStore, (s) => s.deleteTarget);
   const searchQuery = useStore(uiStore, (s) => s.searchQuery);
 
   const { data: telemetry, isError: rpcOffline } = useTelemetry();
@@ -650,6 +652,7 @@ export function AppShell({ children }: AppShellProps) {
 
       {/* Global Overlays */}
       <AddDownloadModal open={addModalOpen} />
+      <DeleteDownloadModal target={deleteTarget} />
     </div>
   );
 }

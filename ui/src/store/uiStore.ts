@@ -55,6 +55,14 @@ export interface EngineEvent {
   message: string;
 }
 
+export interface DeleteModalTarget {
+  gid: string;
+  filename: string;
+  status: string;
+  path?: string;
+  onDeleted?: () => void;
+}
+
 export interface UIState {
   palette: PaletteId;
   mode: ThemeMode;
@@ -62,6 +70,7 @@ export interface UIState {
   rpcSecret: string;
   sidebarCollapsed: boolean;
   addModalOpen: boolean;
+  deleteTarget: DeleteModalTarget | null;
   searchQuery: string;
   speedHistory: SpeedSample[];
   engineEvents: EngineEvent[];
@@ -133,6 +142,7 @@ export const uiStore = new Store<UIState>({
   rpcSecret: initial.rpcSecret ?? "",
   sidebarCollapsed: initial.sidebarCollapsed ?? false,
   addModalOpen: false,
+  deleteTarget: null,
   searchQuery: "",
   speedHistory: [],
   engineEvents: [
@@ -187,6 +197,12 @@ export const uiActions = {
   },
   setAddModalOpen(open: boolean) {
     uiStore.setState((prev) => ({ ...prev, addModalOpen: open }));
+  },
+  openDeleteModal(target: DeleteModalTarget) {
+    uiStore.setState((prev) => ({ ...prev, deleteTarget: target }));
+  },
+  closeDeleteModal() {
+    uiStore.setState((prev) => ({ ...prev, deleteTarget: null }));
   },
   setSearchQuery(searchQuery: string) {
     uiStore.setState((prev) => ({ ...prev, searchQuery }));

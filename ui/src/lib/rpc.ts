@@ -259,4 +259,7 @@ export const gdlRpc = {
 
   editTask: (cfg: RpcConfig, gid: string, edit: GdlTaskEditPayload) =>
     rpcCall<string>(cfg, "gdl.editTask", [gid, edit]),
+
+  deleteTask: (cfg: RpcConfig, gid: string, deleteFiles = false) =>
+    rpcCall<string>(cfg, "gdl.deleteTask", [gid, { deleteFiles }]),
 };

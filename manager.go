@@ -7,9 +7,12 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/divyam234/gdl/state"
 )
 
 // Task represents a managed download in a Manager queue.
@@ -23,6 +26,8 @@ type Task struct {
 
 	mu       sync.RWMutex
 	cancel   context.CancelFunc
+	runGen   uint64
+	runDone  chan struct{}
 	done     chan struct{}
 	doneOnce sync.Once
 }
@@ -450,34 +455,62 @@ func (m *Manager) AddURL(rawURL string, opts ...Option) (*Task, error) {
 }
 
 func (m *Manager) startTask(task *Task) {
+	task.mu.Lock()
+	prevDone := task.runDone
+	task.runGen++
+	gen := task.runGen
+	runDone := make(chan struct{})
+	task.runDone = runDone
+	tctx, tcancel := context.WithCancel(m.baseCtx)
+	task.cancel = tcancel
+	task.mu.Unlock()
+
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
+		defer close(runDone)
+		defer tcancel()
 
-		// Acquire concurrency slot.
+		// Wait for any previous run of this task to finish checkpointing (.gdl) and closing files
+		// before starting a resumed run so Pause -> Unpause never races with state.Save.
+		if prevDone != nil {
+			<-prevDone
+		}
+
+		task.mu.Lock()
+		if task.runGen != gen || task.Status == StatusPaused || task.Status == StatusRemoved {
+			task.mu.Unlock()
+			return
+		}
+		task.mu.Unlock()
+
+		// Acquire concurrency slot (aborting promptly if paused/removed/shut down while waiting).
 		select {
-		case <-m.baseCtx.Done():
+		case <-tctx.Done():
 			task.mu.Lock()
-			if task.Status == StatusWaiting {
+			if task.runGen == gen && m.baseCtx.Err() != nil && task.Status == StatusWaiting {
 				task.Status = StatusPaused
 				task.Err = nil
 				task.closeDone()
 			}
 			task.mu.Unlock()
-			m.persistTask(task)
+			if m.baseCtx.Err() != nil {
+				m.persistTask(task)
+			}
 			return
 		case m.sem <- struct{}{}:
 		}
 		defer func() { <-m.sem }()
 
 		task.mu.Lock()
-		if task.Status == StatusPaused || task.Status == StatusRemoved {
+		if task.runGen != gen || task.Status == StatusPaused || task.Status == StatusRemoved {
 			task.mu.Unlock()
 			return
 		}
-		tctx, tcancel := context.WithCancel(m.baseCtx)
-		task.cancel = tcancel
 		task.Status = StatusActive
+		if task.Request.Out == "" && task.Progress.Filename != "" {
+			task.Request.Out = task.Progress.Filename
+		}
 		req := task.Request
 		task.mu.Unlock()
 		m.persistTask(task)
@@ -485,8 +518,32 @@ func (m *Manager) startTask(task *Task) {
 		userOnProgress := req.OnProgress
 		req.OnProgress = func(p Progress) {
 			task.mu.Lock()
+			if task.runGen != gen {
+				task.mu.Unlock()
+				return
+			}
 			task.Progress = p
+			resolvedChanged := false
+			if task.Request.Out == "" && p.Filename != "" {
+				task.Request.Out = p.Filename
+				resolvedChanged = true
+			}
+			needCat := task.Request.Category == "" && p.Filename != ""
 			task.mu.Unlock()
+
+			if needCat {
+				if cat := m.matchCategoryFilename(p.Filename); cat != "" {
+					task.mu.Lock()
+					if task.runGen == gen && task.Request.Category == "" {
+						task.Request.Category = cat
+						resolvedChanged = true
+					}
+					task.mu.Unlock()
+				}
+			}
+			if resolvedChanged {
+				m.persistTask(task)
+			}
 			if userOnProgress != nil {
 				userOnProgress(p)
 			}
@@ -503,8 +560,15 @@ func (m *Manager) startTask(task *Task) {
 		tcancel()
 
 		task.mu.Lock()
+		if task.runGen != gen {
+			// Superseded by a newer Unpause/restart; do not clobber the newer run's state.
+			task.mu.Unlock()
+			return
+		}
 		if task.Status == StatusPaused {
 			// Paused intentionally; leave task.done open so Unpause can resume it!
+			task.Progress.Speed = 0
+			task.Progress.ActiveConns = 0
 			task.mu.Unlock()
 			m.persistTask(task)
 			if m.client.cfg.Hooks.OnPause != nil {
@@ -542,6 +606,22 @@ func (m *Manager) startTask(task *Task) {
 			}
 			return
 		}
+		var completedCat string
+		if res != nil && res.OutPath != "" && task.Request.Category == "" {
+			task.mu.Unlock()
+			completedCat = m.matchCategoryFilename(filepath.Base(res.OutPath))
+			task.mu.Lock()
+			if task.runGen != gen {
+				task.mu.Unlock()
+				return
+			}
+		}
+		if res != nil && res.OutPath != "" && task.Request.Out == "" {
+			task.Request.Out = filepath.Base(res.OutPath)
+		}
+		if completedCat != "" && task.Request.Category == "" {
+			task.Request.Category = completedCat
+		}
 		task.Status = StatusComplete
 		task.Result = res
 		task.Progress.CompletedBytes = res.TotalBytes
@@ -567,6 +647,8 @@ func (m *Manager) Pause(gid string) error {
 	task.mu.Lock()
 	if task.Status == StatusActive || task.Status == StatusWaiting {
 		task.Status = StatusPaused
+		task.Progress.Speed = 0
+		task.Progress.ActiveConns = 0
 		if task.cancel != nil {
 			task.cancel()
 		}
@@ -623,6 +705,94 @@ func (m *Manager) Remove(gid string) error {
 	task.mu.Unlock()
 	m.persistTask(task)
 	return nil
+}
+
+// DeleteTask cancels (if active/waiting/paused), removes a task from memory and persistent storage,
+// and optionally deletes its downloaded/partial file and .gdl/.aria2 control files from disk.
+func (m *Manager) DeleteTask(gid string, deleteFiles bool) error {
+	m.mu.RLock()
+	task, ok := m.tasks[gid]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("GID %s not found", gid)
+	}
+
+	task.mu.Lock()
+	runDone := task.runDone
+	if task.Status == StatusActive || task.Status == StatusWaiting || task.Status == StatusPaused {
+		task.Status = StatusRemoved
+		if task.cancel != nil {
+			task.cancel()
+		}
+		task.Err = context.Canceled
+		task.closeDone()
+	}
+	task.mu.Unlock()
+
+	// Wait for any active worker goroutine to finish closing files and checkpointing
+	// so we never race with file deletion or leave stale .gdl sidecars behind.
+	if runDone != nil {
+		<-runDone
+	}
+
+	if deleteFiles {
+		if outPath := m.taskResolvedOutPath(task); outPath != "" {
+			_ = os.Remove(outPath)
+			_ = state.RemoveAll(outPath)
+		}
+	}
+
+	m.mu.Lock()
+	delete(m.tasks, gid)
+	kept := m.order[:0]
+	for _, id := range m.order {
+		if id != gid {
+			kept = append(kept, id)
+		}
+	}
+	m.order = kept
+	st := m.store
+	m.mu.Unlock()
+
+	if st != nil {
+		_ = st.DeleteTask(gid)
+	}
+	return nil
+}
+
+func (m *Manager) taskResolvedOutPath(task *Task) string {
+	task.mu.RLock()
+	defer task.mu.RUnlock()
+
+	if task.Result != nil && task.Result.OutPath != "" {
+		return task.Result.OutPath
+	}
+	name := strings.TrimSpace(task.Request.Out)
+	if name == "" {
+		name = strings.TrimSpace(task.Progress.Filename)
+	}
+	if name == "" && len(task.Request.URIs) > 0 {
+		if u, err := url.Parse(task.Request.URIs[0]); err == nil && u.Path != "" {
+			base := path.Base(u.Path)
+			if base != "" && base != "/" && base != "." {
+				if unescaped, uerr := url.PathUnescape(base); uerr == nil && unescaped != "" {
+					base = unescaped
+				}
+				name = base
+			}
+		}
+	}
+	if name == "" {
+		return ""
+	}
+	if filepath.IsAbs(name) {
+		return name
+	}
+	dir := coalesceStr(task.Request.Dir, m.client.cfg.Dir)
+	if dir == "" {
+		return name
+	}
+	return filepath.Join(dir, name)
 }
 
 // Get returns a snapshot of a task by GID.
@@ -821,7 +991,16 @@ func (m *Manager) matchCategory(req Request) string {
 			filename = path.Base(u.Path)
 		}
 	}
-	ext := strings.ToLower(strings.TrimPrefix(path.Ext(filename), "."))
+	return m.matchCategoryFilename(filename)
+}
+
+// matchCategoryFilename auto-detects a category from a resolved filename's extension.
+func (m *Manager) matchCategoryFilename(filename string) string {
+	filename = strings.TrimSpace(filename)
+	if filename == "" {
+		return ""
+	}
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(filename), "."))
 	if ext == "" {
 		return ""
 	}

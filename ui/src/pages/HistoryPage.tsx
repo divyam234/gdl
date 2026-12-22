@@ -17,14 +17,14 @@ import {
   useStoppedDownloads,
 } from "../hooks/useGdl";
 import { extractFilename, extractHost, formatBytes } from "../lib/format";
-import { uiStore } from "../store/uiStore";
+import { uiActions, uiStore } from "../store/uiStore";
 
 type FilterMode = "all" | "complete" | "error";
 
 export function HistoryPage() {
   const navigate = useNavigate();
   const { data: stopped = [] } = useStoppedDownloads();
-  const { addUri, purgeStopped, removeStopped } = useDownloadMutations();
+  const { addUri, purgeStopped } = useDownloadMutations();
   const searchQuery = useStore(uiStore, (s) => s.searchQuery);
   const [filter, setFilter] = useState<FilterMode>("all");
   const { data: categories = [] } = useCategories();
@@ -263,7 +263,14 @@ export function HistoryPage() {
                             size="sm"
                             variant="ghost"
                             aria-label="Delete entry"
-                            onPress={() => removeStopped.mutate(task.gid)}
+                            onPress={() =>
+                              uiActions.openDeleteModal({
+                                gid: task.gid,
+                                filename: name,
+                                status: task.status,
+                                path: f?.path,
+                              })
+                            }
                           >
                             <Trash2 className="h-3.5 w-3.5 text-[var(--danger)]" />
                           </Button>

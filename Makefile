@@ -1,5 +1,7 @@
 .PHONY: build build-ui dev-ui test test-e2e bench bench-real bench-large vet clean install
 
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null | sed 's/^v//' || echo dev)
+
 build-ui:
 	cd ui && bun install --frozen-lockfile || (cd ui && bun install)
 	cd ui && bun run build
@@ -8,7 +10,7 @@ dev-ui:
 	cd ui && bun run dev
 
 build:
-	CGO_ENABLED=0 go build -tags sqlite -trimpath -ldflags="-s -w" -o bin/gdl ./cmd/gdl
+	CGO_ENABLED=0 go build -tags sqlite -trimpath -ldflags="-s -w -X main.Version=$(VERSION)" -o bin/gdl ./cmd/gdl
 
 test:
 	go test -v -race ./...

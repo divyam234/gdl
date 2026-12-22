@@ -849,3 +849,58 @@ func TestExecuteMultiSegmentWorkStealingResumeAndRetries(t *testing.T) {
 		}
 	})
 }
+
+func TestExecuteResumeContentDisposition(t *testing.T) {
+	const total = 2 << 20 // 2 MiB
+	payload := make([]byte, total)
+	for i := range payload {
+		payload[i] = byte((i*31 + 7) & 0xff)
+	}
+	modTime := time.Now().UTC().Truncate(time.Second)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Disposition", `attachment; filename="final-name.bin"`)
+		http.ServeContent(w, r, "final-name.bin", modTime, bytes.NewReader(payload))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "final-name.bin")
+	// Pre-populate the first 1 MiB and its .gdl control file, simulating a paused download
+	// where the caller still only has the original URL (/get?id=1) and Out == "".
+	if err := os.WriteFile(outPath, payload[:1<<20], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Save(state.ControlPath(outPath), &state.ControlFile{
+		URIs:      []string{srv.URL + "/get?id=1"},
+		OutPath:   outPath,
+		TotalSize: total,
+		Completed: []state.Range{{Start: 0, End: 1 << 20}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Execute(context.Background(), JobConfig{
+		URIs:          []string{srv.URL + "/get?id=1"},
+		Dir:           dir,
+		Split:         2,
+		MinSplitSize:  512 << 10,
+		Continue:      true,
+		RemoveControl: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute resume failed: %v", err)
+	}
+	if !res.Resumed {
+		t.Fatal("expected Resumed=true")
+	}
+	if res.Downloaded != 1<<20 {
+		t.Fatalf("Downloaded = %d, want %d (remaining half only)", res.Downloaded, 1<<20)
+	}
+	got, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("resumed file content mismatch")
+	}
+}

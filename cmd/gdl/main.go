@@ -21,7 +21,7 @@ import (
 	"github.com/divyam234/gdl/webui"
 )
 
-var Version = "1.0.0"
+var Version = "dev"
 
 func versionText() string {
 	return fmt.Sprintf(`gdl %s (aria2c-compatible high-performance downloader, no BitTorrent)
@@ -232,6 +232,7 @@ func run(args []string) int {
 			SaveSessionPath: saveSessionPath,
 			OnShutdown:      rpcCancel,
 			UIHandler:       webui.Handler(),
+			Version:         Version,
 		})
 		for _, req := range parsed.Requests {
 			_, _ = mgr.Add(req)

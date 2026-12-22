@@ -45,6 +45,7 @@ import {
   formatSpeed,
 } from "../lib/format";
 import { SegmentHeatmap } from "../components/SegmentBar";
+import { uiActions } from "../store/uiStore";
 
 type DetailTab = "segments" | "files" | "http" | "options";
 
@@ -56,7 +57,7 @@ export function DownloadDetailPage() {
   const { data: detail, isLoading, isError } = useTaskDetail(gid);
   const { data: taskOpts } = useTaskOption(gid);
   const { data: categories = [] } = useCategories();
-  const { pause, unpause, remove, changeTaskOption, editTask } = useDownloadMutations();
+  const { pause, unpause, changeTaskOption, editTask } = useDownloadMutations();
 
   const [activeTab, setActiveTab] = useState<DetailTab>("segments");
   const [speedLimit, setSpeedLimit] = useState("");
@@ -180,8 +181,14 @@ export function DownloadDetailPage() {
 
   const handleRemove = () => {
     if (!detail) return;
-    remove.mutate(detail.gid, {
-      onSuccess: () => {
+    uiActions.openDeleteModal({
+      gid: detail.gid,
+      filename,
+      status: detail.status,
+      path:
+        detail.outPath ||
+        (detail.dir && detail.out ? `${detail.dir}/${detail.out}` : undefined),
+      onDeleted: () => {
         void navigate({ to: "/" });
       },
     });
@@ -284,16 +291,14 @@ export function DownloadDetailPage() {
                 )}
               </Button>
             )}
-            {detail.status !== "complete" && detail.status !== "error" && detail.status !== "removed" && (
-              <Button
-                size="sm"
-                variant="danger-soft"
-                onPress={handleRemove}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                Remove
-              </Button>
-            )}
+            <Button
+              size="sm"
+              variant="danger-soft"
+              onPress={handleRemove}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Delete
+            </Button>
           </div>
         )}
       </div>

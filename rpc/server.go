@@ -35,6 +35,7 @@ type Server struct {
 	sessionID       string
 	onShutdown      func()
 	uiHandler       http.Handler
+	version         string
 
 	wsMu    sync.Mutex
 	wsConns map[net.Conn]struct{}
@@ -50,6 +51,7 @@ type Options struct {
 	SaveSessionPath string
 	OnShutdown      func()
 	UIHandler       http.Handler
+	Version         string
 }
 
 // NewServer creates a new aria2c-compatible JSON-RPC 2.0 server backed by mgr.
@@ -57,6 +59,10 @@ func NewServer(mgr *gdl.Manager, opts Options) *Server {
 	maxReq := opts.MaxRequestSize
 	if maxReq <= 0 {
 		maxReq = 2 << 20
+	}
+	ver := strings.TrimSpace(opts.Version)
+	if ver == "" {
+		ver = "dev"
 	}
 	return &Server{
 		mgr:             mgr,
@@ -69,6 +75,7 @@ func NewServer(mgr *gdl.Manager, opts Options) *Server {
 		sessionID:       "gdl-session-1",
 		onShutdown:      opts.OnShutdown,
 		uiHandler:       opts.UIHandler,
+		version:         ver,
 		wsConns:         make(map[net.Conn]struct{}),
 	}
 }
@@ -222,7 +229,7 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 		result = "OK"
 	case "aria2.getVersion":
 		result = map[string]any{
-			"version":         "1.37.0-gdl",
+			"version":         s.version,
 			"enabledFeatures": []string{"Async DNS", "GZip", "HTTPS", "Message Digest", "Metalink", "SFTP", "JSON-RPC"},
 		}
 	case "aria2.shutdown", "aria2.forceShutdown":
@@ -273,7 +280,7 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 			"aria2.shutdown", "aria2.forceShutdown",
 			"system.multicall", "system.listMethods", "system.listNotifications",
 			"gdl.getTelemetry", "gdl.tellTaskDetail", "gdl.exportConfig",
-			"gdl.listCategories", "gdl.saveCategory", "gdl.deleteCategory", "gdl.editTask",
+			"gdl.listCategories", "gdl.saveCategory", "gdl.deleteCategory", "gdl.editTask", "gdl.deleteTask",
 		}
 	case "system.listNotifications":
 		result = []string{
@@ -296,6 +303,8 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 		result, err = s.methodDeleteCategory(params)
 	case "gdl.editTask":
 		result, err = s.methodEditTask(params)
+	case "gdl.deleteTask":
+		result, err = s.methodDeleteTask(params)
 	default:
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "Method not found: " + req.Method}}
 	}
@@ -738,6 +747,34 @@ func (s *Server) methodRemoveDownloadResult(params []json.RawMessage) (string, e
 	return "OK", nil
 }
 
+func (s *Server) methodDeleteTask(params []json.RawMessage) (string, error) {
+	if len(params) == 0 {
+		return "", fmt.Errorf("missing GID")
+	}
+	var gid string
+	if err := json.Unmarshal(params[0], &gid); err != nil {
+		return "", err
+	}
+	deleteFiles := false
+	if len(params) > 1 {
+		var opts struct {
+			DeleteFiles bool `json:"deleteFiles"`
+		}
+		if err := json.Unmarshal(params[1], &opts); err == nil {
+			deleteFiles = opts.DeleteFiles
+		} else {
+			var flag bool
+			if berr := json.Unmarshal(params[1], &flag); berr == nil {
+				deleteFiles = flag
+			}
+		}
+	}
+	if err := s.mgr.DeleteTask(gid, deleteFiles); err != nil {
+		return "", err
+	}
+	return "OK", nil
+}
+
 func (s *Server) methodMulticall(params []json.RawMessage) ([]any, error) {
 	if len(params) == 0 {
 		return nil, fmt.Errorf("missing calls")
@@ -773,8 +810,13 @@ func formatTaskFiles(s gdl.TaskSnapshot) []map[string]any {
 	path := s.Out
 	if s.Result != nil && s.Result.OutPath != "" {
 		path = s.Result.OutPath
-	} else if path != "" && s.Dir != "" && !filepath.IsAbs(path) {
-		path = filepath.Join(s.Dir, path)
+	} else {
+		if path == "" && s.Progress.Filename != "" {
+			path = s.Progress.Filename
+		}
+		if path != "" && s.Dir != "" && !filepath.IsAbs(path) {
+			path = filepath.Join(s.Dir, path)
+		}
 	}
 	uris := make([]map[string]string, len(s.URIs))
 	for i, u := range s.URIs {

@@ -229,3 +229,159 @@ func TestMetalinkParserSkipsTorrents(t *testing.T) {
 		t.Fatalf("unexpected metalink entries: %+v", entries)
 	}
 }
+
+func TestManagerPauseUnpauseResumesWithoutRestart(t *testing.T) {
+	const size = 4 << 20 // 4 MiB
+	data, sum := makePayload(t, size)
+	srv := serveBytes(data)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	client, err := gdl.NewClient(gdl.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	mgr := gdl.NewManager(client)
+	defer mgr.Shutdown()
+
+	pausedCh := make(chan struct{}, 1)
+	var pausedOnce atomic.Bool
+
+	task, err := mgr.Add(gdl.Request{
+		URIs:         []string{srv.URL + "/payload.bin"},
+		Dir:          dir,
+		Split:        4,
+		MinSplitSize: 512 << 10,
+		RateLimit:    2 << 20, // ~2 MiB/s so we reliably pause mid-download
+		ProgressTick: 20 * time.Millisecond,
+		OnProgress: func(p gdl.Progress) {
+			if p.CompletedBytes >= 1<<20 && pausedOnce.CompareAndSwap(false, true) {
+				select {
+				case pausedCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-pausedCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for download progress before pause")
+	}
+
+	// Pause and immediately Unpause back-to-back to exercise the checkpoint race.
+	if err := mgr.Pause(task.GID); err != nil {
+		t.Fatalf("Pause failed: %v", err)
+	}
+	if err := mgr.Unpause(task.GID); err != nil {
+		t.Fatalf("Unpause failed: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	res, err := task.Wait(ctx)
+	if err != nil {
+		t.Fatalf("task failed after pause/unpause: %v", err)
+	}
+	if !res.Resumed {
+		t.Fatalf("expected Resumed=true after Pause->Unpause, got false (Downloaded=%d, Total=%d)", res.Downloaded, res.TotalBytes)
+	}
+	if res.Downloaded >= res.TotalBytes {
+		t.Fatalf("expected resumed download to fetch fewer bytes than total: Downloaded=%d Total=%d", res.Downloaded, res.TotalBytes)
+	}
+	got, err := os.ReadFile(res.OutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotSum := sha256.Sum256(got)
+	if hex.EncodeToString(gotSum[:]) != sum {
+		t.Fatalf("checksum mismatch after pause/unpause")
+	}
+}
+
+func TestManagerPauseUnpauseContentDispositionResumes(t *testing.T) {
+	const size = 4 << 20 // 4 MiB
+	data, sum := makePayload(t, size)
+	modTime := time.Now().UTC().Truncate(time.Second)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Disposition", `attachment; filename="resolved-archive.bin"`)
+		http.ServeContent(w, r, "resolved-archive.bin", modTime, bytes.NewReader(data))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	client, err := gdl.NewClient(gdl.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	mgr := gdl.NewManager(client)
+	defer mgr.Shutdown()
+
+	pausedCh := make(chan struct{}, 1)
+	var pausedOnce atomic.Bool
+
+	task, err := mgr.Add(gdl.Request{
+		URIs:         []string{srv.URL + "/download?id=42"},
+		Dir:          dir,
+		Split:        4,
+		MinSplitSize: 512 << 10,
+		RateLimit:    2 << 20,
+		ProgressTick: 20 * time.Millisecond,
+		OnProgress: func(p gdl.Progress) {
+			if p.CompletedBytes >= 1<<20 && pausedOnce.CompareAndSwap(false, true) {
+				select {
+				case pausedCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-pausedCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for Content-Disposition download progress")
+	}
+
+	if err := mgr.Pause(task.GID); err != nil {
+		t.Fatalf("Pause failed: %v", err)
+	}
+	if err := mgr.Unpause(task.GID); err != nil {
+		t.Fatalf("Unpause failed: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	res, err := task.Wait(ctx)
+	if err != nil {
+		t.Fatalf("task failed after Content-Disposition pause/unpause: %v", err)
+	}
+	if filepath.Base(res.OutPath) != "resolved-archive.bin" {
+		t.Fatalf("OutPath = %q, want resolved-archive.bin", res.OutPath)
+	}
+	if !res.Resumed {
+		t.Fatalf("expected Resumed=true for Content-Disposition download, got false")
+	}
+	if res.Downloaded >= res.TotalBytes {
+		t.Fatalf("expected resumed Content-Disposition download to fetch fewer bytes than total: Downloaded=%d Total=%d", res.Downloaded, res.TotalBytes)
+	}
+	got, err := os.ReadFile(res.OutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotSum := sha256.Sum256(got)
+	if hex.EncodeToString(gotSum[:]) != sum {
+		t.Fatalf("checksum mismatch after Content-Disposition pause/unpause")
+	}
+}

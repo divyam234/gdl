@@ -20,7 +20,7 @@ export function ActivePage() {
   const { data: telemetry } = useTelemetry();
   const { data: globalOpts } = useGlobalOptions();
   const { data: categories = [] } = useCategories();
-  const { pause, unpause, remove, pauseAll, unpauseAll } = useDownloadMutations();
+  const { pause, unpause, pauseAll, unpauseAll } = useDownloadMutations();
 
   const navigate = useNavigate();
   const searchQuery = useStore(uiStore, (s) => s.searchQuery);
@@ -162,7 +162,15 @@ export function ActivePage() {
                 }
                 onPause={(gid) => pause.mutate(gid)}
                 onResume={(gid) => unpause.mutate(gid)}
-                onRemove={(gid) => remove.mutate(gid)}
+                onRemove={() => {
+                  const f = task.files?.[0];
+                  uiActions.openDeleteModal({
+                    gid: task.gid,
+                    filename: extractFilename(f?.path || f?.uris?.[0]?.uri, task.gid),
+                    status: task.status,
+                    path: f?.path,
+                  });
+                }}
               />
             ))}
           </div>

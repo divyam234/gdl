@@ -334,6 +334,69 @@ func Execute(ctx context.Context, cfg JobConfig) (*Result, error) {
 	etag := resp.Header.Get("ETag")
 	lastMod := resp.Header.Get("Last-Modified")
 
+	// If Content-Disposition or an HTTP redirect resolved a different filename than tentativePath,
+	// re-check for an existing control file or partial file at outPath before opening/truncating!
+	if cfg.Continue && !resumed && outPath != tentativePath {
+		if cf, matchedPath, cfErr := state.LoadFor(outPath); cfErr == nil && cf.TotalSize > 0 {
+			if fi, statErr := os.Stat(outPath); statErr == nil && !fi.IsDir() {
+				resp.Body.Close()
+				selector.Release(probeIdx)
+				if len(state.MissingRanges(cf.TotalSize, cf.Completed)) == 0 {
+					if cfg.Checksum.Algorithm != "" {
+						if err := checksum.VerifyFile(outPath, cfg.Checksum); err != nil {
+							return nil, err
+						}
+					}
+					if cfg.RemoveControl {
+						_ = state.RemoveAll(outPath)
+					}
+					return &Result{
+						OutPath:    outPath,
+						TotalBytes: cf.TotalSize,
+						Downloaded: 0,
+						Resumed:    true,
+						Duration:   time.Since(startTime),
+						StatusCode: http.StatusOK,
+					}, nil
+				}
+				return executeResumed(ctx, client, selector, cfg, outPath, matchedPath, cf, startTime)
+			}
+		} else if acceptRanges && totalSize > 0 {
+			if fi, statErr := os.Stat(outPath); statErr == nil && !fi.IsDir() && fi.Size() > 0 {
+				if fi.Size() == totalSize {
+					resp.Body.Close()
+					selector.Release(probeIdx)
+					if cfg.Checksum.Algorithm != "" {
+						if err := checksum.VerifyFile(outPath, cfg.Checksum); err != nil {
+							return nil, err
+						}
+					}
+					return &Result{
+						OutPath:    outPath,
+						TotalBytes: totalSize,
+						Downloaded: 0,
+						Resumed:    true,
+						Duration:   time.Since(startTime),
+						StatusCode: http.StatusOK,
+					}, nil
+				}
+				if fi.Size() < totalSize {
+					resp.Body.Close()
+					selector.Release(probeIdx)
+					syntheticCF := &state.ControlFile{
+						URIs:         cfg.URIs,
+						OutPath:      outPath,
+						TotalSize:    totalSize,
+						ETag:         etag,
+						LastModified: lastMod,
+						Completed:    []state.Range{{Start: 0, End: fi.Size()}},
+					}
+					return executeResumed(ctx, client, selector, cfg, outPath, state.ControlPath(outPath), syntheticCF, startTime)
+				}
+			}
+		}
+	}
+
 	// Determine whether we can/should do single-stream fast path or multi-segment work-stealing.
 	canSplit := acceptRanges && totalSize > 0 && cfg.Split > 1 && totalSize >= cfg.MinSplitSize*2
 	if resp.Header.Get("Content-Encoding") == "gzip" && cfg.AcceptGzip {
@@ -433,7 +496,7 @@ func Execute(ctx context.Context, cfg JobConfig) (*Result, error) {
 
 		if copyErr != nil {
 			// Save control file so interrupted downloads can resume.
-			if totalSize > 0 && pos > 0 {
+			if acceptRanges && totalSize > 0 && pos > 0 {
 				savePath := state.ControlPath(outPath)
 				if outPath == tentativePath {
 					savePath = activeCtrlPath
@@ -1284,6 +1347,8 @@ func startProgressLoop(
 			})
 		}
 
+		// Emit initial snapshot immediately so resolved filename & total size appear right away.
+		emit()
 		for {
 			select {
 			case <-done:

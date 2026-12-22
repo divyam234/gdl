@@ -25,7 +25,7 @@ export function CategoryPage() {
   const { data: active = [] } = useActiveDownloads();
   const { data: waiting = [] } = useWaitingDownloads();
   const { data: stopped = [] } = useStoppedDownloads();
-  const { pause, unpause, remove, removeStopped } = useDownloadMutations();
+  const { pause, unpause } = useDownloadMutations();
   const searchQuery = useStore(uiStore, (s) => s.searchQuery);
 
   const category = useMemo(
@@ -64,8 +64,6 @@ export function CategoryPage() {
     });
   }, [byStatus, tab, searchQuery]);
 
-  const isStoppedStatus = (status: string) =>
-    status === "complete" || status === "error" || status === "removed";
 
   return (
     <div className="space-y-5">
@@ -201,11 +199,15 @@ export function CategoryPage() {
               }
               onPause={(gid) => pause.mutate(gid)}
               onResume={(gid) => unpause.mutate(gid)}
-              onRemove={(gid) =>
-                isStoppedStatus(task.status)
-                  ? removeStopped.mutate(gid)
-                  : remove.mutate(gid)
-              }
+              onRemove={() => {
+                const f = task.files?.[0];
+                uiActions.openDeleteModal({
+                  gid: task.gid,
+                  filename: extractFilename(f?.path || f?.uris?.[0]?.uri, task.gid),
+                  status: task.status,
+                  path: f?.path,
+                });
+              }}
             />
           ))}
         </div>
