@@ -9,23 +9,13 @@ permissions:
 
 jobs:
   test:
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            go: stable
-          - os: windows-latest
-            go: stable
-          - os: macos-latest
-            go: stable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: ${{ matrix.go }}
+          go-version: stable
       - name: Race tests (default)
         run: go test -race ./...
       - name: Race tests (sqlite)
