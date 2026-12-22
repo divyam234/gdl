@@ -360,6 +360,24 @@ func (s *Server) methodAddURI(params []json.RawMessage) (string, error) {
 					if b, err := strconv.ParseBool(v); err == nil {
 						req.Paused = b
 					}
+				case "continue":
+					if b, err := strconv.ParseBool(v); err == nil {
+						req.Continue = &b
+					}
+				case "allow-overwrite":
+					if b, err := strconv.ParseBool(v); err == nil {
+						req.AllowOverwrite = &b
+					}
+				case "auto-file-renaming":
+					if b, err := strconv.ParseBool(v); err == nil {
+						req.AutoFileRename = &b
+					}
+				case "file-allocation":
+					if v != "" {
+						req.FileAllocation = v
+					}
+				case "header":
+					addRPCHeaders(&req, rawVal)
 				}
 			}
 		}
@@ -369,6 +387,36 @@ func (s *Server) methodAddURI(params []json.RawMessage) (string, error) {
 		return "", err
 	}
 	return task.GID, nil
+}
+
+func addRPCHeaders(req *gdl.Request, raw any) {
+	var lines []string
+	switch h := raw.(type) {
+	case string:
+		lines = strings.Split(h, "\n")
+	case []any:
+		for _, item := range h {
+			if s, ok := item.(string); ok {
+				lines = append(lines, s)
+			}
+		}
+	}
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		k, val, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		val = strings.TrimSpace(val)
+		if k == "" {
+			continue
+		}
+		if req.Headers == nil {
+			req.Headers = make(http.Header)
+		}
+		req.Headers.Add(k, val)
+	}
 }
 
 func (s *Server) methodSingleGID(params []json.RawMessage, fn func(string) error) (string, error) {
@@ -606,6 +654,24 @@ func (s *Server) methodChangeOption(params []json.RawMessage) (string, error) {
 		}
 		if v, ok := opts["referer"]; ok {
 			req.Referer = v
+		}
+		if v, ok := opts["continue"]; ok {
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.Continue = &b
+			}
+		}
+		if v, ok := opts["allow-overwrite"]; ok {
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.AllowOverwrite = &b
+			}
+		}
+		if v, ok := opts["auto-file-renaming"]; ok {
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.AutoFileRename = &b
+			}
+		}
+		if v, ok := opts["file-allocation"]; ok && v != "" {
+			req.FileAllocation = v
 		}
 	})
 	if err != nil {

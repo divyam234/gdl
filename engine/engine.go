@@ -426,7 +426,19 @@ func Execute(ctx context.Context, cfg JobConfig) (*Result, error) {
 		}
 		isGzip := strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") && cfg.AcceptGzip
 		if !isGzip && writeOffset == 0 && totalSize > 0 && cfg.FileAllocation != "none" && (cfg.NoFileAllocationLimit <= 0 || totalSize >= cfg.NoFileAllocationLimit) {
-			_ = PreallocateFile(f, totalSize, cfg.FileAllocation)
+			if err := PreallocateFile(f, totalSize, cfg.FileAllocation); err == nil && acceptRanges {
+				savePath := state.ControlPath(outPath)
+				if outPath == tentativePath {
+					savePath = activeCtrlPath
+				}
+				_ = state.Save(savePath, &state.ControlFile{
+					URIs:         cfg.URIs,
+					OutPath:      outPath,
+					TotalSize:    totalSize,
+					ETag:         etag,
+					LastModified: lastMod,
+				})
+			}
 		}
 
 		var reader io.Reader = resp.Body
@@ -576,12 +588,26 @@ func Execute(ctx context.Context, cfg JobConfig) (*Result, error) {
 	}
 	defer f.Close()
 
+	ctrlPath := state.ControlPath(outPath)
+	if outPath == tentativePath {
+		ctrlPath = activeCtrlPath
+	}
+
 	if !resumed && cfg.FileAllocation != "none" && (cfg.NoFileAllocationLimit <= 0 || totalSize >= cfg.NoFileAllocationLimit) {
 		if err := PreallocateFile(f, totalSize, cfg.FileAllocation); err != nil {
 			resp.Body.Close()
 			selector.Release(probeIdx)
 			return nil, err
 		}
+		// Write initial 0-completed control file immediately after preallocation so an abrupt
+		// kill before the first 3s checkpoint cannot mistake a preallocated file for complete.
+		_ = state.Save(ctrlPath, &state.ControlFile{
+			URIs:         cfg.URIs,
+			OutPath:      outPath,
+			TotalSize:    totalSize,
+			ETag:         etag,
+			LastModified: lastMod,
+		})
 	}
 
 	var missing []state.Range
@@ -618,10 +644,6 @@ func Execute(ctx context.Context, cfg JobConfig) (*Result, error) {
 		probeIdx = -1
 	}
 
-	ctrlPath := state.ControlPath(outPath)
-	if outPath == tentativePath {
-		ctrlPath = activeCtrlPath
-	}
 	return runSegmentedWorkers(ctx, client, selector, sched, f, cfg, outPath, ctrlPath, totalSize, etag, lastMod, state.CompletedBytes(priorCompleted), resumed, startTime, numWorkers, seg0, initialResp, probeIdx)
 }
 

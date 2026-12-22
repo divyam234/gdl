@@ -580,3 +580,109 @@ func TestDiskSyncFileMissingAndPruneMissing(t *testing.T) {
 		t.Fatalf("expected orphaned .gdl control file to be removed, stat err=%v", err)
 	}
 }
+
+func TestAddURIContinueAndOptionOverrides(t *testing.T) {
+	payload := make([]byte, 64*1024)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	var gotHeader string
+	var gotRange bool
+	fileSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h := r.Header.Get("X-Custom-Test"); h != "" {
+			gotHeader = h
+		}
+		if r.Header.Get("Range") != "" {
+			gotRange = true
+		}
+		http.ServeContent(w, r, "partial.bin", time.Now(), bytes.NewReader(payload))
+	}))
+	defer fileSrv.Close()
+
+	// 1. Global continue=false, per-download continue=true + custom header + dir override -> must resume!
+	cfg := gdl.DefaultConfig()
+	cfg.Continue = false
+	cfg.Dir = t.TempDir()
+	client, err := gdl.NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	mgr := gdl.NewManager(client)
+	defer mgr.Shutdown()
+
+	rpcSrv := httptest.NewServer(rpc.NewServer(mgr, rpc.Options{AllowOriginAll: true}))
+	defer rpcSrv.Close()
+
+	call := func(method string, params ...any) map[string]any {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      "1",
+			"method":  method,
+			"params":  params,
+		})
+		resp, err := http.Post(rpcSrv.URL+"/jsonrpc", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		if out["error"] != nil {
+			t.Fatalf("%s returned error: %v", method, out["error"])
+		}
+		return out
+	}
+
+	overrideDir := t.TempDir()
+	partialPath := filepath.Join(overrideDir, "partial.bin")
+	if err := os.WriteFile(partialPath, payload[:32*1024], 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	call("aria2.addUri", []string{fileSrv.URL + "/partial.bin"}, map[string]any{
+		"dir":      overrideDir,
+		"out":      "partial.bin",
+		"continue": "true",
+		"header":   []string{"X-Custom-Test: override-ok"},
+	})
+	mgr.WaitAll()
+
+	if !gotRange {
+		t.Fatal("expected resumed download to send Range header when per-download continue=true overrides global continue=false")
+	}
+	if gotHeader != "override-ok" {
+		t.Fatalf("expected custom RPC header override-ok, got %q", gotHeader)
+	}
+	gotBytes, err := os.ReadFile(partialPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("resumed file content mismatch: got %d bytes, want %d", len(gotBytes), len(payload))
+	}
+	if _, err := os.Stat(filepath.Join(overrideDir, "partial.1.bin")); !os.IsNotExist(err) {
+		t.Fatal("expected resume in-place, not auto-renamed partial.1.bin")
+	}
+
+	// 2. Global continue=true (default), per-download continue=false -> must auto-rename instead of resuming.
+	call("aria2.changeGlobalOption", map[string]string{"continue": "true"})
+	call("aria2.addUri", []string{fileSrv.URL + "/partial.bin"}, map[string]any{
+		"dir":      overrideDir,
+		"out":      "partial.bin",
+		"continue": "false",
+	})
+	mgr.WaitAll()
+
+	renamedBytes, err := os.ReadFile(filepath.Join(overrideDir, "partial.1.bin"))
+	if err != nil {
+		t.Fatalf("expected per-download continue=false to auto-rename to partial.1.bin: %v", err)
+	}
+	if !bytes.Equal(renamedBytes, payload) {
+		t.Fatalf("renamed file content mismatch: got %d bytes, want %d", len(renamedBytes), len(payload))
+	}
+}

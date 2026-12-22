@@ -100,7 +100,7 @@ func DefaultConfig() Config {
 		MaxConnPerServer: 8,
 		MinSplitSize:     1 << 20, // 1 MiB
 		FileAllocation:   "falloc",
-		Continue:         false,
+		Continue:         true,
 		AllowOverwrite:   false,
 		AutoFileRename:   true,
 		RemoveControl:    true,

@@ -72,6 +72,9 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
       if (globalOpts["file-allocation"]) {
         setAllocation(globalOpts["file-allocation"]);
       }
+      if (globalOpts["continue"] !== undefined) {
+        setContinueDl(globalOpts["continue"] === "true");
+      }
     }
   }, [globalOpts]);
 
