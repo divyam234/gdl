@@ -35,6 +35,9 @@ type AnnounceRequest struct {
 	Left       int64
 	Event      string // "", "started", "completed", "stopped"
 	NumWant    int
+	ExternalIP     string
+	ConnectTimeout time.Duration
+	Timeout        time.Duration
 }
 
 // AnnounceResponse holds the parsed response from a tracker.
@@ -80,6 +83,11 @@ func announceHTTP(ctx context.Context, httpClient *http.Client, u *url.URL, req 
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 12 * time.Second}
 	}
+	if req.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, req.Timeout)
+		defer cancel()
+	}
 	// Build query manually to ensure raw binary info_hash and peer_id are percent-encoded properly.
 	sep := "?"
 	if u.RawQuery != "" {
@@ -105,6 +113,10 @@ func announceHTTP(ctx context.Context, httpClient *http.Client, u *url.URL, req 
 	if req.Event != "" {
 		sb.WriteString("&event=")
 		sb.WriteString(url.QueryEscape(req.Event))
+	}
+	if req.ExternalIP != "" {
+		sb.WriteString("&ip=")
+		sb.WriteString(url.QueryEscape(req.ExternalIP))
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, sb.String(), nil)
@@ -185,14 +197,22 @@ func announceUDP(ctx context.Context, u *url.URL, req AnnounceRequest) (*Announc
 	if _, _, err := net.SplitHostPort(host); err != nil {
 		host = net.JoinHostPort(host, "80")
 	}
-	d := net.Dialer{Timeout: 6 * time.Second}
+	connTimeout := req.ConnectTimeout
+	if connTimeout <= 0 {
+		connTimeout = 6 * time.Second
+	}
+	d := net.Dialer{Timeout: connTimeout}
 	conn, err := d.DialContext(ctx, "udp", host)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
 
-	deadline := time.Now().Add(10 * time.Second)
+	reqTimeout := req.Timeout
+	if reqTimeout <= 0 {
+		reqTimeout = 10 * time.Second
+	}
+	deadline := time.Now().Add(reqTimeout)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
 	}
@@ -242,7 +262,11 @@ func announceUDP(ctx context.Context, u *url.URL, req AnnounceRequest) (*Announc
 		ev = 3
 	}
 	binary.BigEndian.PutUint32(annReq[80:84], ev)
-	binary.BigEndian.PutUint32(annReq[84:88], 0) // IP default
+	if ip4 := net.ParseIP(strings.TrimSpace(req.ExternalIP)).To4(); ip4 != nil {
+		copy(annReq[84:88], ip4)
+	} else {
+		binary.BigEndian.PutUint32(annReq[84:88], 0) // IP default
+	}
 	binary.BigEndian.PutUint32(annReq[88:92], randUint32())
 	binary.BigEndian.PutUint32(annReq[92:96], uint32(int32(req.NumWant)))
 	binary.BigEndian.PutUint16(annReq[96:98], req.Port)

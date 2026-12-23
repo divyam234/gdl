@@ -100,8 +100,15 @@ func NewClient(cfg Config) (*Client, error) {
 		NoProxy:          cfg.NoProxy,
 		MinTLSVersion:    cfg.MinTLSVersion,
 		DisableKeepAlive: cfg.DisableKeepAlive,
-		MaxConnsPerHost:  max(cfg.MaxConnPerServer*cfg.MaxConcurrent, 64),
-		RecvBufSize:      cfg.SocketRecvBufSize,
+		MaxConnsPerHost:      max(cfg.MaxConnPerServer*cfg.MaxConcurrent, 64),
+		RecvBufSize:          cfg.SocketRecvBufSize,
+		DSCP:                 cfg.DSCP,
+		MultipleInterface:    cfg.MultipleInterface,
+		AsyncDNS:             cfg.AsyncDNS,
+		AsyncDNSServer:       cfg.AsyncDNSServer,
+		EnableAsyncDNS6:      cfg.EnableAsyncDNS6,
+		ProxyMethod:          cfg.ProxyMethod,
+		EnableHTTPPipelining: cfg.EnableHTTPPipelining,
 	}
 
 	tr1Cfg := trCfg
@@ -204,8 +211,21 @@ func (c *Client) Do(ctx context.Context, req Request) (*Result, error) {
 	}
 
 	first := strings.ToLower(strings.TrimSpace(req.URIs[0]))
+	c.mu.RLock()
+	followTorrent := c.cfg.FollowTorrent
+	followMetalink := c.cfg.FollowMetalink
+	c.mu.RUnlock()
+
 	if bt.IsTorrentSource(req.URIs[0]) {
-		return c.doBitTorrent(ctx, req)
+		isRemoteTorrent := strings.HasPrefix(first, "http://") || strings.HasPrefix(first, "https://")
+		if !isRemoteTorrent || followTorrent {
+			return c.doBitTorrent(ctx, req)
+		}
+	}
+	if (strings.HasPrefix(first, "http://") || strings.HasPrefix(first, "https://")) &&
+		(strings.HasSuffix(first, ".metalink") || strings.HasSuffix(first, ".meta4")) &&
+		strings.ToLower(followMetalink) != "false" {
+		return c.doRemoteMetalink(ctx, req)
 	}
 	switch {
 	case strings.HasPrefix(first, "ftp://"):
@@ -215,6 +235,65 @@ func (c *Client) Do(ctx context.Context, req Request) (*Result, error) {
 	default:
 		return c.doHTTP(ctx, req)
 	}
+}
+
+func (c *Client) doRemoteMetalink(ctx context.Context, req Request) (*Result, error) {
+	c.mu.RLock()
+	cfg := c.cfg
+	c.mu.RUnlock()
+	rawURI := strings.TrimSpace(req.URIs[0])
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURI, nil)
+	if err != nil {
+		return nil, err
+	}
+	if ua := coalesceStr(req.UserAgent, cfg.UserAgent); ua != "" {
+		hreq.Header.Set("User-Agent", ua)
+	}
+	resp, err := c.http1Client.Do(hreq)
+	if err != nil {
+		return nil, fmt.Errorf("gdl: fetch metalink %s: %w", rawURI, err)
+	}
+	xmlBytes, derr := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+	resp.Body.Close()
+	if derr != nil {
+		return nil, derr
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("gdl: fetch metalink %s: HTTP %d", rawURI, resp.StatusCode)
+	}
+	if strings.ToLower(cfg.FollowMetalink) != "mem" {
+		dir := coalesceStr(req.Dir, cfg.Dir)
+		base := filepath.Base(rawURI)
+		if base == "" || base == "." || base == "/" {
+			base = "download.metalink"
+		}
+		_ = os.MkdirAll(dir, 0o755)
+		_ = os.WriteFile(filepath.Join(dir, base), xmlBytes, 0o644)
+	}
+	entries, err := protocol.ParseMetalinkWithOptions(xmlBytes, protocol.MetalinkFilter{
+		PreferredProtocol:    cfg.MetalinkPreferredProtocol,
+		Location:             cfg.MetalinkLocation,
+		Language:             cfg.MetalinkLanguage,
+		OS:                   cfg.MetalinkOS,
+		Version:              cfg.MetalinkVersion,
+		UniqueProtocol:       cfg.MetalinkEnableUniqueProtocol,
+		BaseURI:              coalesceStr(cfg.MetalinkBaseURI, rawURI),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(entries) == 0 {
+		return nil, errors.New("gdl: metalink contains no matching entries")
+	}
+	sub := req
+	sub.URIs = entries[0].URIs
+	if sub.Out == "" {
+		sub.Out = entries[0].Filename
+	}
+	if sub.Checksum.Algorithm == "" && entries[0].Checksum.Algorithm != "" {
+		sub.Checksum = entries[0].Checksum
+	}
+	return c.doHTTP(ctx, sub)
 }
 
 func (c *Client) doBitTorrent(ctx context.Context, req Request) (*Result, error) {
@@ -240,21 +319,78 @@ func (c *Client) doBitTorrent(ctx context.Context, req Request) (*Result, error)
 	}
 
 	start := time.Now()
+	hashCheckSeed := cfg.BTHashCheckSeed
+	extraTrackers := append([]string(nil), cfg.BTTracker...)
+	extraTrackers = append(extraTrackers, req.BTTracker...)
+	excludeTrackers := append([]string(nil), cfg.BTExcludeTracker...)
+	excludeTrackers = append(excludeTrackers, req.BTExcludeTracker...)
+
 	btCfg := bt.Config{
-		Dir:              coalesceStr(req.Dir, cfg.Dir),
-		AllocMode:        coalesceStr(req.FileAllocation, cfg.FileAllocation),
-		SelectFile:       req.SelectFile,
-		SeedRatio:        seedRatio,
-		SeedTime:         seedTime,
-		MaxPeers:         coalesceInt(req.BTMaxPeers, cfg.BTMaxPeers),
-		ListenPort:       coalesceStr(req.ListenPort, cfg.ListenPort),
-		EnableDHT:        coalesceBool(req.EnableDHT, cfg.EnableDHT),
-		EnablePEX:        coalesceBool(req.EnablePEX, cfg.EnablePEX),
-		EnableLPD:        coalesceBool(req.EnableLPD, cfg.EnableLPD),
-		Sequential:       coalesceBool(req.BTSequential, cfg.BTSequential),
-		MaxDownloadSpeed: maxDownload,
-		MaxUploadSpeed:   maxUpload,
-		HTTPClient:       c.http1Client,
+		Dir:                      coalesceStr(req.Dir, cfg.Dir),
+		AllocMode:                coalesceStr(req.FileAllocation, cfg.FileAllocation),
+		SelectFile:               req.SelectFile,
+		IndexOut:                 req.IndexOut,
+		SeedRatio:                seedRatio,
+		SeedTime:                 seedTime,
+		MaxPeers:                 coalesceInt(req.BTMaxPeers, cfg.BTMaxPeers),
+		ListenPort:               coalesceStr(req.ListenPort, cfg.ListenPort),
+		EnableDHT:                coalesceBool(req.EnableDHT, cfg.EnableDHT),
+		EnableDHT6:               cfg.EnableDHT6,
+		EnablePEX:                coalesceBool(req.EnablePEX, cfg.EnablePEX),
+		EnableLPD:                coalesceBool(req.EnableLPD, cfg.EnableLPD),
+		Sequential:               coalesceBool(req.BTSequential, cfg.BTSequential),
+		MaxDownloadSpeed:         maxDownload,
+		MaxUploadSpeed:           maxUpload,
+		HTTPClient:               c.http1Client,
+		ExtraTrackers:            extraTrackers,
+		ExcludeTrackers:          excludeTrackers,
+		TrackerConnectTimeout:    cfg.BTTrackerConnectTimeout,
+		TrackerTimeout:           cfg.BTTrackerTimeout,
+		TrackerInterval:          cfg.BTTrackerInterval,
+		MetadataOnly:             coalesceBool(req.BTMetadataOnly, cfg.BTMetadataOnly),
+		SaveMetadata:             coalesceBool(req.BTSaveMetadata, cfg.BTSaveMetadata),
+		LoadSavedMetadata:        coalesceBool(req.BTLoadSavedMetadata, cfg.BTLoadSavedMetadata),
+		HashCheckSeed:            &hashCheckSeed,
+		SeedUnverified:           cfg.BTSeedUnverified,
+		RemoveUnselectedFile:     coalesceBool(req.BTRemoveUnselectedFile, cfg.BTRemoveUnselectedFile),
+		PrioritizePiece:          coalesceStr(req.BTPrioritizePiece, cfg.BTPrioritizePiece),
+		StopTimeout:              coalesceDur(req.BTStopTimeout, cfg.BTStopTimeout),
+		MaxOpenFiles:             cfg.BTMaxOpenFiles,
+		RequestPeerSpeedLimit:    cfg.BTRequestPeerSpeedLimit,
+		ExternalIP:               cfg.BTExternalIP,
+		LPDInterface:             cfg.BTLPDInterface,
+		EnableHookAfterHashCheck: cfg.BTEnableHookAfterHashCheck,
+		ForceEncryption:          cfg.BTForceEncryption,
+		RequireCrypto:            cfg.BTRequireCrypto,
+		MinCryptoLevel:           cfg.BTMinCryptoLevel,
+		DHTEntryPoint:            cfg.DHTEntryPoint,
+		DHTEntryPoint6:           cfg.DHTEntryPoint6,
+		DHTFilePath:              cfg.DHTFilePath,
+		DHTFilePath6:             cfg.DHTFilePath6,
+		DHTListenPort:            cfg.DHTListenPort,
+		DHTListenAddr6:           cfg.DHTListenAddr6,
+		DHTMessageTimeout:        cfg.DHTMessageTimeout,
+		PeerIDPrefix:             cfg.PeerIDPrefix,
+		PeerAgent:                cfg.PeerAgent,
+		HashCheckOnly:            coalesceBool(req.HashCheckOnly, cfg.HashCheckOnly),
+		PauseMetadata:            coalesceBool(req.PauseMetadata, cfg.PauseMetadata),
+	}
+	if req.OnBTComplete != nil {
+		btCfg.OnDownloadComplete = func(r *bt.Result) {
+			var avg float64
+			if r.Duration > 0 {
+				avg = float64(r.Downloaded) / r.Duration.Seconds()
+			}
+			req.OnBTComplete(&Result{
+				OutPath:      r.Path,
+				TotalBytes:   r.Total,
+				Downloaded:   r.Downloaded,
+				Duration:     r.Duration,
+				AverageSpeed: avg,
+				UploadBytes:  r.Uploaded,
+				InfoHash:     r.InfoHash,
+			})
+		}
 	}
 	if req.OnProgress != nil {
 		btCfg.OnProgress = func(snap bt.Snapshot) {
@@ -404,15 +540,32 @@ func (c *Client) doHTTP(ctx context.Context, req Request) (*Result, error) {
 		RetryOn403:            cfg.RetryOn403,
 		RetryOn406:            cfg.RetryOn406,
 		RetryOnUnknown:        cfg.RetryOnUnknown,
-		UseHead:               cfg.UseHead,
-		GlobalLimiter:   c.globalLimiter,
-		CookieJar:       c.cookieJar,
-		Netrc:           c.netrc,
-		HTTP1Client:     c.http1Client,
-		HTTP2Client:     c.http2Client,
-		UseHTTP2:        req.UseHTTP2 || cfg.UseHTTP2Batch,
-		OnProgress:      req.OnProgress,
-		ProgressTick:    req.ProgressTick,
+		UseHead:                cfg.UseHead,
+		AlwaysResume:           &cfg.AlwaysResume,
+		MaxResumeFailureTries:  cfg.MaxResumeFailureTries,
+		AutoSaveInterval:       cfg.AutoSaveInterval,
+		DiskCache:              cfg.DiskCache,
+		PieceLength:            cfg.PieceLength,
+		AllowPieceLengthChange: cfg.AllowPieceLengthChange,
+		StreamPieceSelector:    cfg.StreamPieceSelector,
+		HTTPAuthChallenge:      cfg.HTTPAuthChallenge,
+		HTTPWantDigest:         cfg.HTTPWantDigest,
+		ReuseURI:               &cfg.ReuseURI,
+		RealtimeChunkChecksum:  &cfg.RealtimeChunkChecksum,
+		ContentDispUTF8:        cfg.ContentDispUTF8,
+		ServerStatIf:           cfg.ServerStatIf,
+		ServerStatOf:           cfg.ServerStatOf,
+		ServerStatTimeout:      cfg.ServerStatTimeout,
+		EnableMmap:             cfg.EnableMmap,
+		MaxMmapLimit:           cfg.MaxMmapLimit,
+		GlobalLimiter:          c.globalLimiter,
+		CookieJar:              c.cookieJar,
+		Netrc:                  c.netrc,
+		HTTP1Client:            c.http1Client,
+		HTTP2Client:            c.http2Client,
+		UseHTTP2:               req.UseHTTP2 || cfg.UseHTTP2Batch,
+		OnProgress:             req.OnProgress,
+		ProgressTick:           req.ProgressTick,
 	}
 	if req.RateLimit > 0 {
 		jcfg.JobLimiter = ratelimit.New(req.RateLimit)
@@ -447,6 +600,12 @@ func (c *Client) doFTP(ctx context.Context, req Request) (*Result, error) {
 		Timeout:       coalesceDur(req.Timeout, c.cfg.Timeout),
 		Continue:      coalesceBool(req.Continue, c.cfg.Continue),
 		Checksum:      req.Checksum,
+		Passive:       &c.cfg.FTPPasv,
+		Type:          c.cfg.FTPType,
+		ReuseConn:     c.cfg.FTPReuseConnection,
+		Proxy:         c.cfg.FTPProxy,
+		ProxyUser:     c.cfg.FTPProxyUser,
+		ProxyPasswd:   c.cfg.FTPProxyPasswd,
 		GlobalLimiter: c.globalLimiter,
 		JobLimiter:    jobLim,
 	})
@@ -484,6 +643,7 @@ func (c *Client) doSFTP(ctx context.Context, req Request) (*Result, error) {
 		User:          coalesceStr(req.HTTPUser, c.cfg.HTTPUser),
 		Password:      coalesceStr(req.HTTPPasswd, c.cfg.HTTPPasswd),
 		PrivateKey:    c.cfg.ClientKeyPath,
+		HostKeyMD:     c.cfg.SSHHostKeyMD,
 		Timeout:       coalesceDur(req.Timeout, c.cfg.Timeout),
 		Continue:      coalesceBool(req.Continue, c.cfg.Continue),
 		Checksum:      req.Checksum,

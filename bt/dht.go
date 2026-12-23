@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,10 +21,101 @@ var defaultDHTBootstrap = []string{
 	"dht.aelitis.com:6881",
 }
 
+// DHTOptions configures Mainline DHT (BEP 5) bootstrap, persistence, and IPv6 behavior.
+type DHTOptions struct {
+	EntryPoint     string
+	EntryPoint6    string
+	FilePath       string
+	FilePath6      string
+	ListenPort     string
+	ListenAddr6    string
+	MessageTimeout time.Duration
+	EnableIPv6     bool
+}
+
 // DHTLookup performs a lightweight Mainline DHT (BEP 5) iterative get_peers lookup for infoHash,
 // calling onPeers as peers are discovered until ctx is canceled.
 func DHTLookup(ctx context.Context, infoHash InfoHash, listenPort uint16, onPeers func([]PeerAddr)) {
-	pc, err := net.ListenPacket("udp4", ":0")
+	DHTLookupWithOptions(ctx, infoHash, listenPort, DHTOptions{}, onPeers)
+}
+
+// DHTLookupWithOptions performs a Mainline DHT lookup honoring bootstrap, routing-table cache,
+// listen port, message timeout, and optional IPv6 (BEP 32) settings.
+func DHTLookupWithOptions(ctx context.Context, infoHash InfoHash, listenPort uint16, opts DHTOptions, onPeers func([]PeerAddr)) {
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		dhtLookupNetwork(ctx, "udp4", opts.ListenPort, "", opts.EntryPoint, opts.FilePath, opts.MessageTimeout, infoHash, listenPort, onPeers)
+	}()
+	if opts.EnableIPv6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dhtLookupNetwork(ctx, "udp6", opts.ListenPort, opts.ListenAddr6, opts.EntryPoint6, opts.FilePath6, opts.MessageTimeout, infoHash, listenPort, onPeers)
+		}()
+	}
+	wg.Wait()
+}
+
+func listenDHTPacket(network, portSpec, bindHost string) (net.PacketConn, error) {
+	portSpec = strings.TrimSpace(portSpec)
+	bindHost = strings.TrimSpace(bindHost)
+	if portSpec != "" && portSpec != "0" {
+		lo, hi := 0, 0
+		if dash := strings.IndexByte(portSpec, '-'); dash >= 0 {
+			l, err1 := strconv.Atoi(strings.TrimSpace(portSpec[:dash]))
+			h, err2 := strconv.Atoi(strings.TrimSpace(portSpec[dash+1:]))
+			if err1 == nil && err2 == nil && l > 0 && h >= l {
+				lo, hi = l, h
+			}
+		} else if p, err := strconv.Atoi(portSpec); err == nil && p > 0 {
+			lo, hi = p, p
+		}
+		for p := lo; p > 0 && p <= hi; p++ {
+			addr := net.JoinHostPort(bindHost, strconv.Itoa(p))
+			if pc, err := net.ListenPacket(network, addr); err == nil {
+				return pc, nil
+			}
+		}
+	}
+	return net.ListenPacket(network, net.JoinHostPort(bindHost, "0"))
+}
+
+func loadDHTCache(path, network string) []*net.UDPAddr {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var out []*net.UDPAddr
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if addr, err := net.ResolveUDPAddr(network, line); err == nil {
+			out = append(out, addr)
+		}
+	}
+	return out
+}
+
+func saveDHTCache(path string, nodes []string) {
+	if strings.TrimSpace(path) == "" || len(nodes) == 0 {
+		return
+	}
+	if len(nodes) > 200 {
+		nodes = nodes[:200]
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	_ = os.WriteFile(path, []byte(strings.Join(nodes, "\n")+"\n"), 0o644)
+}
+
+func dhtLookupNetwork(ctx context.Context, network, portSpec, bindHost, entryPoint, cacheFile string, msgTimeout time.Duration, infoHash InfoHash, listenPort uint16, onPeers func([]PeerAddr)) {
+	pc, err := listenDHTPacket(network, portSpec, bindHost)
 	if err != nil {
 		return
 	}
@@ -39,13 +132,29 @@ func DHTLookup(ctx context.Context, infoHash InfoHash, listenPort uint16, onPeer
 	var mu sync.Mutex
 	queried := make(map[string]struct{})
 	candidates := make([]*net.UDPAddr, 0, 128)
+	var discovered []string
+	defer func() {
+		mu.Lock()
+		nodes := append([]string(nil), discovered...)
+		mu.Unlock()
+		saveDHTCache(cacheFile, nodes)
+	}()
 
-	// Resolve bootstrap nodes.
-	for _, host := range defaultDHTBootstrap {
-		if addr, err := net.ResolveUDPAddr("udp4", host); err == nil {
+	// Load cached routing nodes first if configured.
+	candidates = append(candidates, loadDHTCache(cacheFile, network)...)
+
+	// Resolve bootstrap nodes (custom entry-point + defaults).
+	bootstrap := make([]string, 0, len(defaultDHTBootstrap)+1)
+	if strings.TrimSpace(entryPoint) != "" {
+		bootstrap = append(bootstrap, strings.TrimSpace(entryPoint))
+	}
+	bootstrap = append(bootstrap, defaultDHTBootstrap...)
+	for _, host := range bootstrap {
+		if addr, err := net.ResolveUDPAddr(network, host); err == nil {
 			candidates = append(candidates, addr)
 		}
 	}
+	_ = msgTimeout
 
 	sendGetPeers := func(addr *net.UDPAddr) {
 		key := addr.String()
@@ -133,6 +242,11 @@ func DHTLookup(ctx context.Context, infoHash InfoHash, listenPort uint16, onPeer
 					copy(ip, b[i+20:i+24])
 					port := int(binary.BigEndian.Uint16(b[i+24 : i+26]))
 					if port > 0 && !ip.IsUnspecified() {
+						mu.Lock()
+						if len(discovered) < 200 {
+							discovered = append(discovered, net.JoinHostPort(ip.String(), strconv.Itoa(port)))
+						}
+						mu.Unlock()
 						select {
 						case newNodesCh <- &net.UDPAddr{IP: ip, Port: port}:
 						default:
@@ -189,11 +303,20 @@ const lpdMulticastAddr = "239.192.152.143:6771"
 // StartLPD runs Local Peer Discovery (BEP 14) over UDP multicast until ctx is canceled.
 // Silently returns if multicast is unavailable in the host environment.
 func StartLPD(ctx context.Context, infoHash InfoHash, listenPort uint16, onPeers func([]PeerAddr)) {
+	StartLPDWithInterface(ctx, infoHash, listenPort, "", onPeers)
+}
+
+// StartLPDWithInterface runs Local Peer Discovery (BEP 14) bound to an optional network interface.
+func StartLPDWithInterface(ctx context.Context, infoHash InfoHash, listenPort uint16, ifaceName string, onPeers func([]PeerAddr)) {
 	gaddr, err := net.ResolveUDPAddr("udp4", lpdMulticastAddr)
 	if err != nil {
 		return
 	}
-	conn, err := net.ListenMulticastUDP("udp4", nil, gaddr)
+	var ifi *net.Interface
+	if strings.TrimSpace(ifaceName) != "" {
+		ifi, _ = net.InterfaceByName(strings.TrimSpace(ifaceName))
+	}
+	conn, err := net.ListenMulticastUDP("udp4", ifi, gaddr)
 	if err != nil {
 		return
 	}

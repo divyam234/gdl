@@ -3,6 +3,7 @@ package protocol
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
@@ -29,6 +30,12 @@ type FTPConfig struct {
 	Checksum      checksum.Spec
 	GlobalLimiter *ratelimit.Limiter
 	JobLimiter    *ratelimit.Limiter
+	Passive       *bool  // nil or true = passive (EPSV/PASV), false = active (PORT)
+	Type          string // "binary" (default) or "ascii"
+	ReuseConn     bool
+	Proxy         string
+	ProxyUser     string
+	ProxyPasswd   string
 }
 
 // DownloadFTP downloads a file via RFC 959 FTP (passive mode) with resume (REST) support.
@@ -47,7 +54,12 @@ func DownloadFTP(ctx context.Context, cfg FTPConfig) (int64, error) {
 	}
 
 	dialer := &net.Dialer{Timeout: timeout}
-	ctrlConn, err := dialer.DialContext(ctx, "tcp", host)
+	var ctrlConn net.Conn
+	if cfg.Proxy != "" {
+		ctrlConn, err = dialViaHTTPProxy(ctx, dialer, cfg.Proxy, cfg.ProxyUser, cfg.ProxyPasswd, host)
+	} else {
+		ctrlConn, err = dialer.DialContext(ctx, "tcp", host)
+	}
 	if err != nil {
 		return 0, fmt.Errorf("ftp dial %s: %w", host, err)
 	}
@@ -85,22 +97,52 @@ func DownloadFTP(ctx context.Context, cfg FTPConfig) (int64, error) {
 		return 0, fmt.Errorf("ftp USER rejected with code %d", code)
 	}
 
-	// Binary mode.
-	if _, _, err := ftpCmdExpect(tp, "TYPE I", 200); err != nil {
-		return 0, fmt.Errorf("ftp TYPE I: %w", err)
+	// Transfer type: binary (TYPE I) or ascii (TYPE A).
+	typeCmd := "TYPE I"
+	if strings.EqualFold(strings.TrimSpace(cfg.Type), "ascii") {
+		typeCmd = "TYPE A"
+	}
+	if _, _, err := ftpCmdExpect(tp, typeCmd, 200); err != nil {
+		return 0, fmt.Errorf("ftp %s: %w", typeCmd, err)
 	}
 
-	// Enter passive mode (EPSV first, fallback to PASV).
-	dataAddr, err := enterPassive(tp, u.Hostname())
-	if err != nil {
-		return 0, err
-	}
+	passive := cfg.Passive == nil || *cfg.Passive
+	var dataConn net.Conn
+	var activeLn net.Listener
 
-	dataConn, err := dialer.DialContext(ctx, "tcp", dataAddr)
-	if err != nil {
-		return 0, fmt.Errorf("ftp data dial %s: %w", dataAddr, err)
+	if passive {
+		// Enter passive mode (EPSV first, fallback to PASV).
+		dataAddr, err := enterPassive(tp, u.Hostname())
+		if err != nil {
+			return 0, err
+		}
+		if cfg.Proxy != "" {
+			dataConn, err = dialViaHTTPProxy(ctx, dialer, cfg.Proxy, cfg.ProxyUser, cfg.ProxyPasswd, dataAddr)
+		} else {
+			dataConn, err = dialer.DialContext(ctx, "tcp", dataAddr)
+		}
+		if err != nil {
+			return 0, fmt.Errorf("ftp data dial %s: %w", dataAddr, err)
+		}
+		defer dataConn.Close()
+	} else {
+		// Active mode: listen locally and announce via PORT.
+		localIP := "127.0.0.1"
+		if ta, ok := ctrlConn.LocalAddr().(*net.TCPAddr); ok && ta.IP.To4() != nil {
+			localIP = ta.IP.To4().String()
+		}
+		activeLn, err = net.Listen("tcp4", localIP+":0")
+		if err != nil {
+			return 0, fmt.Errorf("ftp active listen: %w", err)
+		}
+		defer activeLn.Close()
+		la := activeLn.Addr().(*net.TCPAddr)
+		ipParts := strings.Split(la.IP.To4().String(), ".")
+		portCmd := fmt.Sprintf("PORT %s,%s,%s,%s,%d,%d", ipParts[0], ipParts[1], ipParts[2], ipParts[3], la.Port/256, la.Port%256)
+		if _, _, err := ftpCmdExpect(tp, portCmd, 200); err != nil {
+			return 0, fmt.Errorf("ftp PORT failed: %w", err)
+		}
 	}
-	defer dataConn.Close()
 
 	var offset int64
 	openFlags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
@@ -120,6 +162,16 @@ func DownloadFTP(ctx context.Context, cfg FTPConfig) (int64, error) {
 	code, msg, err := ftpCmd(tp, "RETR "+remotePath)
 	if err != nil || (code != 150 && code != 125) {
 		return 0, fmt.Errorf("ftp RETR %s failed (%d %s): %w", remotePath, code, msg, err)
+	}
+	if !passive {
+		if tl, ok := activeLn.(*net.TCPListener); ok {
+			_ = tl.SetDeadline(time.Now().Add(timeout))
+		}
+		dataConn, err = activeLn.Accept()
+		if err != nil {
+			return 0, fmt.Errorf("ftp active accept: %w", err)
+		}
+		defer dataConn.Close()
 	}
 
 	if err := os.MkdirAll(filepath.Dir(cfg.OutPath), 0o755); err != nil {
@@ -221,4 +273,53 @@ func enterPassive(tp *textproto.Conn, host string) (string, error) {
 	p2, _ := strconv.Atoi(parts[5])
 	ip := strings.Join(parts[:4], ".")
 	return fmt.Sprintf("%s:%d", ip, p1*256+p2), nil
+}
+
+func dialViaHTTPProxy(ctx context.Context, dialer *net.Dialer, rawProxy, user, pass, target string) (net.Conn, error) {
+	if !strings.Contains(rawProxy, "://") {
+		rawProxy = "http://" + rawProxy
+	}
+	pu, err := url.Parse(rawProxy)
+	if err != nil {
+		return nil, err
+	}
+	proxyAddr := pu.Host
+	if !strings.Contains(proxyAddr, ":") {
+		proxyAddr += ":8080"
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
+	if err != nil {
+		return nil, err
+	}
+	if pu.User != nil && user == "" {
+		user = pu.User.Username()
+		pass, _ = pu.User.Password()
+	}
+	req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", target, target)
+	if user != "" {
+		auth := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+		req += "Proxy-Authorization: Basic " + auth + "\r\n"
+	}
+	req += "\r\n"
+	if _, err := conn.Write([]byte(req)); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if !strings.Contains(statusLine, " 200") {
+		_ = conn.Close()
+		return nil, fmt.Errorf("ftp proxy CONNECT rejected: %s", strings.TrimSpace(statusLine))
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil || line == "\r\n" || line == "\n" {
+			break
+		}
+	}
+	return conn, nil
 }

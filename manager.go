@@ -606,7 +606,11 @@ func (m *Manager) startTask(task *Task) {
 			return
 		case m.sem <- struct{}{}:
 		}
-		defer func() { <-m.sem }()
+		var semOnce sync.Once
+		releaseSem := func() {
+			semOnce.Do(func() { <-m.sem })
+		}
+		defer releaseSem()
 
 		task.mu.Lock()
 		if task.runGen != gen || task.Status == StatusPaused || task.Status == StatusRemoved {
@@ -669,6 +673,18 @@ func (m *Manager) startTask(task *Task) {
 			}
 			task.mu.Unlock()
 		}
+		userOnBTComplete := req.OnBTComplete
+		req.OnBTComplete = func(btRes *Result) {
+			if m.client.ConfigSnapshot().BTDetachSeedOnly {
+				releaseSem()
+			}
+			if userOnBTComplete != nil {
+				userOnBTComplete(btRes)
+			}
+			if m.client.cfg.Hooks.OnBTComplete != nil {
+				m.client.cfg.Hooks.OnBTComplete(task.GID, btRes)
+			}
+		}
 
 		res, err := m.client.Do(tctx, req)
 		tcancel()
@@ -703,6 +719,7 @@ func (m *Manager) startTask(task *Task) {
 			task.closeDone()
 			task.mu.Unlock()
 			m.persistTask(task)
+			m.trimStoppedResults()
 			if m.client.cfg.Hooks.OnStop != nil {
 				m.client.cfg.Hooks.OnStop(task.GID)
 			}
@@ -723,6 +740,7 @@ func (m *Manager) startTask(task *Task) {
 			task.closeDone()
 			task.mu.Unlock()
 			m.persistTask(task)
+			m.trimStoppedResults()
 			if m.client.cfg.Hooks.OnError != nil {
 				m.client.cfg.Hooks.OnError(task.GID, err)
 			}
@@ -751,6 +769,7 @@ func (m *Manager) startTask(task *Task) {
 		task.closeDone()
 		task.mu.Unlock()
 		m.persistTask(task)
+		m.trimStoppedResults()
 
 		if m.client.cfg.Hooks.OnComplete != nil {
 			m.client.cfg.Hooks.OnComplete(task.GID, res)
@@ -1314,14 +1333,75 @@ func (m *Manager) WaitAll() {
 	m.wg.Wait()
 }
 
+func (m *Manager) trimStoppedResults() {
+	cfg := m.client.ConfigSnapshot()
+	if cfg.KeepUnfinishedDownloadResult && cfg.MaxDownloadResult < 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !cfg.KeepUnfinishedDownloadResult {
+		kept := m.order[:0]
+		for _, gid := range m.order {
+			t := m.tasks[gid]
+			t.mu.RLock()
+			st := t.Status
+			t.mu.RUnlock()
+			if st == StatusError || st == StatusRemoved {
+				delete(m.tasks, gid)
+				continue
+			}
+			kept = append(kept, gid)
+		}
+		m.order = kept
+	}
+	if cfg.MaxDownloadResult >= 0 {
+		var stopped []string
+		for _, gid := range m.order {
+			t := m.tasks[gid]
+			t.mu.RLock()
+			st := t.Status
+			t.mu.RUnlock()
+			if st == StatusComplete || st == StatusError || st == StatusRemoved {
+				stopped = append(stopped, gid)
+			}
+		}
+		if excess := len(stopped) - cfg.MaxDownloadResult; excess > 0 {
+			drop := make(map[string]struct{}, excess)
+			for i := 0; i < excess; i++ {
+				drop[stopped[i]] = struct{}{}
+				delete(m.tasks, stopped[i])
+			}
+			kept := m.order[:0]
+			for _, gid := range m.order {
+				if _, ok := drop[gid]; !ok {
+					kept = append(kept, gid)
+				}
+			}
+			m.order = kept
+		}
+	}
+}
+
 // SaveSession writes unfinished (waiting/active/paused/error) downloads in aria2c -i input format.
 func (m *Manager) SaveSession(path string) error {
 	if path == "" {
 		return nil
 	}
-	snaps := m.ListByStatus(StatusWaiting, StatusActive, StatusPaused, StatusError)
+	cfg := m.client.ConfigSnapshot()
+	statuses := []Status{StatusWaiting, StatusActive, StatusPaused, StatusError}
+	if cfg.ForceSave {
+		statuses = append(statuses, StatusComplete, StatusRemoved)
+	}
+	snaps := m.ListByStatus(statuses...)
 	var sb strings.Builder
 	for _, s := range snaps {
+		if !cfg.SaveNotFound && s.Err != nil {
+			errLow := strings.ToLower(s.Err.Error())
+			if strings.Contains(errLow, "404") || strings.Contains(errLow, "not found") {
+				continue
+			}
+		}
 		sb.WriteString(strings.Join(s.URIs, "\t"))
 		sb.WriteByte('\n')
 		if s.Dir != "" {

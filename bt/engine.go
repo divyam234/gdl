@@ -9,6 +9,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -35,6 +37,41 @@ type Config struct {
 	MaxUploadSpeed   int64 // bytes/sec, 0 = unlimited
 	HTTPClient       *http.Client
 	OnProgress       func(Snapshot)
+	IndexOut                 map[int]string
+	ExtraTrackers            []string
+	ExcludeTrackers          []string
+	TrackerConnectTimeout    time.Duration
+	TrackerTimeout           time.Duration
+	TrackerInterval          time.Duration
+	MetadataOnly             bool
+	SaveMetadata             bool
+	LoadSavedMetadata        bool
+	HashCheckSeed            *bool
+	SeedUnverified           bool
+	RemoveUnselectedFile     bool
+	PrioritizePiece          string
+	StopTimeout              time.Duration
+	MaxOpenFiles             int
+	RequestPeerSpeedLimit    int64
+	ExternalIP               string
+	LPDInterface             string
+	EnableHookAfterHashCheck bool
+	ForceEncryption          bool
+	RequireCrypto            bool
+	MinCryptoLevel           string
+	EnableDHT6               bool
+	DHTEntryPoint            string
+	DHTEntryPoint6           string
+	DHTFilePath              string
+	DHTFilePath6             string
+	DHTListenPort            string
+	DHTListenAddr6           string
+	DHTMessageTimeout        time.Duration
+	PeerIDPrefix             string
+	PeerAgent                string
+	HashCheckOnly            bool
+	PauseMetadata            bool
+	OnDownloadComplete       func(*Result)
 }
 
 // Snapshot is a live status view of a BitTorrent session (used by gdl.Progress, Manager, RPC, and UI).
@@ -137,17 +174,28 @@ func NewSessionFromMetainfo(meta *Metainfo, cfg Config) (*Session, error) {
 	s.meta = meta
 	s.metaReady = true
 	close(s.metaReadyCh)
-	s.trackers = meta.Trackers()
+	s.trackers = filterTrackers(meta.Trackers(), cfg.ExtraTrackers, cfg.ExcludeTrackers)
 	s.webSeeds = append([]string(nil), meta.URLList...)
 	for _, tr := range s.trackers {
 		s.trackerStates[tr] = &TrackerStatus{URL: tr, Status: "idle"}
 	}
-	st, err := OpenStorage(meta, cfg.Dir, cfg.AllocMode, cfg.SelectFile)
+	st, err := OpenStorageWithOptions(meta, cfg.Dir, StorageOptions{
+		AllocMode:      cfg.AllocMode,
+		SelectFile:     cfg.SelectFile,
+		IndexOut:       cfg.IndexOut,
+		HashCheckSeed:  cfg.HashCheckSeed,
+		SeedUnverified: cfg.SeedUnverified,
+		MaxOpenFiles:   cfg.MaxOpenFiles,
+		HashCheckOnly:  cfg.HashCheckOnly,
+	})
 	if err != nil {
 		return nil, err
 	}
 	s.storage = st
 	s.scheduler = NewScheduler(meta, st, cfg.Sequential)
+	if cfg.PrioritizePiece != "" {
+		s.scheduler.SetPrioritizePiece(cfg.PrioritizePiece)
+	}
 	if st.IsComplete() {
 		s.seeder.Store(true)
 	}
@@ -164,13 +212,82 @@ func NewSessionFromMagnet(mag *Magnet, cfg Config) (*Session, error) {
 		name = mag.InfoHash.Hex()
 	}
 	s := newBaseSession(mag.InfoHash, name, cfg)
-	s.trackers = append([]string(nil), mag.Trackers...)
+	s.trackers = filterTrackers(mag.Trackers, cfg.ExtraTrackers, cfg.ExcludeTrackers)
 	s.webSeeds = append([]string(nil), mag.WebSeeds...)
 	s.initialPeers = append([]string(nil), mag.Peers...)
 	for _, tr := range s.trackers {
 		s.trackerStates[tr] = &TrackerStatus{URL: tr, Status: "idle"}
 	}
+	// If LoadSavedMetadata is enabled, try loading <infoHash>.torrent from Dir before fetching over BEP 9.
+	if cfg.LoadSavedMetadata {
+		savedPath := filepath.Join(cfg.Dir, mag.InfoHash.Hex()+".torrent")
+		if raw, rerr := os.ReadFile(savedPath); rerr == nil {
+			if meta, err := ParseMetainfo(raw); err == nil && meta.InfoHash == mag.InfoHash {
+			meta.URLList = append(meta.URLList, s.webSeeds...)
+			st, err := OpenStorageWithOptions(meta, cfg.Dir, StorageOptions{
+				AllocMode:      cfg.AllocMode,
+				SelectFile:     cfg.SelectFile,
+				IndexOut:       cfg.IndexOut,
+				HashCheckSeed:  cfg.HashCheckSeed,
+				SeedUnverified: cfg.SeedUnverified,
+				MaxOpenFiles:   cfg.MaxOpenFiles,
+				HashCheckOnly:  cfg.HashCheckOnly,
+			})
+			if err == nil {
+				s.meta = meta
+				s.name = meta.Name
+				s.storage = st
+				s.scheduler = NewScheduler(meta, st, cfg.Sequential)
+				if cfg.PrioritizePiece != "" {
+					s.scheduler.SetPrioritizePiece(cfg.PrioritizePiece)
+				}
+				s.metaReady = true
+				close(s.metaReadyCh)
+				if st.IsComplete() {
+					s.seeder.Store(true)
+				}
+			}
+		}
+		}
+	}
 	return s, nil
+}
+
+func filterTrackers(base, extra, exclude []string) []string {
+	exclSet := make(map[string]struct{}, len(exclude))
+	excludeAll := false
+	for _, ex := range exclude {
+		ex = strings.TrimSpace(ex)
+		if ex == "*" {
+			excludeAll = true
+		} else if ex != "" {
+			exclSet[ex] = struct{}{}
+		}
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(list []string, isExtra bool) {
+		for _, tr := range list {
+			tr = strings.TrimSpace(tr)
+			if tr == "" {
+				continue
+			}
+			if !isExtra && excludeAll {
+				continue
+			}
+			if _, drop := exclSet[tr]; drop {
+				continue
+			}
+			if _, dup := seen[tr]; dup {
+				continue
+			}
+			seen[tr] = struct{}{}
+			out = append(out, tr)
+		}
+	}
+	add(base, false)
+	add(extra, true)
+	return out
 }
 
 func newBaseSession(ih InfoHash, name string, cfg Config) *Session {
@@ -181,8 +298,14 @@ func newBaseSession(ih InfoHash, name string, cfg Config) *Session {
 		cfg.HTTPClient = &http.Client{Timeout: 15 * time.Second}
 	}
 	var pid [20]byte
-	copy(pid[:8], "-GD1200-")
-	_, _ = rand.Read(pid[8:])
+	prefix := strings.TrimSpace(cfg.PeerIDPrefix)
+	if prefix == "" {
+		prefix = "-GD1200-"
+	}
+	n := copy(pid[:], prefix)
+	if n < len(pid) {
+		_, _ = rand.Read(pid[n:])
+	}
 
 	s := &Session{
 		cfg:           cfg,
@@ -323,6 +446,23 @@ func (s *Session) Run(ctx context.Context) (*Result, error) {
 	start := time.Now()
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// If HashCheckOnly is set, return immediately after verifying existing storage without network I/O.
+	if s.cfg.HashCheckOnly {
+		snap := s.Snapshot()
+		if st := s.getStorage(); st != nil {
+			_ = st.Close()
+		}
+		return &Result{
+			InfoHash:   snap.InfoHash,
+			Name:       snap.Name,
+			Path:       snap.PrimaryPath,
+			Downloaded: snap.Completed,
+			Total:      snap.Total,
+			Uploaded:   snap.Uploaded,
+			Duration:   time.Since(start),
+			Files:      snap.Files,
+		}, nil
+	}
 
 	// Start TCP listener for incoming peers.
 	if err := s.startListener(); err == nil {
@@ -364,11 +504,20 @@ func (s *Session) Run(ctx context.Context) (*Result, error) {
 	}
 
 	// Start DHT & LPD if enabled and not private.
-	if s.cfg.EnableDHT && !s.isPrivate() {
-		go DHTLookup(runCtx, s.infoHash, s.ListenPort(), s.addPeers)
+	if (s.cfg.EnableDHT || s.cfg.EnableDHT6) && !s.isPrivate() {
+		go DHTLookupWithOptions(runCtx, s.infoHash, s.ListenPort(), DHTOptions{
+			EntryPoint:     s.cfg.DHTEntryPoint,
+			EntryPoint6:    s.cfg.DHTEntryPoint6,
+			FilePath:       s.cfg.DHTFilePath,
+			FilePath6:      s.cfg.DHTFilePath6,
+			ListenPort:     s.cfg.DHTListenPort,
+			ListenAddr6:    s.cfg.DHTListenAddr6,
+			MessageTimeout: s.cfg.DHTMessageTimeout,
+			EnableIPv6:     s.cfg.EnableDHT6,
+		}, s.addPeers)
 	}
 	if s.cfg.EnableLPD && !s.isPrivate() {
-		go StartLPD(runCtx, s.infoHash, s.ListenPort(), s.addPeers)
+		go StartLPDWithInterface(runCtx, s.infoHash, s.ListenPort(), s.cfg.LPDInterface, s.addPeers)
 	}
 
 	// Start speed & progress reporting ticker.
@@ -391,18 +540,78 @@ func (s *Session) Run(ctx context.Context) (*Result, error) {
 		s.markComplete()
 	}
 
-	// Wait for download completion or cancellation.
+	// Optional bt-stop-timeout: abort if download speed stays 0 for StopTimeout before completion.
+	stopTimeoutCh := make(chan error, 1)
+	if s.cfg.StopTimeout > 0 {
+		go func() {
+			t := time.NewTicker(1 * time.Second)
+			defer t.Stop()
+			zeroSince := time.Now()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case <-s.completeCh:
+					return
+				case <-t.C:
+					if s.dlSpeed.Load() > 0 {
+						zeroSince = time.Now()
+					} else if time.Since(zeroSince) >= s.cfg.StopTimeout {
+						stopTimeoutCh <- fmt.Errorf("bt: stopped due to zero download speed for %v", s.cfg.StopTimeout)
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	// Wait for download completion, stop-timeout, or cancellation.
 	var seedStart time.Time
 	select {
 	case <-runCtx.Done():
 		s.shutdown(cancel, &writeWG, false)
 		return nil, ctx.Err()
+	case stopErr := <-stopTimeoutCh:
+		s.shutdown(cancel, &writeWG, false)
+		return nil, stopErr
 	case <-s.completeCh:
+		if s.cfg.MetadataOnly || s.cfg.PauseMetadata {
+			snap := s.Snapshot()
+			s.shutdown(cancel, &writeWG, false)
+			return &Result{
+				InfoHash:   snap.InfoHash,
+				Name:       snap.Name,
+				Path:       snap.PrimaryPath,
+				Downloaded: snap.Completed,
+				Total:      snap.Total,
+				Uploaded:   snap.Uploaded,
+				Duration:   time.Since(start),
+				Files:      snap.Files,
+			}, nil
+		}
+		if s.cfg.RemoveUnselectedFile {
+			if st := s.getStorage(); st != nil {
+				st.RemoveUnselectedFiles()
+			}
+		}
 		s.seeder.Store(true)
 		seedStart = time.Now()
 		// Emit completion progress immediately.
+		snapNow := s.Snapshot()
 		if s.cfg.OnProgress != nil {
-			s.cfg.OnProgress(s.Snapshot())
+			s.cfg.OnProgress(snapNow)
+		}
+		if s.cfg.OnDownloadComplete != nil {
+			s.cfg.OnDownloadComplete(&Result{
+				InfoHash:   snapNow.InfoHash,
+				Name:       snapNow.Name,
+				Path:       snapNow.PrimaryPath,
+				Downloaded: snapNow.Completed,
+				Total:      snapNow.Total,
+				Uploaded:   snapNow.Uploaded,
+				Duration:   time.Since(start),
+				Files:      snapNow.Files,
+			})
 		}
 		// Announce completed event to trackers (best-effort async).
 		go s.announceAllOnce("completed")
@@ -774,16 +983,22 @@ func (s *Session) trackerLoop(ctx context.Context, trURL string) {
 			Uploaded:   s.uploadedBytes.Load(),
 			Downloaded: downloaded,
 			Left:       left,
-			Event:      event,
-			NumWant:    200,
+			Event:          event,
+			NumWant:        200,
+			ExternalIP:     s.cfg.ExternalIP,
+			ConnectTimeout: s.cfg.TrackerConnectTimeout,
+			Timeout:        s.cfg.TrackerTimeout,
 		}
 		resp, err := Announce(ctx, s.cfg.HTTPClient, trURL, req)
 		wait := 60 * time.Second
+		if s.cfg.TrackerInterval > 0 {
+			wait = s.cfg.TrackerInterval
+		}
 		if err != nil {
 			s.updateTrackerStatus(trURL, "error", 0, 0, 0, err.Error(), time.Now().Add(wait).Unix())
 		} else {
 			event = ""
-			if resp.Interval >= 15*time.Second && resp.Interval <= 30*time.Minute {
+			if s.cfg.TrackerInterval <= 0 && resp.Interval >= 15*time.Second && resp.Interval <= 30*time.Minute {
 				wait = resp.Interval
 			}
 			s.updateTrackerStatus(trURL, "working", resp.Seeders, resp.Leechers, len(resp.Peers), "", time.Now().Add(wait).Unix())
@@ -934,7 +1149,9 @@ func (s *Session) evictSlowPeers(now time.Time) {
 	}
 	var victims []*peerConn
 	for _, p := range s.peers {
-		if now.Sub(p.connectedAt) >= 12*time.Second && p.dlSpeed.Load() == 0 && p.dlBytes.Load() == 0 {
+		if now.Sub(p.connectedAt) >= 12*time.Second &&
+			((p.dlSpeed.Load() == 0 && p.dlBytes.Load() == 0) ||
+				(s.cfg.RequestPeerSpeedLimit > 0 && s.dlSpeed.Load() < s.cfg.RequestPeerSpeedLimit && p.dlSpeed.Load() < s.cfg.RequestPeerSpeedLimit/4)) {
 			victims = append(victims, p)
 			if len(victims) >= 6 {
 				break
@@ -1035,12 +1252,30 @@ func (s *Session) onMetadataPiece(piece, totalSize int, data []byte) {
 		return
 	}
 	meta.URLList = append([]string(nil), s.webSeeds...)
-	st, err := OpenStorage(meta, s.cfg.Dir, s.cfg.AllocMode, s.cfg.SelectFile)
-	if err != nil {
-		s.metaMu.Unlock()
-		return
+	if s.cfg.SaveMetadata {
+		s.saveMetadataTorrent(raw)
 	}
-	sched := NewScheduler(meta, st, s.cfg.Sequential)
+	var st *Storage
+	var sched *Scheduler
+	if !s.cfg.MetadataOnly {
+		st, err = OpenStorageWithOptions(meta, s.cfg.Dir, StorageOptions{
+			AllocMode:      s.cfg.AllocMode,
+			SelectFile:     s.cfg.SelectFile,
+			IndexOut:       s.cfg.IndexOut,
+			HashCheckSeed:  s.cfg.HashCheckSeed,
+			SeedUnverified: s.cfg.SeedUnverified,
+			MaxOpenFiles:   s.cfg.MaxOpenFiles,
+			HashCheckOnly:  s.cfg.HashCheckOnly,
+		})
+		if err != nil {
+			s.metaMu.Unlock()
+			return
+		}
+		sched = NewScheduler(meta, st, s.cfg.Sequential)
+		if s.cfg.PrioritizePiece != "" {
+			sched.SetPrioritizePiece(s.cfg.PrioritizePiece)
+		}
+	}
 
 	s.mu.Lock()
 	s.meta = meta
@@ -1053,7 +1288,7 @@ func (s *Session) onMetadataPiece(piece, totalSize int, data []byte) {
 	close(s.metaReadyCh)
 	s.metaMu.Unlock()
 
-	if st.IsComplete() {
+	if s.cfg.MetadataOnly || s.cfg.PauseMetadata || (st != nil && st.IsComplete()) {
 		s.markComplete()
 		return
 	}
@@ -1067,6 +1302,28 @@ func (s *Session) onMetadataPiece(piece, totalSize int, data []byte) {
 		}(p)
 	}
 	s.peersMu.RUnlock()
+}
+
+func (s *Session) saveMetadataTorrent(rawInfo []byte) {
+	dir := s.cfg.Dir
+	if dir == "" {
+		dir = "."
+	}
+	_ = os.MkdirAll(dir, 0o755)
+	// Build minimal valid bencoded torrent file: d4:info<rawInfo>e
+	var buf []byte
+	buf = append(buf, 'd')
+	if len(s.trackers) > 0 {
+		if ann, err := Encode(s.trackers[0]); err == nil {
+			buf = append(buf, []byte("8:announce")...)
+			buf = append(buf, ann...)
+		}
+	}
+	buf = append(buf, []byte("4:info")...)
+	buf = append(buf, rawInfo...)
+	buf = append(buf, 'e')
+	outPath := filepath.Join(dir, s.infoHash.Hex()+".torrent")
+	_ = os.WriteFile(outPath, buf, 0o644)
 }
 
 // BEP 19 WebSeed parallel downloader (fetches wanted pieces over HTTP Range requests).

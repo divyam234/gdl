@@ -84,17 +84,38 @@ type Storage struct {
 	selectedBytes  int64
 	fileCompleted []int64 // per file completed bytes (approximate from completed pieces)
 	closed        bool
+	maxOpenFiles  int
+	openOrder     []int // FIFO/LRU order of open file indices when maxOpenFiles > 0
+}
+
+// StorageOptions configures multi-file BitTorrent storage behavior.
+type StorageOptions struct {
+	AllocMode      string
+	SelectFile     string
+	IndexOut       map[int]string // 1-based file index -> custom output path
+	HashCheckSeed  *bool          // nil or true = hash-check existing files; false = trust existing full-size files
+	SeedUnverified bool           // true = mark all pieces have if files exist with expected sizes (no hashing)
+	MaxOpenFiles   int            // > 0 caps simultaneously open file descriptors
+	HashCheckOnly  bool           // true = verify existing files only without creating/allocating missing files
 }
 
 // OpenStorage initializes multi-file storage for meta under baseDir.
 func OpenStorage(meta *Metainfo, baseDir string, allocMode string, selectFileSpec string) (*Storage, error) {
+	return OpenStorageWithOptions(meta, baseDir, StorageOptions{
+		AllocMode:  allocMode,
+		SelectFile: selectFileSpec,
+	})
+}
+
+// OpenStorageWithOptions initializes multi-file storage with full aria2c-compatible options.
+func OpenStorageWithOptions(meta *Metainfo, baseDir string, opts StorageOptions) (*Storage, error) {
 	if baseDir == "" {
 		baseDir = "."
 	}
 	if err := os.MkdirAll(baseDir, 0o755); err != nil {
 		return nil, fmt.Errorf("bt: mkdir %s: %w", baseDir, err)
 	}
-	sel, err := ParseSelectFile(selectFileSpec, len(meta.Files))
+	sel, err := ParseSelectFile(opts.SelectFile, len(meta.Files))
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +123,7 @@ func OpenStorage(meta *Metainfo, baseDir string, allocMode string, selectFileSpe
 	s := &Storage{
 		meta:          meta,
 		baseDir:       baseDir,
-		allocMode:     allocMode,
+		allocMode:     opts.AllocMode,
 		resumePath:    filepath.Join(baseDir, "."+meta.InfoHash.Hex()+".gdl.bt"),
 		files:         make([]*os.File, len(meta.Files)),
 		filePaths:     make([]string, len(meta.Files)),
@@ -110,15 +131,38 @@ func OpenStorage(meta *Metainfo, baseDir string, allocMode string, selectFileSpe
 		have:          make([]bool, meta.NumPieces()),
 		wantPiece:     make([]bool, meta.NumPieces()),
 		fileCompleted: make([]int64, len(meta.Files)),
+		maxOpenFiles:  opts.MaxOpenFiles,
 	}
 
 	for i, fs := range meta.Files {
-		s.filePaths[i] = filepath.Join(append([]string{baseDir}, fs.Path...)...)
+		if custom, ok := opts.IndexOut[i+1]; ok && strings.TrimSpace(custom) != "" {
+			if filepath.IsAbs(custom) {
+				s.filePaths[i] = custom
+			} else {
+				s.filePaths[i] = filepath.Join(baseDir, custom)
+			}
+		} else {
+			s.filePaths[i] = filepath.Join(append([]string{baseDir}, fs.Path...)...)
+		}
 	}
 	s.recomputeWantPiecesLocked()
 
-	// Try loading fast-resume state first; if valid and files exist, skip full re-hash!
-	if !s.loadResumeLocked() {
+	skipHashCheck := opts.SeedUnverified || (opts.HashCheckSeed != nil && !*opts.HashCheckSeed)
+	if opts.SeedUnverified {
+		allExist := len(s.filePaths) > 0
+		for i, p := range s.filePaths {
+			st, err := os.Stat(p)
+			if err != nil || st.Size() < meta.Files[i].Length {
+				allExist = false
+				break
+			}
+		}
+		if allExist {
+			for p := range s.have {
+				s.have[p] = true
+			}
+		}
+	} else if !s.loadResumeLocked() {
 		// Check if any target files already exist on disk (e.g. seeding or resuming without .gdl.bt).
 		anyExisting := false
 		for i, p := range s.filePaths {
@@ -130,14 +174,33 @@ func OpenStorage(meta *Metainfo, baseDir string, allocMode string, selectFileSpe
 			}
 		}
 		if anyExisting {
-			s.verifyExistingFilesLocked()
+			if skipHashCheck {
+				allFull := true
+				for i, p := range s.filePaths {
+					if st, err := os.Stat(p); err != nil || st.Size() < meta.Files[i].Length {
+						allFull = false
+						break
+					}
+				}
+				if allFull {
+					for p := range s.have {
+						s.have[p] = true
+					}
+				} else {
+					s.verifyExistingFilesLocked()
+				}
+			} else {
+				s.verifyExistingFilesLocked()
+			}
 		}
 	}
 
-	// Open and preallocate selected files.
-	if err := s.ensureSelectedFilesOpenLocked(); err != nil {
-		s.Close()
-		return nil, err
+	// Open and preallocate selected files (unless hash-check-only).
+	if !opts.HashCheckOnly {
+		if err := s.ensureSelectedFilesOpenLocked(); err != nil {
+			s.Close()
+			return nil, err
+		}
 	}
 	s.recomputeStatsLocked()
 	return s, nil
@@ -175,6 +238,14 @@ func (s *Storage) ensureFileOpenLocked(idx int) (*os.File, error) {
 	if s.files[idx] != nil {
 		return s.files[idx], nil
 	}
+	if s.maxOpenFiles > 0 && len(s.openOrder) >= s.maxOpenFiles {
+		evict := s.openOrder[0]
+		s.openOrder = s.openOrder[1:]
+		if old := s.files[evict]; old != nil {
+			_ = old.Close()
+			s.files[evict] = nil
+		}
+	}
 	p := s.filePaths[idx]
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return nil, err
@@ -196,6 +267,9 @@ func (s *Storage) ensureFileOpenLocked(idx int) (*os.File, error) {
 		}
 	}
 	s.files[idx] = f
+	if s.maxOpenFiles > 0 {
+		s.openOrder = append(s.openOrder, idx)
+	}
 	return f, nil
 }
 
@@ -752,4 +826,21 @@ func (s *Storage) loadResumeLocked() bool {
 // RemoveResume deletes the fast-resume file (called when download is completely done and not seeding).
 func (s *Storage) RemoveResume() {
 	_ = os.Remove(s.resumePath)
+}
+// RemoveUnselectedFiles deletes any unselected torrent files that exist on disk.
+func (s *Storage) RemoveUnselectedFiles() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, sel := range s.selected {
+		if sel {
+			continue
+		}
+		if f := s.files[i]; f != nil {
+			_ = f.Close()
+			s.files[i] = nil
+		}
+		if p := s.filePaths[i]; p != "" {
+			_ = os.Remove(p)
+		}
+	}
 }

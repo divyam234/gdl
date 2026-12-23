@@ -6,11 +6,13 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"github.com/divyam234/gdl"
+	"github.com/divyam234/gdl/bt"
 	"github.com/divyam234/gdl/checksum"
 	"github.com/divyam234/gdl/compat"
 	"github.com/divyam234/gdl/protocol"
@@ -364,6 +367,25 @@ func (s *Server) methodAddTorrent(params []json.RawMessage) (string, error) {
 	if len(params) >= 3 {
 		applyRPCOptions(&req, params[2])
 	}
+	cfg := s.mgr.Client().ConfigSnapshot()
+	if cfg.RPCSaveUploadMetadata {
+		dir := req.Dir
+		if dir == "" {
+			dir = cfg.Dir
+		}
+		if dir == "" {
+			dir = "."
+		}
+		name := ""
+		if meta, perr := bt.ParseMetainfo(torrentBytes); perr == nil && meta.InfoHash.Hex() != "" {
+			name = meta.InfoHash.Hex() + ".torrent"
+		} else {
+			sum := sha1.Sum(torrentBytes)
+			name = hex.EncodeToString(sum[:]) + ".torrent"
+		}
+		_ = os.MkdirAll(dir, 0o755)
+		_ = os.WriteFile(filepath.Join(dir, name), torrentBytes, 0o644)
+	}
 	task, err := s.mgr.Add(req)
 	if err != nil {
 		return "", err
@@ -457,6 +479,52 @@ func applyRPCOptions(req *gdl.Request, raw json.RawMessage) {
 		case "bt-sequential":
 			if b, err := strconv.ParseBool(v); err == nil {
 				req.BTSequential = &b
+			}
+		case "bt-tracker":
+			for _, u := range strings.Split(v, ",") {
+				if u = strings.TrimSpace(u); u != "" {
+					req.BTTracker = append(req.BTTracker, u)
+				}
+			}
+		case "bt-exclude-tracker":
+			for _, u := range strings.Split(v, ",") {
+				if u = strings.TrimSpace(u); u != "" {
+					req.BTExcludeTracker = append(req.BTExcludeTracker, u)
+				}
+			}
+		case "bt-prioritize-piece":
+			req.BTPrioritizePiece = strings.TrimSpace(v)
+		case "bt-metadata-only":
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.BTMetadataOnly = &b
+			}
+		case "bt-save-metadata":
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.BTSaveMetadata = &b
+			}
+		case "bt-load-saved-metadata":
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.BTLoadSavedMetadata = &b
+			}
+		case "bt-remove-unselected-file":
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.BTRemoveUnselectedFile = &b
+			}
+		case "bt-stop-timeout":
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+				req.BTStopTimeout = time.Duration(n) * time.Second
+			}
+		case "hash-check-only":
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.HashCheckOnly = &b
+			}
+		case "pause-metadata":
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.PauseMetadata = &b
+			}
+		case "check-integrity":
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.CheckIntegrity = &b
 			}
 		}
 	}
@@ -603,6 +671,108 @@ func ApplyGlobalOptions(cfg *gdl.Config, opts map[string]string) {
 			if b, err := strconv.ParseBool(v); err == nil {
 				cfg.BTSequential = b
 			}
+		case "bt-tracker":
+			cfg.BTTracker = nil
+			for _, u := range strings.Split(v, ",") {
+				if u = strings.TrimSpace(u); u != "" {
+					cfg.BTTracker = append(cfg.BTTracker, u)
+				}
+			}
+		case "bt-exclude-tracker":
+			cfg.BTExcludeTracker = nil
+			for _, u := range strings.Split(v, ",") {
+				if u = strings.TrimSpace(u); u != "" {
+					cfg.BTExcludeTracker = append(cfg.BTExcludeTracker, u)
+				}
+			}
+		case "bt-prioritize-piece":
+			cfg.BTPrioritizePiece = strings.TrimSpace(v)
+		case "bt-metadata-only":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.BTMetadataOnly = b
+			}
+		case "bt-save-metadata":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.BTSaveMetadata = b
+			}
+		case "bt-load-saved-metadata":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.BTLoadSavedMetadata = b
+			}
+		case "bt-remove-unselected-file":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.BTRemoveUnselectedFile = b
+			}
+		case "bt-stop-timeout":
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+				cfg.BTStopTimeout = time.Duration(n) * time.Second
+			}
+		case "bt-detach-seed-only":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.BTDetachSeedOnly = b
+			}
+		case "bt-hash-check-seed":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.BTHashCheckSeed = b
+			}
+		case "bt-seed-unverified":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.BTSeedUnverified = b
+			}
+		case "follow-torrent":
+			cfg.FollowTorrent = strings.ToLower(strings.TrimSpace(v)) != "false"
+		case "follow-metalink":
+			cfg.FollowMetalink = strings.ToLower(strings.TrimSpace(v))
+		case "hash-check-only":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.HashCheckOnly = b
+			}
+		case "pause-metadata":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.PauseMetadata = b
+			}
+		case "max-download-result":
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+				cfg.MaxDownloadResult = n
+			}
+		case "keep-unfinished-download-result":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.KeepUnfinishedDownloadResult = b
+			}
+		case "force-save":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.ForceSave = b
+			}
+		case "save-not-found":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.SaveNotFound = b
+			}
+		case "rpc-save-upload-metadata":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.RPCSaveUploadMetadata = b
+			}
+		case "stream-piece-selector":
+			cfg.StreamPieceSelector = strings.TrimSpace(v)
+		case "always-resume":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.AlwaysResume = b
+			}
+		case "use-head":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.UseHead = b
+			}
+		case "http-auth-challenge":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.HTTPAuthChallenge = b
+			}
+		case "dscp":
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 63 {
+				cfg.DSCP = n
+			}
+		case "enable-mmap":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.EnableMmap = b
+			}
 		}
 	}
 }
@@ -638,7 +808,25 @@ func (s *Server) methodAddMetalink(params []json.RawMessage) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decode metalink base64: %w", err)
 	}
-	entries, err := protocol.ParseMetalink(xmlBytes)
+	cfg := s.mgr.Client().ConfigSnapshot()
+	if cfg.RPCSaveUploadMetadata {
+		dir := cfg.Dir
+		if dir == "" {
+			dir = "."
+		}
+		sum := sha1.Sum(xmlBytes)
+		_ = os.MkdirAll(dir, 0o755)
+		_ = os.WriteFile(filepath.Join(dir, hex.EncodeToString(sum[:])+".metalink"), xmlBytes, 0o644)
+	}
+	entries, err := protocol.ParseMetalinkWithOptions(xmlBytes, protocol.MetalinkFilter{
+		PreferredProtocol:    cfg.MetalinkPreferredProtocol,
+		Location:             cfg.MetalinkLocation,
+		Language:             cfg.MetalinkLanguage,
+		OS:                   cfg.MetalinkOS,
+		Version:              cfg.MetalinkVersion,
+		UniqueProtocol:       cfg.MetalinkEnableUniqueProtocol,
+		BaseURI:              cfg.MetalinkBaseURI,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -853,6 +1041,19 @@ func (s *Server) methodChangeOption(params []json.RawMessage) (string, error) {
 				req.BTSequential = &b
 			}
 		}
+		if v, ok := opts["bt-prioritize-piece"]; ok {
+			req.BTPrioritizePiece = strings.TrimSpace(v)
+		}
+		if v, ok := opts["bt-remove-unselected-file"]; ok {
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.BTRemoveUnselectedFile = &b
+			}
+		}
+		if v, ok := opts["hash-check-only"]; ok {
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.HashCheckOnly = &b
+			}
+		}
 	})
 	if err != nil {
 		return "", err
@@ -989,7 +1190,33 @@ func (s *Server) methodGetGlobalOption() map[string]string {
 		"enable-dht":                 strconv.FormatBool(cfg.EnableDHT),
 		"enable-peer-exchange":       strconv.FormatBool(cfg.EnablePEX),
 		"bt-enable-lpd":              strconv.FormatBool(cfg.EnableLPD),
-		"bt-sequential":              strconv.FormatBool(cfg.BTSequential),
+		"bt-sequential":                   strconv.FormatBool(cfg.BTSequential),
+		"bt-tracker":                      strings.Join(cfg.BTTracker, ","),
+		"bt-exclude-tracker":              strings.Join(cfg.BTExcludeTracker, ","),
+		"bt-prioritize-piece":             cfg.BTPrioritizePiece,
+		"bt-metadata-only":                strconv.FormatBool(cfg.BTMetadataOnly),
+		"bt-save-metadata":                strconv.FormatBool(cfg.BTSaveMetadata),
+		"bt-load-saved-metadata":          strconv.FormatBool(cfg.BTLoadSavedMetadata),
+		"bt-remove-unselected-file":       strconv.FormatBool(cfg.BTRemoveUnselectedFile),
+		"bt-stop-timeout":                 strconv.Itoa(int(cfg.BTStopTimeout.Seconds())),
+		"bt-detach-seed-only":             strconv.FormatBool(cfg.BTDetachSeedOnly),
+		"bt-hash-check-seed":              strconv.FormatBool(cfg.BTHashCheckSeed),
+		"bt-seed-unverified":              strconv.FormatBool(cfg.BTSeedUnverified),
+		"follow-torrent":                  strconv.FormatBool(cfg.FollowTorrent),
+		"follow-metalink":                 cfg.FollowMetalink,
+		"hash-check-only":                 strconv.FormatBool(cfg.HashCheckOnly),
+		"pause-metadata":                  strconv.FormatBool(cfg.PauseMetadata),
+		"max-download-result":             strconv.Itoa(cfg.MaxDownloadResult),
+		"keep-unfinished-download-result": strconv.FormatBool(cfg.KeepUnfinishedDownloadResult),
+		"force-save":                      strconv.FormatBool(cfg.ForceSave),
+		"save-not-found":                  strconv.FormatBool(cfg.SaveNotFound),
+		"rpc-save-upload-metadata":        strconv.FormatBool(cfg.RPCSaveUploadMetadata),
+		"stream-piece-selector":           cfg.StreamPieceSelector,
+		"always-resume":                   strconv.FormatBool(cfg.AlwaysResume),
+		"use-head":                        strconv.FormatBool(cfg.UseHead),
+		"http-auth-challenge":             strconv.FormatBool(cfg.HTTPAuthChallenge),
+		"dscp":                            strconv.Itoa(cfg.DSCP),
+		"enable-mmap":                     strconv.FormatBool(cfg.EnableMmap),
 	}
 }
 

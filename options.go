@@ -23,9 +23,10 @@ type Hooks struct {
 	OnStart    func(gid string, req *Request)
 	OnPause    func(gid string)
 	OnStop     func(gid string)
-	OnComplete func(gid string, res *Result)
-	OnError    func(gid string, err error)
-	OnProgress func(gid string, p Progress)
+	OnComplete   func(gid string, res *Result)
+	OnBTComplete func(gid string, res *Result)
+	OnError      func(gid string, err error)
+	OnProgress   func(gid string, p Progress)
 }
 
 // Config holds client-wide defaults and transport settings.
@@ -89,18 +90,100 @@ type Config struct {
 	NoNetrc          bool
 	NetrcPath        string
 	UseHTTP2Batch    bool
+	// Advanced HTTP / FTP / SFTP / Metalink / Engine / Manager options
+	CheckIntegrity               bool
+	AlwaysResume                 bool
+	MaxResumeFailureTries        int
+	ForceSave                    bool
+	SaveNotFound                 bool
+	AutoSaveInterval             time.Duration
+	DiskCache                    int64
+	PieceLength                  int64
+	AllowPieceLengthChange       bool
+	StreamPieceSelector          string // "default", "inorder", "random", "geom"
+	EnableHTTPPipelining         bool
+	ReuseURI                     bool
+	HTTPAuthChallenge            bool
+	HTTPWantDigest               bool
+	ContentDispUTF8              bool
+	RealtimeChunkChecksum        bool
+	FTPPasv                      bool
+	FTPType                      string // "binary", "ascii"
+	FTPReuseConnection           bool
+	FTPProxy                     string
+	FTPProxyUser                 string
+	FTPProxyPasswd               string
+	SSHHostKeyMD                 string
+	FollowMetalink               string // "true", "mem", "false"
+	MetalinkBaseURI              string
+	MetalinkLanguage             string
+	MetalinkLocation             string
+	MetalinkOS                   string
+	MetalinkVersion              string
+	MetalinkPreferredProtocol    string
+	MetalinkEnableUniqueProtocol bool
+	MaxDownloadResult            int
+	KeepUnfinishedDownloadResult bool
+	OptimizeConcurrentDownloads  bool
+	AsyncDNS                     bool
+	EnableAsyncDNS6              bool
+	AsyncDNSServer               string
+	EnableMmap                   bool
+	MaxMmapLimit                 int64
+	MultipleInterface            string
+	ProxyMethod                  string // "get", "tunnel"
+	DSCP                         int
+	EventPoll                    string
+	ServerStatIf                 string
+	ServerStatOf                 string
+	ServerStatTimeout            time.Duration
+	RPCSaveUploadMetadata        bool
 	// BitTorrent defaults
-	GlobalUploadLimit int64         // bytes/sec, 0 = unlimited
-	ListenPort        string        // e.g. "6881-6999" or "0"
-	BTMaxPeers        int           // default 55
-	SeedRatio         float64       // 0 = stop after download; >0 = seed until ratio
-	SeedTime          time.Duration // 0 = no time limit
-	EnableDHT         bool
-	EnablePEX         bool
-	EnableLPD         bool
-	BTSequential      bool
-	FollowTorrent     bool
-	Hooks            Hooks
+	GlobalUploadLimit          int64         // bytes/sec, 0 = unlimited
+	ListenPort                 string        // e.g. "6881-6999" or "0"
+	BTMaxPeers                 int           // default 80
+	SeedRatio                  float64       // 0 = stop after download; >0 = seed until ratio
+	SeedTime                   time.Duration // 0 = no time limit
+	EnableDHT                  bool
+	EnableDHT6                 bool
+	EnablePEX                  bool
+	EnableLPD                  bool
+	BTSequential               bool
+	FollowTorrent              bool
+	BTTracker                  []string
+	BTExcludeTracker           []string
+	BTTrackerConnectTimeout    time.Duration
+	BTTrackerTimeout           time.Duration
+	BTTrackerInterval          time.Duration
+	BTMetadataOnly             bool
+	BTSaveMetadata             bool
+	BTLoadSavedMetadata        bool
+	BTHashCheckSeed            bool
+	BTSeedUnverified           bool
+	BTRemoveUnselectedFile     bool
+	BTPrioritizePiece          string
+	BTStopTimeout              time.Duration
+	BTDetachSeedOnly           bool
+	BTMaxOpenFiles             int
+	BTRequestPeerSpeedLimit    int64
+	BTExternalIP               string
+	BTLPDInterface             string
+	BTEnableHookAfterHashCheck bool
+	BTForceEncryption          bool
+	BTRequireCrypto            bool
+	BTMinCryptoLevel           string
+	DHTEntryPoint              string
+	DHTEntryPoint6             string
+	DHTFilePath                string
+	DHTFilePath6               string
+	DHTListenPort              string
+	DHTListenAddr6             string
+	DHTMessageTimeout          time.Duration
+	PeerIDPrefix               string
+	PeerAgent                  string
+	HashCheckOnly              bool
+	PauseMetadata              bool
+	Hooks                      Hooks
 }
 
 // DefaultConfig returns sensible, high-performance defaults compatible with aria2c.
@@ -124,13 +207,40 @@ func DefaultConfig() Config {
 		ConnectTimeout:   30 * time.Second,
 		CheckCertificate: true,
 		UseHTTP2Batch:    false,
-		ListenPort:       "6881-6999",
-		BTMaxPeers:       55,
-		SeedRatio:        0,
-		EnableDHT:        true,
-		EnablePEX:        true,
-		EnableLPD:        true,
-		FollowTorrent:    true,
+		AlwaysResume:                 true,
+		SaveNotFound:                 true,
+		AutoSaveInterval:             60 * time.Second,
+		PieceLength:                  1 << 20,
+		StreamPieceSelector:          "default",
+		ReuseURI:                     true,
+		HTTPWantDigest:               true,
+		RealtimeChunkChecksum:        true,
+		FTPPasv:                      true,
+		FTPType:                      "binary",
+		FTPReuseConnection:           true,
+		FollowMetalink:               "true",
+		MetalinkEnableUniqueProtocol: true,
+		MaxDownloadResult:            1000,
+		KeepUnfinishedDownloadResult: true,
+		AsyncDNS:                     true,
+		MaxMmapLimit:                 9223372036854775807,
+		ProxyMethod:                  "get",
+		RPCSaveUploadMetadata:        true,
+		ListenPort:                   "6881-6999",
+		BTMaxPeers:                   80,
+		SeedRatio:                    0,
+		EnableDHT:                    true,
+		EnablePEX:                    true,
+		EnableLPD:                    true,
+		FollowTorrent:                true,
+		BTHashCheckSeed:              true,
+		BTMaxOpenFiles:               100,
+		BTEnableHookAfterHashCheck:   true,
+		BTMinCryptoLevel:             "plain",
+		DHTListenPort:                "6881-6999",
+		DHTMessageTimeout:            10 * time.Second,
+		PeerIDPrefix:                 "-GD1200-",
+		PeerAgent:                    "gdl 1.2",
 	}
 }
 
@@ -174,18 +284,33 @@ type Request struct {
 	OnProgress       func(Progress)
 	ProgressTick     time.Duration
 	// BitTorrent per-request fields
-	TorrentData  []byte
-	SelectFile   string
-	SeedRatio    *float64
-	SeedTime     *time.Duration
-	BTMaxPeers   int
-	ListenPort   string
-	EnableDHT    *bool
-	EnablePEX    *bool
-	EnableLPD    *bool
-	BTSequential *bool
-	UploadLimit  int64
-	OnBTSession  func(*bt.Session)
+	TorrentData            []byte
+	SelectFile             string
+	IndexOut               map[int]string
+	SeedRatio              *float64
+	SeedTime               *time.Duration
+	BTMaxPeers             int
+	ListenPort             string
+	EnableDHT              *bool
+	EnablePEX              *bool
+	EnableLPD              *bool
+	BTSequential           *bool
+	UploadLimit            int64
+	BTTracker              []string
+	BTExcludeTracker       []string
+	BTPrioritizePiece      string
+	BTMetadataOnly         *bool
+	BTSaveMetadata         *bool
+	BTLoadSavedMetadata    *bool
+	BTRemoveUnselectedFile *bool
+	BTStopTimeout          time.Duration
+	HashCheckOnly          *bool
+	PauseMetadata          *bool
+	CheckIntegrity         *bool
+	OnBTSession            func(*bt.Session)
+	// OnBTComplete is invoked when a BitTorrent download finishes downloading
+	// its payload (before seeding completes, if seeding is active).
+	OnBTComplete func(*Result)
 }
 
 // Option mutates a Request.

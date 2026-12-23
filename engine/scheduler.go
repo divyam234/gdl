@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"math/rand"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -44,9 +46,17 @@ type Scheduler struct {
 	totalSize    int64
 	minSplitSize int64
 	nextID       int
-	pending      []*Segment
-	active       map[int]*Segment
-	completed    []state.Range
+	pending       []*Segment
+	active        map[int]*Segment
+	completed     []state.Range
+	pieceSelector string // "default", "inorder", "random", "geom"
+}
+
+// SetPieceSelector configures the piece/segment selection order ("default", "inorder", "random", "geom").
+func (sc *Scheduler) SetPieceSelector(mode string) {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	sc.pieceSelector = strings.ToLower(strings.TrimSpace(mode))
 }
 
 // NewScheduler creates a work-stealing scheduler for missingRanges.
@@ -123,8 +133,25 @@ func (sc *Scheduler) ClaimNext() *Segment {
 	defer sc.mu.Unlock()
 
 	if len(sc.pending) > 0 {
-		seg := sc.pending[0]
-		sc.pending = sc.pending[1:]
+		idx := 0
+		switch sc.pieceSelector {
+		case "random":
+			idx = rand.Intn(len(sc.pending))
+		case "geom":
+			// Geometric selector: pick from front on first segment, then progressively spaced indices.
+			if len(sc.pending) > 2 && len(sc.active) > 0 {
+				idx = len(sc.pending) / 2
+			}
+		case "inorder":
+			// Always pick the lowest Start offset pending segment.
+			for i := 1; i < len(sc.pending); i++ {
+				if sc.pending[i].Start < sc.pending[idx].Start {
+					idx = i
+				}
+			}
+		}
+		seg := sc.pending[idx]
+		sc.pending = append(sc.pending[:idx], sc.pending[idx+1:]...)
 		seg.active.Store(true)
 		sc.active[seg.ID] = seg
 		return seg

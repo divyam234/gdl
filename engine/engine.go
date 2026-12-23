@@ -95,16 +95,32 @@ type JobConfig struct {
 	RetryOn403            bool
 	RetryOn406            bool
 	RetryOnUnknown        bool
-	UseHead               bool
-	GlobalLimiter   *ratelimit.Limiter
-	JobLimiter      *ratelimit.Limiter
-	CookieJar       http.CookieJar
-	Netrc           *Netrc
-	HTTP1Client     *http.Client
-	HTTP2Client     *http.Client
-	UseHTTP2        bool // prefer HTTP/2 (e.g. small-file batch mode)
-	OnProgress      func(ProgressSnapshot)
-	ProgressTick    time.Duration
+	UseHead                bool
+	AlwaysResume           *bool
+	MaxResumeFailureTries  int
+	AutoSaveInterval       time.Duration
+	DiskCache              int64
+	PieceLength            int64
+	AllowPieceLengthChange bool
+	StreamPieceSelector    string
+	HTTPAuthChallenge      bool
+	HTTPWantDigest         bool
+	ReuseURI               *bool
+	RealtimeChunkChecksum  *bool
+	EnableMmap             bool
+	MaxMmapLimit           int64
+	ServerStatIf           string
+	ServerStatOf           string
+	ServerStatTimeout      time.Duration
+	GlobalLimiter          *ratelimit.Limiter
+	JobLimiter             *ratelimit.Limiter
+	CookieJar              http.CookieJar
+	Netrc                  *Netrc
+	HTTP1Client            *http.Client
+	HTTP2Client            *http.Client
+	UseHTTP2               bool // prefer HTTP/2 (e.g. small-file batch mode)
+	OnProgress             func(ProgressSnapshot)
+	ProgressTick           time.Duration
 }
 
 // Result contains the outcome of a completed download job.
@@ -131,7 +147,7 @@ func Execute(ctx context.Context, cfg JobConfig) (*Result, error) {
 	}
 	for _, u := range cfg.URIs {
 		lu := strings.ToLower(strings.TrimSpace(u))
-		if strings.HasPrefix(lu, "magnet:") || strings.HasSuffix(lu, ".torrent") {
+		if strings.HasPrefix(lu, "magnet:") {
 			return nil, ErrTorrentUnsupported
 		}
 	}
@@ -163,6 +179,12 @@ func Execute(ctx context.Context, cfg JobConfig) (*Result, error) {
 
 	startTime := time.Now()
 	selector := NewMirrorSelector(cfg.URIs, cfg.URISelector)
+	if cfg.ServerStatIf != "" {
+		loadServerStats(cfg.ServerStatIf, cfg.ServerStatTimeout, selector)
+	}
+	if cfg.ServerStatOf != "" {
+		defer func() { saveServerStats(cfg.ServerStatOf, selector) }()
+	}
 
 	// Pick HTTP client: HTTP/2 for single/batch small files, HTTP/1.1 for parallel multi-segment.
 	client := cfg.HTTP1Client
@@ -280,6 +302,16 @@ func Execute(ctx context.Context, cfg JobConfig) (*Result, error) {
 		probeRangeStart = priorCompleted[0].End
 	}
 
+	if cfg.UseHead && !resumed {
+		if hresp, herr := doProbeRequest(ctx, client, cfg, probeURI, http.MethodHead, -1, -1, existingModTime); herr == nil {
+			hresp.Body.Close()
+			if hresp.StatusCode == http.StatusNotModified {
+				selector.Release(probeIdx)
+				return &Result{OutPath: tentativePath, NotModified: true, StatusCode: hresp.StatusCode, Duration: time.Since(startTime)}, nil
+			}
+		}
+	}
+
 	resp, err := doProbeWithRetry(ctx, client, selector, &probeIdx, &probeURI, cfg, probeRangeStart, existingModTime)
 	if err != nil {
 		selector.Release(probeIdx)
@@ -325,7 +357,7 @@ func Execute(ctx context.Context, cfg JobConfig) (*Result, error) {
 	// Resolve final output path (checking Content-Disposition if -o not explicitly set).
 	finalName := cfg.Out
 	if finalName == "" {
-		if cd := filenameFromContentDisposition(resp.Header.Get("Content-Disposition")); cd != "" {
+		if cd := filenameFromContentDisposition(resp.Header.Get("Content-Disposition"), cfg.ContentDispUTF8); cd != "" {
 			finalName = cd
 		} else {
 			finalName = filenameFromURL(resp.Request.URL.String())
@@ -425,6 +457,9 @@ func Execute(ctx context.Context, cfg JobConfig) (*Result, error) {
 			openFlags = os.O_CREATE | os.O_WRONLY
 			writeOffset = probeRangeStart
 		} else {
+			if resumed && cfg.AlwaysResume != nil && !*cfg.AlwaysResume && cfg.MaxResumeFailureTries > 0 {
+				return nil, fmt.Errorf("server does not support resume for %s", probeURI)
+			}
 			openFlags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
 			writeOffset = 0
 			resumed = false
@@ -464,7 +499,8 @@ func Execute(ctx context.Context, cfg JobConfig) (*Result, error) {
 
 		// Inline checksum if starting from byte 0 (zero extra disk pass!).
 		var inlineHash hash.Hash
-		if writeOffset == 0 && cfg.Checksum.Algorithm != "" {
+		realtimeCS := cfg.RealtimeChunkChecksum == nil || *cfg.RealtimeChunkChecksum
+		if realtimeCS && writeOffset == 0 && cfg.Checksum.Algorithm != "" {
 			inlineHash, _ = checksum.NewHash(cfg.Checksum.Algorithm)
 		}
 
@@ -632,11 +668,21 @@ func Execute(ctx context.Context, cfg JobConfig) (*Result, error) {
 	if maxPossible > 0 && numWorkers > maxPossible {
 		numWorkers = maxPossible
 	}
+	if cfg.ReuseURI != nil && !*cfg.ReuseURI && len(cfg.URIs) > 0 && numWorkers > len(cfg.URIs) {
+		numWorkers = len(cfg.URIs)
+	}
 	if numWorkers < 1 {
 		numWorkers = 1
 	}
 
-	sched := NewScheduler(totalSize, cfg.MinSplitSize, numWorkers, missing, priorCompleted)
+	minSplit := cfg.MinSplitSize
+	if cfg.PieceLength > minSplit {
+		minSplit = cfg.PieceLength
+	}
+	sched := NewScheduler(totalSize, minSplit, numWorkers, missing, priorCompleted)
+	if cfg.StreamPieceSelector != "" {
+		sched.SetPieceSelector(cfg.StreamPieceSelector)
+	}
 	seg0 := sched.ClaimFirst()
 	if seg0 == nil {
 		resp.Body.Close()
@@ -674,7 +720,14 @@ func executeResumed(ctx context.Context, client *http.Client, selector *MirrorSe
 		numWorkers = 1
 	}
 
-	sched := NewScheduler(cf.TotalSize, cfg.MinSplitSize, numWorkers, missing, cf.Completed)
+	minSplit := cfg.MinSplitSize
+	if cfg.PieceLength > minSplit {
+		minSplit = cfg.PieceLength
+	}
+	sched := NewScheduler(cf.TotalSize, minSplit, numWorkers, missing, cf.Completed)
+	if cfg.StreamPieceSelector != "" {
+		sched.SetPieceSelector(cfg.StreamPieceSelector)
+	}
 	return runSegmentedWorkers(ctx, client, selector, sched, f, cfg, outPath, ctrlPath, cf.TotalSize, cf.ETag, cf.LastModified, state.CompletedBytes(cf.Completed), true, startTime, numWorkers, nil, nil, -1)
 }
 
@@ -718,7 +771,11 @@ func runSegmentedWorkers(
 	// Periodic checkpointing every 3s for long downloads (zero overhead for fast <3s downloads).
 	stopCheckpoint := make(chan struct{})
 	go func() {
-		t := time.NewTicker(3 * time.Second)
+		saveInterval := 3 * time.Second
+		if cfg.AutoSaveInterval > 0 {
+			saveInterval = cfg.AutoSaveInterval
+		}
+		t := time.NewTicker(saveInterval)
 		defer t.Stop()
 		for {
 			select {
@@ -1161,7 +1218,29 @@ func doProbeRequest(ctx context.Context, client *http.Client, cfg JobConfig, raw
 	if !ifModSince.IsZero() {
 		req.Header.Set("If-Modified-Since", ifModSince.UTC().Format(http.TimeFormat))
 	}
-	return client.Do(req)
+	resp, err := client.Do(req)
+	if err == nil && resp.StatusCode == http.StatusUnauthorized && cfg.HTTPAuthChallenge && (cfg.HTTPUser != "" || cfg.Netrc != nil) {
+		resp.Body.Close()
+		req2, rerr := http.NewRequestWithContext(ctx, method, rawURL, nil)
+		if rerr != nil {
+			return nil, rerr
+		}
+		cfgAuth := cfg
+		cfgAuth.HTTPAuthChallenge = false
+		applyRequestHeaders(req2, cfgAuth)
+		if rangeStart >= 0 {
+			if rangeEnd >= rangeStart {
+				req2.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", rangeStart, rangeEnd))
+			} else {
+				req2.Header.Set("Range", fmt.Sprintf("bytes=%d-", rangeStart))
+			}
+		}
+		if !ifModSince.IsZero() {
+			req2.Header.Set("If-Modified-Since", ifModSince.UTC().Format(http.TimeFormat))
+		}
+		return client.Do(req2)
+	}
+	return resp, err
 }
 
 func doRangeRequest(ctx context.Context, client *http.Client, cfg JobConfig, rawURL string, start, end int64) (*http.Response, error) {
@@ -1171,7 +1250,20 @@ func doRangeRequest(ctx context.Context, client *http.Client, cfg JobConfig, raw
 	}
 	applyRequestHeaders(req, cfg)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-	return client.Do(req)
+	resp, err := client.Do(req)
+	if err == nil && resp.StatusCode == http.StatusUnauthorized && cfg.HTTPAuthChallenge && (cfg.HTTPUser != "" || cfg.Netrc != nil) {
+		resp.Body.Close()
+		req2, rerr := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if rerr != nil {
+			return nil, rerr
+		}
+		cfgAuth := cfg
+		cfgAuth.HTTPAuthChallenge = false
+		applyRequestHeaders(req2, cfgAuth)
+		req2.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+		return client.Do(req2)
+	}
+	return resp, err
 }
 
 func applyRequestHeaders(req *http.Request, cfg JobConfig) {
@@ -1197,11 +1289,16 @@ func applyRequestHeaders(req *http.Request, cfg JobConfig) {
 			req.Header.Add(k, v)
 		}
 	}
-	if cfg.HTTPUser != "" {
-		req.SetBasicAuth(cfg.HTTPUser, cfg.HTTPPasswd)
-	} else if cfg.Netrc != nil && req.Header.Get("Authorization") == "" {
-		if user, pass, ok := cfg.Netrc.Lookup(req.URL.Hostname()); ok {
-			req.SetBasicAuth(user, pass)
+	if cfg.HTTPWantDigest && req.Header.Get("Want-Digest") == "" {
+		req.Header.Set("Want-Digest", "sha-256, sha-512, sha")
+	}
+	if !cfg.HTTPAuthChallenge {
+		if cfg.HTTPUser != "" {
+			req.SetBasicAuth(cfg.HTTPUser, cfg.HTTPPasswd)
+		} else if cfg.Netrc != nil && req.Header.Get("Authorization") == "" {
+			if user, pass, ok := cfg.Netrc.Lookup(req.URL.Hostname()); ok {
+				req.SetBasicAuth(user, pass)
+			}
 		}
 	}
 }
@@ -1239,18 +1336,86 @@ func parseTotalFromContentRange(cr string) int64 {
 	return n
 }
 
-func filenameFromContentDisposition(cd string) string {
+func filenameFromContentDisposition(cd string, defaultUTF8 bool) string {
 	if cd == "" {
 		return ""
 	}
 	_, params, err := mime.ParseMediaType(cd)
 	if err != nil {
+		if defaultUTF8 {
+			if idx := strings.Index(strings.ToLower(cd), "filename="); idx >= 0 {
+				raw := strings.Trim(strings.TrimSpace(cd[idx+len("filename="):]), `"`)
+				if semi := strings.IndexByte(raw, ';'); semi >= 0 {
+					raw = strings.Trim(strings.TrimSpace(raw[:semi]), `"`)
+				}
+				if raw != "" {
+					return filepath.Base(raw)
+				}
+			}
+		}
 		return ""
 	}
 	if fn := params["filename"]; fn != "" {
 		return filepath.Base(fn)
 	}
 	return ""
+}
+
+func loadServerStats(path string, timeout time.Duration, selector *MirrorSelector) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	now := time.Now().Unix()
+	lines := strings.Split(string(data), "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		parts := strings.Split(line, ",")
+		if len(parts) < 3 {
+			continue
+		}
+		host := strings.TrimSpace(parts[0])
+		speed, err := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
+		if err != nil || speed <= 0 {
+			continue
+		}
+		if timeout > 0 && len(parts) >= 4 {
+			if ts, err := strconv.ParseInt(strings.TrimSpace(parts[3]), 10, 64); err == nil {
+				if now-ts > int64(timeout.Seconds()) {
+					continue
+				}
+			}
+		}
+		for i, ms := range selector.Snapshot() {
+			if u, err := url.Parse(ms.URI); err == nil && strings.EqualFold(u.Hostname(), host) {
+				selector.ReportSpeed(i, 1, speed)
+			}
+		}
+	}
+}
+
+func saveServerStats(path string, selector *MirrorSelector) {
+	snap := selector.Snapshot()
+	if len(snap) == 0 {
+		return
+	}
+	now := time.Now().Unix()
+	var b strings.Builder
+	for _, ms := range snap {
+		if ms.EWMA <= 0 {
+			continue
+		}
+		if u, err := url.Parse(ms.URI); err == nil && u.Hostname() != "" {
+			fmt.Fprintf(&b, "%s,%.0f,%d,%d\n", u.Hostname(), ms.EWMA, ms.TotalBytes, now)
+		}
+	}
+	if b.Len() > 0 {
+		_ = os.MkdirAll(filepath.Dir(path), 0o755)
+		_ = os.WriteFile(path, []byte(b.String()), 0o644)
+	}
 }
 
 func filenameFromURL(raw string) string {

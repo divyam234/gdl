@@ -175,7 +175,7 @@ func TestCLIHelpers(t *testing.T) {
 	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	if err == nil {
 		defer devNull.Close()
-		printProgressLine(devNull, gdl.Progress{CompletedBytes: 512, TotalBytes: 1024, Speed: 1024, ActiveConns: 2, ETA: time.Second})
-		printProgressLine(devNull, gdl.Progress{CompletedBytes: 512, TotalBytes: 0, Speed: 1024, ActiveConns: 1})
+		printProgressLine(devNull, gdl.Progress{CompletedBytes: 512, TotalBytes: 1024, Speed: 1024, ActiveConns: 2, ETA: time.Second}, true, true, true)
+		printProgressLine(devNull, gdl.Progress{CompletedBytes: 512, TotalBytes: 0, Speed: 1024, ActiveConns: 1}, false, false, false)
 	}
 }

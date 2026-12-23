@@ -2,7 +2,12 @@ package protocol
 
 import (
 	"context"
+	"crypto/md5"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"net"
 	"io"
 	"net/url"
 	"os"
@@ -28,6 +33,7 @@ type SFTPConfig struct {
 	Checksum      checksum.Spec
 	GlobalLimiter *ratelimit.Limiter
 	JobLimiter    *ratelimit.Limiter
+	HostKeyMD     string // aria2c --ssh-host-key-md format: "sha-256=<hex>", "sha-1=<hex>", or "md5=<hex>"
 }
 
 // DownloadSFTP downloads a file via SFTP with resume support.
@@ -69,10 +75,15 @@ func DownloadSFTP(ctx context.Context, cfg SFTPConfig) (int64, error) {
 		timeout = 30 * time.Second
 	}
 
+	hostKeyCB := ssh.InsecureIgnoreHostKey()
+	if strings.TrimSpace(cfg.HostKeyMD) != "" {
+		hostKeyCB = verifyHostKeyMD(cfg.HostKeyMD)
+	}
+
 	sshCfg := &ssh.ClientConfig{
 		User:            user,
 		Auth:            authMethods,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback: hostKeyCB,
 		Timeout:         timeout,
 	}
 
@@ -153,4 +164,36 @@ func DownloadSFTP(ctx context.Context, cfg SFTPConfig) (int64, error) {
 		}
 	}
 	return pos, nil
+}
+
+func verifyHostKeyMD(spec string) ssh.HostKeyCallback {
+	eq := strings.IndexByte(spec, '=')
+	if eq <= 0 {
+		return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+			return fmt.Errorf("invalid ssh-host-key-md %q: expected algo=hex", spec)
+		}
+	}
+	algo := strings.ToLower(strings.TrimSpace(spec[:eq]))
+	want := strings.ToLower(strings.TrimSpace(spec[eq+1:]))
+	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+		raw := key.Marshal()
+		var got string
+		switch algo {
+		case "sha-256", "sha256":
+			sum := sha256.Sum256(raw)
+			got = hex.EncodeToString(sum[:])
+		case "sha-1", "sha1":
+			sum := sha1.Sum(raw)
+			got = hex.EncodeToString(sum[:])
+		case "md5":
+			sum := md5.Sum(raw)
+			got = hex.EncodeToString(sum[:])
+		default:
+			return fmt.Errorf("unsupported ssh-host-key-md algorithm %q", algo)
+		}
+		if got != want {
+			return fmt.Errorf("ssh host key %s mismatch for %s: got %s, want %s", algo, hostname, got, want)
+		}
+		return nil
+	}
 }

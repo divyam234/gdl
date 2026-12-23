@@ -452,7 +452,9 @@ func TestExecuteValidationAndDryRun(t *testing.T) {
 	if _, err := Execute(context.Background(), JobConfig{}); err == nil {
 		t.Fatal("expected error for empty URIs")
 	}
-	for _, bad := range []string{"magnet:?xt=urn:btih:abc", "http://example.com/a.torrent"} {
+	// magnet: URIs are rejected by the HTTP engine (handled by bt package);
+	// http(s)://...torrent URLs are allowed through so --follow-torrent=false works.
+	for _, bad := range []string{"magnet:?xt=urn:btih:abc"} {
 		if _, err := Execute(context.Background(), JobConfig{URIs: []string{bad}}); !errors.Is(err, ErrTorrentUnsupported) {
 			t.Fatalf("Execute(%q) = %v, want ErrTorrentUnsupported", bad, err)
 		}

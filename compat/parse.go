@@ -35,11 +35,12 @@ type RPCConfig struct {
 
 // HookCommands holds shell commands for aria2c --on-download-* lifecycle hooks.
 type HookCommands struct {
-	OnStart    string
-	OnPause    string
-	OnStop     string
-	OnComplete string
-	OnError    string
+	OnStart      string
+	OnPause      string
+	OnStop       string
+	OnComplete   string
+	OnBTComplete string
+	OnError      string
 }
 
 // ParsedCLI is the complete result of parsing aria2c-compatible CLI args, config file, and input files.
@@ -65,25 +66,35 @@ type ParsedCLI struct {
 	ForceSequential     bool
 	ParameterizedURI    bool
 	IgnoreTorrentOpts   bool
-	ShowHelp            bool
-	ShowVersion         bool
-	StopAfter           time.Duration
-	StopWithPID         int
-	Stderr              bool
-	DBPath              string
-	NoPersist           bool
-	DirExplicit         bool
+	ShowHelp               bool
+	ShowVersion            bool
+	ShowFiles              bool
+	Daemon                 bool
+	EnableColor            bool
+	TruncateConsoleReadout bool
+	DownloadResult         string
+	DeferredInput          bool
+	RLimitNoFile           uint64
+	StopAfter              time.Duration
+	StopWithPID            int
+	Stderr                 bool
+	DBPath                 string
+	NoPersist              bool
+	DirExplicit            bool
 }
 
 // ParseArgs parses aria2c-compatible CLI flags, optional config file, -i input file, and metalink files.
 func ParseArgs(args []string) (*ParsedCLI, error) {
 	p := &ParsedCLI{
-		Config:             gdl.DefaultConfig(),
-		ShowConsoleReadout: true,
-		HumanReadable:      true,
-		SummaryInterval:    60 * time.Second,
-		ConsoleLogLevel:    "notice",
-		LogLevel:           "debug",
+		Config:                 gdl.DefaultConfig(),
+		ShowConsoleReadout:     true,
+		HumanReadable:          true,
+		EnableColor:            true,
+		TruncateConsoleReadout: true,
+		DownloadResult:         "default",
+		SummaryInterval:        60 * time.Second,
+		ConsoleLogLevel:        "notice",
+		LogLevel:               "debug",
 		RPC: RPCConfig{
 			ListenPort:     6800,
 			MaxRequestSize: 2 << 20,
@@ -137,6 +148,7 @@ func ParseArgs(args []string) (*ParsedCLI, error) {
 	var cliPaused bool
 	var cliSelectFile string
 	var cliUploadLimit int64
+	cliIndexOut := make(map[int]string)
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -200,8 +212,16 @@ func ParseArgs(args []string) (*ParsedCLI, error) {
 			val = args[i]
 		}
 
-		if err := p.applyOption(name, val, &cliOut, &cliChecksum, &cliDryRun, &cliRateLimit, &cliGID, &cliPaused, &cliSelectFile, &cliUploadLimit); err != nil {
+		if err := p.applyOption(name, val, &cliOut, &cliChecksum, &cliDryRun, &cliRateLimit, &cliGID, &cliPaused, &cliSelectFile, &cliUploadLimit, cliIndexOut); err != nil {
 			return nil, err
+		}
+	}
+
+	var indexOutCopy map[int]string
+	if len(cliIndexOut) > 0 {
+		indexOutCopy = make(map[int]string, len(cliIndexOut))
+		for k, v := range cliIndexOut {
+			indexOutCopy[k] = v
 		}
 	}
 
@@ -220,6 +240,7 @@ func ParseArgs(args []string) (*ParsedCLI, error) {
 					RateLimit:   cliRateLimit,
 					UploadLimit: cliUploadLimit,
 					SelectFile:  cliSelectFile,
+					IndexOut:    indexOutCopy,
 					GID:         cliGID,
 					Paused:      cliPaused,
 				})
@@ -233,6 +254,7 @@ func ParseArgs(args []string) (*ParsedCLI, error) {
 				RateLimit:   cliRateLimit,
 				UploadLimit: cliUploadLimit,
 				SelectFile:  cliSelectFile,
+				IndexOut:    indexOutCopy,
 				GID:         cliGID,
 				Paused:      cliPaused,
 			})
@@ -247,6 +269,7 @@ func ParseArgs(args []string) (*ParsedCLI, error) {
 			RateLimit:   cliRateLimit,
 			UploadLimit: cliUploadLimit,
 			SelectFile:  cliSelectFile,
+			IndexOut:    indexOutCopy,
 			GID:         cliGID,
 			Paused:      cliPaused,
 		})
@@ -263,7 +286,15 @@ func ParseArgs(args []string) (*ParsedCLI, error) {
 
 	// Load -M / --metalink-file entries (non-torrent mirrors only).
 	if p.MetalinkFile != "" {
-		entries, err := protocol.ParseMetalinkFile(p.MetalinkFile)
+		entries, err := protocol.ParseMetalinkFileWithOptions(p.MetalinkFile, protocol.MetalinkFilter{
+			BaseURI:           p.Config.MetalinkBaseURI,
+			Language:          p.Config.MetalinkLanguage,
+			Location:          p.Config.MetalinkLocation,
+			OS:                p.Config.MetalinkOS,
+			Version:           p.Config.MetalinkVersion,
+			PreferredProtocol: p.Config.MetalinkPreferredProtocol,
+			UniqueProtocol:    p.Config.MetalinkEnableUniqueProtocol,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -314,12 +345,13 @@ func (p *ParsedCLI) loadConfFile(path string) error {
 		var dummyPaused bool
 		var dummySelectFile string
 		var dummyUL int64
-		_ = p.applyOption(k, v, &dummyOut, &dummyCS, &dummyDry, &dummyRL, &dummyGID, &dummyPaused, &dummySelectFile, &dummyUL)
+		dummyIndexOut := make(map[int]string)
+		_ = p.applyOption(k, v, &dummyOut, &dummyCS, &dummyDry, &dummyRL, &dummyGID, &dummyPaused, &dummySelectFile, &dummyUL, dummyIndexOut)
 	}
 	return sc.Err()
 }
 
-func (p *ParsedCLI) applyOption(name, val string, cliOut *string, cliChecksum *checksum.Spec, cliDryRun *bool, cliRateLimit *int64, cliGID *string, cliPaused *bool, cliSelectFile *string, cliUploadLimit *int64) error {
+func (p *ParsedCLI) applyOption(name, val string, cliOut *string, cliChecksum *checksum.Spec, cliDryRun *bool, cliRateLimit *int64, cliGID *string, cliPaused *bool, cliSelectFile *string, cliUploadLimit *int64, cliIndexOut map[int]string) error {
 	switch name {
 	case "dir":
 		p.Config.Dir = val
@@ -381,17 +413,116 @@ func (p *ParsedCLI) applyOption(name, val string, cliOut *string, cliChecksum *c
 		p.Config.BTSequential = parseBool(val)
 	case "follow-torrent":
 		p.Config.FollowTorrent = strings.ToLower(val) != "false" && strings.ToLower(val) != "0"
-	case "enable-dht6", "bt-detach-seed-only", "bt-enable-hook-after-hash-check",
-		"bt-force-encryption", "bt-hash-check-seed", "bt-load-saved-metadata",
-		"bt-max-open-files", "bt-metadata-only", "bt-min-crypto-level",
-		"bt-prioritize-piece", "bt-remove-unselected-file", "bt-request-peer-speed-limit",
-		"bt-require-crypto", "bt-save-metadata", "bt-seed-unverified", "bt-stop-timeout",
-		"bt-tracker", "bt-tracker-connect-timeout", "bt-tracker-interval", "bt-tracker-timeout",
-		"bt-exclude-tracker", "bt-external-ip", "bt-lpd-interface",
-		"dht-entry-point", "dht-entry-point6", "dht-file-path", "dht-file-path6",
-		"dht-listen-port", "dht-listen-addr6", "dht-message-timeout", "peer-id-prefix", "peer-agent",
-		"index-out", "on-bt-download-complete", "hash-check-only":
-		// Accepted for full aria2c BitTorrent configuration compatibility.
+	case "enable-dht6":
+		p.Config.EnableDHT6 = parseBool(val)
+	case "bt-detach-seed-only":
+		p.Config.BTDetachSeedOnly = parseBool(val)
+	case "bt-enable-hook-after-hash-check":
+		p.Config.BTEnableHookAfterHashCheck = parseBool(val)
+	case "bt-force-encryption":
+		p.Config.BTForceEncryption = parseBool(val)
+	case "bt-hash-check-seed":
+		p.Config.BTHashCheckSeed = parseBool(val)
+	case "bt-load-saved-metadata":
+		p.Config.BTLoadSavedMetadata = parseBool(val)
+	case "bt-max-open-files":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 1 {
+			return fmt.Errorf("invalid bt-max-open-files: %q", val)
+		}
+		p.Config.BTMaxOpenFiles = n
+	case "bt-metadata-only":
+		p.Config.BTMetadataOnly = parseBool(val)
+	case "bt-min-crypto-level":
+		p.Config.BTMinCryptoLevel = strings.ToLower(strings.TrimSpace(val))
+	case "bt-prioritize-piece":
+		p.Config.BTPrioritizePiece = strings.TrimSpace(val)
+	case "bt-remove-unselected-file":
+		p.Config.BTRemoveUnselectedFile = parseBool(val)
+	case "bt-request-peer-speed-limit":
+		n, err := ParseSize(val)
+		if err != nil {
+			return fmt.Errorf("invalid bt-request-peer-speed-limit: %q", val)
+		}
+		p.Config.BTRequestPeerSpeedLimit = n
+	case "bt-require-crypto":
+		p.Config.BTRequireCrypto = parseBool(val)
+	case "bt-save-metadata":
+		p.Config.BTSaveMetadata = parseBool(val)
+	case "bt-seed-unverified":
+		p.Config.BTSeedUnverified = parseBool(val)
+	case "bt-stop-timeout":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 0 {
+			return fmt.Errorf("invalid bt-stop-timeout: %q", val)
+		}
+		p.Config.BTStopTimeout = time.Duration(n) * time.Second
+	case "bt-tracker":
+		for _, t := range strings.Split(val, ",") {
+			if t = strings.TrimSpace(t); t != "" {
+				p.Config.BTTracker = append(p.Config.BTTracker, t)
+			}
+		}
+	case "bt-exclude-tracker":
+		for _, t := range strings.Split(val, ",") {
+			if t = strings.TrimSpace(t); t != "" {
+				p.Config.BTExcludeTracker = append(p.Config.BTExcludeTracker, t)
+			}
+		}
+	case "bt-tracker-connect-timeout":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 0 {
+			return fmt.Errorf("invalid bt-tracker-connect-timeout: %q", val)
+		}
+		p.Config.BTTrackerConnectTimeout = time.Duration(n) * time.Second
+	case "bt-tracker-interval":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 0 {
+			return fmt.Errorf("invalid bt-tracker-interval: %q", val)
+		}
+		p.Config.BTTrackerInterval = time.Duration(n) * time.Second
+	case "bt-tracker-timeout":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 0 {
+			return fmt.Errorf("invalid bt-tracker-timeout: %q", val)
+		}
+		p.Config.BTTrackerTimeout = time.Duration(n) * time.Second
+	case "bt-external-ip":
+		p.Config.BTExternalIP = strings.TrimSpace(val)
+	case "bt-lpd-interface":
+		p.Config.BTLPDInterface = strings.TrimSpace(val)
+	case "dht-entry-point":
+		p.Config.DHTEntryPoint = strings.TrimSpace(val)
+	case "dht-entry-point6":
+		p.Config.DHTEntryPoint6 = strings.TrimSpace(val)
+	case "dht-file-path":
+		p.Config.DHTFilePath = strings.TrimSpace(val)
+	case "dht-file-path6":
+		p.Config.DHTFilePath6 = strings.TrimSpace(val)
+	case "dht-listen-port":
+		p.Config.DHTListenPort = strings.TrimSpace(val)
+	case "dht-listen-addr6":
+		p.Config.DHTListenAddr6 = strings.TrimSpace(val)
+	case "dht-message-timeout":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 0 {
+			return fmt.Errorf("invalid dht-message-timeout: %q", val)
+		}
+		p.Config.DHTMessageTimeout = time.Duration(n) * time.Second
+	case "peer-id-prefix":
+		p.Config.PeerIDPrefix = val
+	case "peer-agent":
+		p.Config.PeerAgent = val
+	case "index-out":
+		if eq := strings.IndexByte(val, '='); eq > 0 {
+			if idx, err := strconv.Atoi(strings.TrimSpace(val[:eq])); err == nil && idx > 0 {
+				cliIndexOut[idx] = strings.TrimSpace(val[eq+1:])
+			}
+		}
+	case "on-bt-download-complete":
+		p.Hooks.OnBTComplete = val
+	case "hash-check-only":
+		p.Config.HashCheckOnly = parseBool(val)
 	case "conf-path":
 		p.ConfPath = val
 	case "no-conf":
@@ -432,22 +563,152 @@ func (p *ParsedCLI) applyOption(name, val string, cliOut *string, cliChecksum *c
 		p.Config.AutoFileRename = parseBool(val)
 	case "remove-control-file":
 		p.Config.RemoveControl = parseBool(val)
-	case "check-integrity", "always-resume", "force-save", "enable-http-pipelining", "reuse-uri",
-		"async-dns", "enable-async-dns6", "enable-mmap", "ftp-pasv", "ftp-reuse-connection",
-		"content-disposition-default-utf8", "allow-piece-length-change", "deferred-input",
-		"enable-color", "http-auth-challenge", "http-want-digest", "no-want-digest-header",
-		"keep-unfinished-download-result", "metalink-enable-unique-protocol",
-		"optimize-concurrent-downloads", "pause-metadata", "realtime-chunk-checksum",
-		"rpc-save-upload-metadata", "save-not-found", "show-files", "truncate-console-readout":
-		// Accepted for 100% non-torrent aria2c compatibility.
-	case "max-resume-failure-tries", "stream-piece-selector", "ftp-type", "ssh-host-key-md",
-		"auto-save-interval", "disk-cache", "piece-length", "max-download-result",
-		"async-dns-server", "download-result", "dscp", "event-poll", "follow-metalink",
-		"ftp-proxy", "ftp-proxy-user", "ftp-proxy-passwd", "max-mmap-limit",
-		"metalink-base-uri", "metalink-language", "metalink-location", "metalink-os",
-		"metalink-preferred-protocol", "metalink-version", "multiple-interface",
-		"proxy-method", "rlimit-nofile", "server-stat-if", "server-stat-of", "server-stat-timeout":
-		// Accepted for 100% non-torrent aria2c compatibility.
+	case "check-integrity":
+		p.Config.CheckIntegrity = parseBool(val)
+	case "always-resume":
+		p.Config.AlwaysResume = parseBool(val)
+	case "force-save":
+		p.Config.ForceSave = parseBool(val)
+	case "enable-http-pipelining":
+		p.Config.EnableHTTPPipelining = parseBool(val)
+	case "reuse-uri":
+		p.Config.ReuseURI = parseBool(val)
+	case "async-dns":
+		p.Config.AsyncDNS = parseBool(val)
+	case "enable-async-dns6":
+		p.Config.EnableAsyncDNS6 = parseBool(val)
+	case "enable-mmap":
+		p.Config.EnableMmap = parseBool(val)
+	case "ftp-pasv":
+		p.Config.FTPPasv = parseBool(val)
+	case "ftp-reuse-connection":
+		p.Config.FTPReuseConnection = parseBool(val)
+	case "content-disposition-default-utf8":
+		p.Config.ContentDispUTF8 = parseBool(val)
+	case "allow-piece-length-change":
+		p.Config.AllowPieceLengthChange = parseBool(val)
+	case "deferred-input":
+		p.DeferredInput = parseBool(val)
+	case "enable-color":
+		p.EnableColor = parseBool(val)
+	case "http-auth-challenge":
+		p.Config.HTTPAuthChallenge = parseBool(val)
+	case "http-want-digest":
+		p.Config.HTTPWantDigest = parseBool(val)
+	case "no-want-digest-header":
+		p.Config.HTTPWantDigest = !parseBool(val)
+	case "keep-unfinished-download-result":
+		p.Config.KeepUnfinishedDownloadResult = parseBool(val)
+	case "metalink-enable-unique-protocol":
+		p.Config.MetalinkEnableUniqueProtocol = parseBool(val)
+	case "optimize-concurrent-downloads":
+		p.Config.OptimizeConcurrentDownloads = parseBool(val)
+	case "pause-metadata":
+		p.Config.PauseMetadata = parseBool(val)
+	case "realtime-chunk-checksum":
+		p.Config.RealtimeChunkChecksum = parseBool(val)
+	case "rpc-save-upload-metadata":
+		p.Config.RPCSaveUploadMetadata = parseBool(val)
+	case "save-not-found":
+		p.Config.SaveNotFound = parseBool(val)
+	case "show-files":
+		p.ShowFiles = parseBool(val)
+	case "truncate-console-readout":
+		p.TruncateConsoleReadout = parseBool(val)
+	case "max-resume-failure-tries":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 0 {
+			return fmt.Errorf("invalid max-resume-failure-tries: %q", val)
+		}
+		p.Config.MaxResumeFailureTries = n
+	case "stream-piece-selector":
+		p.Config.StreamPieceSelector = strings.ToLower(strings.TrimSpace(val))
+	case "ftp-type":
+		p.Config.FTPType = strings.ToLower(strings.TrimSpace(val))
+	case "ssh-host-key-md":
+		p.Config.SSHHostKeyMD = strings.TrimSpace(val)
+	case "auto-save-interval":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 0 {
+			return fmt.Errorf("invalid auto-save-interval: %q", val)
+		}
+		p.Config.AutoSaveInterval = time.Duration(n) * time.Second
+	case "disk-cache":
+		n, err := ParseSize(val)
+		if err != nil {
+			return fmt.Errorf("invalid disk-cache: %q", val)
+		}
+		p.Config.DiskCache = n
+	case "piece-length":
+		n, err := ParseSize(val)
+		if err != nil || n < 1 {
+			return fmt.Errorf("invalid piece-length: %q", val)
+		}
+		p.Config.PieceLength = n
+	case "max-download-result":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 0 {
+			return fmt.Errorf("invalid max-download-result: %q", val)
+		}
+		p.Config.MaxDownloadResult = n
+	case "async-dns-server":
+		p.Config.AsyncDNSServer = strings.TrimSpace(val)
+	case "download-result":
+		p.DownloadResult = strings.ToLower(strings.TrimSpace(val))
+	case "dscp":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 0 || n > 63 {
+			return fmt.Errorf("invalid dscp: %q", val)
+		}
+		p.Config.DSCP = n
+	case "event-poll":
+		p.Config.EventPoll = strings.ToLower(strings.TrimSpace(val))
+	case "follow-metalink":
+		p.Config.FollowMetalink = strings.ToLower(strings.TrimSpace(val))
+	case "ftp-proxy":
+		p.Config.FTPProxy = val
+	case "ftp-proxy-user":
+		p.Config.FTPProxyUser = val
+	case "ftp-proxy-passwd":
+		p.Config.FTPProxyPasswd = val
+	case "max-mmap-limit":
+		n, err := ParseSize(val)
+		if err != nil {
+			return fmt.Errorf("invalid max-mmap-limit: %q", val)
+		}
+		p.Config.MaxMmapLimit = n
+	case "metalink-base-uri":
+		p.Config.MetalinkBaseURI = val
+	case "metalink-language":
+		p.Config.MetalinkLanguage = val
+	case "metalink-location":
+		p.Config.MetalinkLocation = val
+	case "metalink-os":
+		p.Config.MetalinkOS = val
+	case "metalink-preferred-protocol":
+		p.Config.MetalinkPreferredProtocol = strings.ToLower(strings.TrimSpace(val))
+	case "metalink-version":
+		p.Config.MetalinkVersion = val
+	case "multiple-interface":
+		p.Config.MultipleInterface = strings.TrimSpace(val)
+	case "proxy-method":
+		p.Config.ProxyMethod = strings.ToLower(strings.TrimSpace(val))
+	case "rlimit-nofile":
+		n, err := strconv.ParseUint(val, 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid rlimit-nofile: %q", val)
+		}
+		p.RLimitNoFile = n
+	case "server-stat-if":
+		p.Config.ServerStatIf = val
+	case "server-stat-of":
+		p.Config.ServerStatOf = val
+	case "server-stat-timeout":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 0 {
+			return fmt.Errorf("invalid server-stat-timeout: %q", val)
+		}
+		p.Config.ServerStatTimeout = time.Duration(n) * time.Second
 	case "no-file-allocation-limit":
 		n, err := ParseSize(val)
 		if err != nil {
@@ -678,7 +939,7 @@ func (p *ParsedCLI) applyOption(name, val string, cliOut *string, cliChecksum *c
 	case "rpc-passwd":
 		p.RPC.Password = val
 	case "daemon":
-		// Accepted for compatibility.
+		p.Daemon = parseBool(val)
 	default:
 		return fmt.Errorf("unknown option: --%s", name)
 	}
@@ -820,6 +1081,54 @@ func applyRequestOption(req *gdl.Request, k, v string) {
 	case "bt-sequential":
 		b := parseBool(v)
 		req.BTSequential = &b
+	case "index-out":
+		if eq := strings.IndexByte(v, '='); eq > 0 {
+			if idx, err := strconv.Atoi(strings.TrimSpace(v[:eq])); err == nil && idx > 0 {
+				if req.IndexOut == nil {
+					req.IndexOut = make(map[int]string)
+				}
+				req.IndexOut[idx] = strings.TrimSpace(v[eq+1:])
+			}
+		}
+	case "bt-tracker":
+		for _, t := range strings.Split(v, ",") {
+			if t = strings.TrimSpace(t); t != "" {
+				req.BTTracker = append(req.BTTracker, t)
+			}
+		}
+	case "bt-exclude-tracker":
+		for _, t := range strings.Split(v, ",") {
+			if t = strings.TrimSpace(t); t != "" {
+				req.BTExcludeTracker = append(req.BTExcludeTracker, t)
+			}
+		}
+	case "bt-prioritize-piece":
+		req.BTPrioritizePiece = strings.TrimSpace(v)
+	case "bt-metadata-only":
+		b := parseBool(v)
+		req.BTMetadataOnly = &b
+	case "bt-save-metadata":
+		b := parseBool(v)
+		req.BTSaveMetadata = &b
+	case "bt-load-saved-metadata":
+		b := parseBool(v)
+		req.BTLoadSavedMetadata = &b
+	case "bt-remove-unselected-file":
+		b := parseBool(v)
+		req.BTRemoveUnselectedFile = &b
+	case "bt-stop-timeout":
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			req.BTStopTimeout = time.Duration(n) * time.Second
+		}
+	case "hash-check-only":
+		b := parseBool(v)
+		req.HashCheckOnly = &b
+	case "pause-metadata":
+		b := parseBool(v)
+		req.PauseMetadata = &b
+	case "check-integrity":
+		b := parseBool(v)
+		req.CheckIntegrity = &b
 	}
 }
 

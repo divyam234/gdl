@@ -2,6 +2,8 @@ package bt
 
 import (
 	"math/rand/v2"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -53,6 +55,7 @@ type Scheduler struct {
 	remPos          []int // piece index -> index in remaining (-1 if not in remaining)
 	bufPool         sync.Pool
 	endgame         bool
+	priority        []bool // pieces prioritized via --bt-prioritize-piece=head[=SIZE],tail[=SIZE]
 }
 
 // NewScheduler creates a piece/block scheduler for meta and storage.
@@ -325,6 +328,20 @@ func (s *Scheduler) pickNextPieceLocked(peerHas []bool) int {
 	if n == 0 {
 		return -1
 	}
+	// Prioritized pieces (head/tail) take precedence before normal rarest-first / sequential.
+	if len(s.priority) > 0 {
+		bestPri := -1
+		for _, idx := range s.remaining {
+			if idx < len(s.priority) && s.priority[idx] && idx < len(peerHas) && peerHas[idx] {
+				if bestPri < 0 || idx < bestPri {
+					bestPri = idx
+				}
+			}
+		}
+		if bestPri >= 0 {
+			return bestPri
+		}
+	}
 	if s.sequential {
 		bestIdx := -1
 		for _, idx := range s.remaining {
@@ -458,4 +475,88 @@ func (s *Scheduler) SetSequential(seq bool) {
 	s.mu.Lock()
 	s.sequential = seq
 	s.mu.Unlock()
+}
+
+// SetPrioritizePiece parses an aria2c --bt-prioritize-piece spec ("head[=SIZE],tail[=SIZE]")
+// and marks the corresponding pieces for priority selection.
+func (s *Scheduler) SetPrioritizePiece(spec string) {
+	spec = strings.TrimSpace(spec)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if spec == "" {
+		s.priority = nil
+		return
+	}
+	numPieces := s.meta.NumPieces()
+	pieceLen := s.meta.PieceLength
+	if numPieces <= 0 || pieceLen <= 0 {
+		return
+	}
+	pri := make([]bool, numPieces)
+	var headSize, tailSize int64
+	for _, token := range strings.Split(spec, ",") {
+		token = strings.TrimSpace(token)
+		if token == "" {
+			continue
+		}
+		parts := strings.SplitN(token, "=", 2)
+		key := strings.ToLower(strings.TrimSpace(parts[0]))
+		sz := int64(1024 * 1024) // aria2c default 1 MiB
+		if len(parts) == 2 {
+			if parsed := parseBTSize(parts[1]); parsed > 0 {
+				sz = parsed
+			}
+		}
+		switch key {
+		case "head":
+			headSize = sz
+		case "tail":
+			tailSize = sz
+		}
+	}
+	for _, fs := range s.meta.Files {
+		if fs.Length <= 0 {
+			continue
+		}
+		if headSize > 0 {
+			hEnd := min(fs.Offset+headSize, fs.Offset+fs.Length)
+			first := int(fs.Offset / pieceLen)
+			last := int((hEnd - 1) / pieceLen)
+			for p := first; p <= last && p < numPieces; p++ {
+				pri[p] = true
+			}
+		}
+		if tailSize > 0 {
+			tStart := max(fs.Offset, fs.Offset+fs.Length-tailSize)
+			first := int(tStart / pieceLen)
+			last := int((fs.Offset + fs.Length - 1) / pieceLen)
+			for p := first; p <= last && p < numPieces; p++ {
+				pri[p] = true
+			}
+		}
+	}
+	s.priority = pri
+}
+
+func parseBTSize(s string) int64 {
+	s = strings.TrimSpace(strings.ToUpper(s))
+	if s == "" {
+		return 0
+	}
+	mult := int64(1)
+	if strings.HasSuffix(s, "K") || strings.HasSuffix(s, "KB") || strings.HasSuffix(s, "KIB") {
+		mult = 1024
+		s = strings.TrimRight(s, "KIB")
+	} else if strings.HasSuffix(s, "M") || strings.HasSuffix(s, "MB") || strings.HasSuffix(s, "MIB") {
+		mult = 1024 * 1024
+		s = strings.TrimRight(s, "MIB")
+	} else if strings.HasSuffix(s, "G") || strings.HasSuffix(s, "GB") || strings.HasSuffix(s, "GIB") {
+		mult = 1024 * 1024 * 1024
+		s = strings.TrimRight(s, "GIB")
+	}
+	v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return v * mult
 }

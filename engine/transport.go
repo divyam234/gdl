@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -36,8 +37,15 @@ type TransportConfig struct {
 	MinTLSVersion    string
 	DisableKeepAlive bool
 	ForceHTTP1       bool
-	MaxConnsPerHost  int
-	RecvBufSize      int
+	MaxConnsPerHost      int
+	RecvBufSize          int
+	DSCP                 int
+	MultipleInterface    string
+	AsyncDNS             bool
+	EnableAsyncDNS6      bool
+	AsyncDNSServer       string
+	ProxyMethod          string
+	EnableHTTPPipelining bool
 }
 
 // BuildTransport constructs a tuned *http.Transport.
@@ -52,10 +60,40 @@ func BuildTransport(cfg TransportConfig) (*http.Transport, error) {
 		recvBuf = 4 << 20 // 4 MiB TCP receive buffer
 	}
 
-	dialer := &net.Dialer{
+	var resolver *net.Resolver
+	dnsServers := splitCSV(cfg.AsyncDNSServer)
+	if len(dnsServers) > 0 {
+		var dnsIdx atomic.Uint64
+		resolver = &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+				srv := dnsServers[int(dnsIdx.Add(1)-1)%len(dnsServers)]
+				if !strings.Contains(srv, ":") {
+					srv += ":53"
+				}
+				netType := "udp"
+				if cfg.DisableIPv6 || !cfg.EnableAsyncDNS6 {
+					netType = "udp4"
+				}
+				d := &net.Dialer{Timeout: connectTimeout}
+				return d.DialContext(ctx, netType, srv)
+			},
+		}
+	} else if cfg.AsyncDNS {
+		resolver = &net.Resolver{PreferGo: true}
+	}
+
+	ifaces := splitCSV(cfg.MultipleInterface)
+	if len(ifaces) == 0 && cfg.Interface != "" {
+		ifaces = []string{cfg.Interface}
+	}
+	var ifaceIdx atomic.Uint64
+
+	baseDialer := &net.Dialer{
 		Timeout:   connectTimeout,
 		KeepAlive: 30 * time.Second,
-		Control:   socketControl(cfg.Interface, recvBuf),
+		Resolver:  resolver,
+		Control:   socketControl(cfg.Interface, recvBuf, cfg.DSCP),
 	}
 
 	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -64,7 +102,17 @@ func BuildTransport(cfg TransportConfig) (*http.Transport, error) {
 				network = "tcp4"
 			}
 		}
-		return dialer.DialContext(ctx, network, addr)
+		if len(ifaces) > 1 {
+			iface := ifaces[int(ifaceIdx.Add(1)-1)%len(ifaces)]
+			d := &net.Dialer{
+				Timeout:   connectTimeout,
+				KeepAlive: 30 * time.Second,
+				Resolver:  resolver,
+				Control:   socketControl(iface, recvBuf, cfg.DSCP),
+			}
+			return d.DialContext(ctx, network, addr)
+		}
+		return baseDialer.DialContext(ctx, network, addr)
 	}
 
 	minTLS := uint16(tls.VersionTLS12)
@@ -127,7 +175,7 @@ func BuildTransport(cfg TransportConfig) (*http.Transport, error) {
 		ReadBufferSize:        128 << 10, // 128 KiB read buffer cuts read() syscalls/CPU while keeping RSS low
 		WriteBufferSize:       4 << 10,
 	}
-	if cfg.ForceHTTP1 {
+	if cfg.ForceHTTP1 && !cfg.EnableHTTPPipelining {
 		tr.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
 	}
 	return tr, nil
