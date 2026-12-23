@@ -477,6 +477,29 @@ func (c *Client) doBitTorrent(ctx context.Context, req Request) (*Result, error)
 		if perr != nil {
 			return nil, perr
 		}
+		if len(req.URIs) > 0 && bt.IsMagnet(req.URIs[0]) {
+			if mag, merr := bt.ParseMagnet(req.URIs[0]); merr == nil && mag.InfoHash == meta.InfoHash {
+				if len(mag.Peers) > 0 {
+					btCfg.InitialPeers = append(append([]string(nil), btCfg.InitialPeers...), mag.Peers...)
+				}
+				if len(mag.Trackers) > 0 {
+					merged := append([]string(nil), btCfg.ExtraTrackers...)
+					btCfg.ExtraTrackers = append(merged, mag.Trackers...)
+				}
+				for _, ws := range mag.WebSeeds {
+					exists := false
+					for _, cur := range meta.URLList {
+						if cur == ws {
+							exists = true
+							break
+						}
+					}
+					if !exists {
+						meta.URLList = append(meta.URLList, ws)
+					}
+				}
+			}
+		}
 		sess, err = bt.NewSessionFromMetainfo(meta, btCfg)
 	case len(req.URIs) > 0 && bt.IsMagnet(req.URIs[0]):
 		mag, perr := bt.ParseMagnet(req.URIs[0])

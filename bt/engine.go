@@ -43,6 +43,7 @@ type Config struct {
 	IndexOut                 map[int]string
 	ExtraTrackers            []string
 	ExcludeTrackers          []string
+	InitialPeers             []string
 	TrackerConnectTimeout    time.Duration
 	TrackerTimeout           time.Duration
 	TrackerInterval          time.Duration
@@ -179,6 +180,7 @@ func NewSessionFromMetainfo(meta *Metainfo, cfg Config) (*Session, error) {
 	close(s.metaReadyCh)
 	s.trackers = filterTrackers(meta.Trackers(), cfg.ExtraTrackers, cfg.ExcludeTrackers)
 	s.webSeeds = append([]string(nil), meta.URLList...)
+	s.initialPeers = append([]string(nil), cfg.InitialPeers...)
 	for _, tr := range s.trackers {
 		s.trackerStates[tr] = &TrackerStatus{URL: tr, Status: "idle"}
 	}
@@ -221,7 +223,7 @@ func NewSessionFromMagnet(mag *Magnet, cfg Config) (*Session, error) {
 	s := newBaseSession(mag.InfoHash, name, cfg)
 	s.trackers = filterTrackers(mag.Trackers, cfg.ExtraTrackers, cfg.ExcludeTrackers)
 	s.webSeeds = append([]string(nil), mag.WebSeeds...)
-	s.initialPeers = append([]string(nil), mag.Peers...)
+	s.initialPeers = append(append([]string(nil), mag.Peers...), cfg.InitialPeers...)
 	for _, tr := range s.trackers {
 		s.trackerStates[tr] = &TrackerStatus{URL: tr, Status: "idle"}
 	}

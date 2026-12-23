@@ -834,3 +834,157 @@ func TestRPCRetryTorrentUploadEmptyURIs(t *testing.T) {
 		t.Fatalf("expected copied options on retried task, got %+v", opts)
 	}
 }
+
+func TestRPCMagnetPauseResumePreservesXPEPeers(t *testing.T) {
+	seedDir := t.TempDir()
+	leechDir := t.TempDir()
+
+	payload := make([]byte, 1<<20)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	wantSum := sha256.Sum256(payload)
+	srcPath := filepath.Join(seedDir, "magnet-resume.bin")
+	if err := os.WriteFile(srcPath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, meta, err := bt.BuildTorrent(srcPath, 32*1024, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seedCtx, seedCancel := context.WithCancel(context.Background())
+	seeder, err := bt.NewSessionFromMetainfo(meta, bt.Config{
+		Dir:            seedDir,
+		ListenPort:     "0",
+		SeedOnly:       true,
+		MaxUploadSpeed: 384 << 10,
+	})
+	if err != nil {
+		seedCancel()
+		t.Fatal(err)
+	}
+	seedDone := make(chan struct{})
+	go func() {
+		defer close(seedDone)
+		_, _ = seeder.Run(seedCtx)
+	}()
+	defer func() {
+		seedCancel()
+		<-seedDone
+	}()
+	for i := 0; i < 100 && seeder.ListenPort() == 0; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if seeder.ListenPort() == 0 {
+		t.Fatal("seeder listen port not ready")
+	}
+
+	cfg := gdl.DefaultConfig()
+	cfg.Dir = leechDir
+	cfg.EnableDHT = false
+	cfg.EnableLPD = false
+	cfg.ListenPort = "0"
+	client, err := gdl.NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	mgr := gdl.NewManager(client)
+	defer mgr.Shutdown()
+	srv := httptest.NewServer(rpc.NewServer(mgr, rpc.Options{AllowOriginAll: true, Version: "test"}))
+	defer srv.Close()
+
+	callRPC := func(method string, params ...any) map[string]any {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "1", "method": method, "params": params})
+		resp, err := http.Post(srv.URL+"/jsonrpc", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("RPC %s: %v", method, err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode %s: %v", method, err)
+		}
+		if out["error"] != nil {
+			t.Fatalf("RPC %s error: %v", method, out["error"])
+		}
+		return out
+	}
+
+	magnet := fmt.Sprintf("magnet:?xt=urn:btih:%s&dn=WrongName&x.pe=127.0.0.1:%d", meta.InfoHash.Hex(), seeder.ListenPort())
+	gid := callRPC("aria2.addUri", []string{magnet}, map[string]any{
+		"dir":        leechDir,
+		"seed-ratio": "0",
+	})["result"].(string)
+
+	deadline := time.Now().Add(15 * time.Second)
+	var gotPartial bool
+	for time.Now().Before(deadline) {
+		det := callRPC("gdl.tellTaskDetail", gid)["result"].(map[string]any)
+		if det["status"] == "error" {
+			t.Fatalf("magnet errored before pause: %v", det["errorMessage"])
+		}
+		tfs, _ := det["torrentFiles"].([]any)
+		comp, _ := det["completedLength"].(float64)
+		if len(tfs) > 0 && comp >= 128*1024 {
+			gotPartial = true
+			break
+		}
+		if det["status"] == "complete" {
+			t.Fatal("magnet completed before we could pause")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !gotPartial {
+		t.Fatal("timed out waiting for magnet metadata and >=128 KiB partial progress")
+	}
+
+	callRPC("aria2.pause", gid)
+	var pausedDet map[string]any
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		pausedDet = callRPC("gdl.tellTaskDetail", gid)["result"].(map[string]any)
+		if pausedDet["status"] == "paused" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if pausedDet["status"] != "paused" {
+		t.Fatalf("expected paused status, got %+v", pausedDet)
+	}
+	if pausedDet["fileMissing"] == true {
+		t.Fatalf("expected fileMissing=false on paused magnet, got %+v", pausedDet)
+	}
+	if pausedDet["out"] != "" {
+		t.Fatalf("expected out==\"\" on magnet (not poisoned), got %q", pausedDet["out"])
+	}
+
+	seeder.SetMaxUploadSpeed(0)
+	callRPC("aria2.unpause", gid)
+
+	deadline = time.Now().Add(15 * time.Second)
+	var finalDet map[string]any
+	for time.Now().Before(deadline) {
+		finalDet = callRPC("gdl.tellTaskDetail", gid)["result"].(map[string]any)
+		if finalDet["status"] == "complete" {
+			break
+		}
+		if finalDet["status"] == "error" {
+			t.Fatalf("resumed magnet errored: %v", finalDet["errorMessage"])
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if finalDet["status"] != "complete" {
+		t.Fatalf("resumed magnet did not complete in time (x.pe peer lost?): %+v", finalDet)
+	}
+
+	got, err := os.ReadFile(filepath.Join(leechDir, "magnet-resume.bin"))
+	if err != nil {
+		t.Fatalf("read resumed magnet file: %v", err)
+	}
+	if sha256.Sum256(got) != wantSum {
+		t.Fatal("SHA-256 mismatch on resumed magnet download")
+	}
+}
