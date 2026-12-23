@@ -308,6 +308,8 @@ type Request struct {
 	PauseMetadata          *bool
 	CheckIntegrity         *bool
 	OnBTSession            func(*bt.Session)
+	OnBTMetadata           func([]byte)
+	InitialUploaded        int64
 	// OnBTComplete is invoked when a BitTorrent download finishes downloading
 	// its payload (before seeding completes, if seeding is active).
 	OnBTComplete func(*Result)

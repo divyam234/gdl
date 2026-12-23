@@ -157,6 +157,10 @@ export function DownloadDetailPage() {
       taskOpts?.["max-download-limit"] ??
         (detail.rateLimit ? String(detail.rateLimit) : ""),
     );
+    setUploadLimit(
+      taskOpts?.["max-upload-limit"] ??
+        (detail.uploadLimit ? String(detail.uploadLimit) : ""),
+    );
     setEditLowestSpeed(
       taskOpts?.["lowest-speed-limit"] ??
         (detail.lowestSpeedLimit ? String(detail.lowestSpeedLimit) : ""),
@@ -220,11 +224,12 @@ export function DownloadDetailPage() {
 
   const handleSaveEdit = async (andResume = false) => {
     if (!gid || !isEditable) return;
+    const hasExistingUris = Boolean(detail?.uris && detail.uris.length > 0);
     const uris = editUris
       .split(/\r?\n/)
       .map((u) => u.trim())
       .filter(Boolean);
-    if (uris.length === 0) {
+    if ((!isTorrent || hasExistingUris) && uris.length === 0) {
       toast.error("At least one valid URI is required");
       return;
     }
@@ -238,15 +243,21 @@ export function DownloadDetailPage() {
       await editTask.mutateAsync({
         gid,
         edit: {
-          uris,
+          ...(!isTorrent || hasExistingUris ? { uris } : {}),
           category: editCategory.trim(),
-          ...(splitNum && splitNum > 0 ? { split: splitNum } : {}),
-          ...(maxConnNum && maxConnNum > 0 ? { maxConnectionPerServer: maxConnNum } : {}),
-          ...(editMinSplit.trim() ? { minSplitSize: editMinSplit.trim() } : {}),
           maxDownloadLimit: speedLimit.trim() || "0",
-          lowestSpeedLimit: editLowestSpeed.trim() || "0",
-          userAgent: editUserAgent.trim(),
-          referer: editReferer.trim(),
+          ...(isTorrent
+            ? { maxUploadLimit: uploadLimit.trim() || "0" }
+            : {
+                ...(splitNum && splitNum > 0 ? { split: splitNum } : {}),
+                ...(maxConnNum && maxConnNum > 0
+                  ? { maxConnectionPerServer: maxConnNum }
+                  : {}),
+                ...(editMinSplit.trim() ? { minSplitSize: editMinSplit.trim() } : {}),
+                lowestSpeedLimit: editLowestSpeed.trim() || "0",
+                userAgent: editUserAgent.trim(),
+                referer: editReferer.trim(),
+              }),
         },
       });
       if (andResume) {
@@ -275,6 +286,7 @@ export function DownloadDetailPage() {
         detail.outPath ||
         (detail.dir && detail.out ? `${detail.dir}/${detail.out}` : undefined),
       fileMissing: detail.fileMissing,
+      isTorrent,
       onDeleted: () => {
         void navigate({ to: "/" });
       },
@@ -515,7 +527,9 @@ export function DownloadDetailPage() {
                   <div className="mt-0.5 text-[var(--foreground)]/80">
                     {detail.status === "complete"
                       ? "The downloaded file was moved or deleted outside gdl. You can re-download it or delete this history entry."
-                      : "The partial file was deleted outside gdl. Resuming will restart the transfer from byte 0."}
+                      : isTorrent
+                        ? "One or more partial torrent files were deleted outside gdl. Resuming will re-verify and re-download the missing pieces."
+                        : "The partial file was deleted outside gdl. Resuming will restart the transfer from byte 0."}
                   </div>
                 </div>
               </div>
@@ -1024,24 +1038,26 @@ export function DownloadDetailPage() {
                       />
                     </TextField>
 
-                    <div className="space-y-1.5 sm:col-span-2">
-                      <Label
-                        htmlFor="edit-uris"
-                        className="text-xs font-medium text-[var(--foreground)]"
-                      >
-                        Source URIs / Mirrors (one per line)
-                      </Label>
-                      <TextArea
-                        id="edit-uris"
-                        fullWidth
-                        variant="secondary"
-                        rows={3}
-                        value={editUris}
-                        onChange={(e) => setEditUris(e.target.value)}
-                        placeholder="https://example.org/file.iso"
-                        className="resize-y font-mono text-xs leading-relaxed"
-                      />
-                    </div>
+                    {(!isTorrent || (detail.uris && detail.uris.length > 0)) && (
+                      <div className="space-y-1.5 sm:col-span-2">
+                        <Label
+                          htmlFor="edit-uris"
+                          className="text-xs font-medium text-[var(--foreground)]"
+                        >
+                          Source URIs / Mirrors (one per line)
+                        </Label>
+                        <TextArea
+                          id="edit-uris"
+                          fullWidth
+                          variant="secondary"
+                          rows={3}
+                          value={editUris}
+                          onChange={(e) => setEditUris(e.target.value)}
+                          placeholder="https://example.org/file.iso"
+                          className="resize-y font-mono text-xs leading-relaxed"
+                        />
+                      </div>
+                    )}
 
                     <Select
                       fullWidth
@@ -1105,55 +1121,59 @@ export function DownloadDetailPage() {
                       </Select.Popover>
                     </Select>
 
-                    <TextField
-                      fullWidth
-                      variant="secondary"
-                      value={editSplit}
-                      onChange={setEditSplit}
-                    >
-                      <Label htmlFor="edit-split" className="text-xs font-medium text-[var(--muted)]">
-                        Parallel Segments (-s)
-                      </Label>
-                      <Input
-                        id="edit-split"
-                        type="number"
-                        min={1}
-                        className="font-mono text-xs tabular-nums"
-                      />
-                    </TextField>
+                    {!isTorrent && (
+                      <>
+                        <TextField
+                          fullWidth
+                          variant="secondary"
+                          value={editSplit}
+                          onChange={setEditSplit}
+                        >
+                          <Label htmlFor="edit-split" className="text-xs font-medium text-[var(--muted)]">
+                            Parallel Segments (-s)
+                          </Label>
+                          <Input
+                            id="edit-split"
+                            type="number"
+                            min={1}
+                            className="font-mono text-xs tabular-nums"
+                          />
+                        </TextField>
 
-                    <TextField
-                      fullWidth
-                      variant="secondary"
-                      value={editMaxConn}
-                      onChange={setEditMaxConn}
-                    >
-                      <Label htmlFor="edit-max-conn" className="text-xs font-medium text-[var(--muted)]">
-                        Max Connections / Server (-x)
-                      </Label>
-                      <Input
-                        id="edit-max-conn"
-                        type="number"
-                        min={1}
-                        className="font-mono text-xs tabular-nums"
-                      />
-                    </TextField>
+                        <TextField
+                          fullWidth
+                          variant="secondary"
+                          value={editMaxConn}
+                          onChange={setEditMaxConn}
+                        >
+                          <Label htmlFor="edit-max-conn" className="text-xs font-medium text-[var(--muted)]">
+                            Max Connections / Server (-x)
+                          </Label>
+                          <Input
+                            id="edit-max-conn"
+                            type="number"
+                            min={1}
+                            className="font-mono text-xs tabular-nums"
+                          />
+                        </TextField>
 
-                    <TextField
-                      fullWidth
-                      variant="secondary"
-                      value={editMinSplit}
-                      onChange={setEditMinSplit}
-                    >
-                      <Label htmlFor="edit-min-split" className="text-xs font-medium text-[var(--muted)]">
-                        Min Split Size (-k)
-                      </Label>
-                      <Input
-                        id="edit-min-split"
-                        placeholder="1M"
-                        className="font-mono text-xs"
-                      />
-                    </TextField>
+                        <TextField
+                          fullWidth
+                          variant="secondary"
+                          value={editMinSplit}
+                          onChange={setEditMinSplit}
+                        >
+                          <Label htmlFor="edit-min-split" className="text-xs font-medium text-[var(--muted)]">
+                            Min Split Size (-k)
+                          </Label>
+                          <Input
+                            id="edit-min-split"
+                            placeholder="1M"
+                            className="font-mono text-xs"
+                          />
+                        </TextField>
+                      </>
+                    )}
 
                     <TextField
                       fullWidth
@@ -1171,54 +1191,76 @@ export function DownloadDetailPage() {
                       />
                     </TextField>
 
-                    <TextField
-                      fullWidth
-                      variant="secondary"
-                      value={editLowestSpeed}
-                      onChange={setEditLowestSpeed}
-                    >
-                      <Label htmlFor="edit-lowest-speed" className="text-xs font-medium text-[var(--muted)]">
-                        Lowest Speed Limit
-                      </Label>
-                      <Input
-                        id="edit-lowest-speed"
-                        placeholder="0"
-                        className="font-mono text-xs"
-                      />
-                    </TextField>
+                    {isTorrent && (
+                      <TextField
+                        fullWidth
+                        variant="secondary"
+                        value={uploadLimit}
+                        onChange={setUploadLimit}
+                      >
+                        <Label htmlFor="edit-upload-limit" className="text-xs font-medium text-[var(--muted)]">
+                          Max Upload Limit (0 = unlimited)
+                        </Label>
+                        <Input
+                          id="edit-upload-limit"
+                          placeholder="0"
+                          className="font-mono text-xs"
+                        />
+                      </TextField>
+                    )}
 
-                    <TextField
-                      fullWidth
-                      variant="secondary"
-                      value={editUserAgent}
-                      onChange={setEditUserAgent}
-                    >
-                      <Label htmlFor="edit-user-agent" className="text-xs font-medium text-[var(--muted)]">
-                        User-Agent
-                      </Label>
-                      <Input
-                        id="edit-user-agent"
-                        placeholder="gdl/1.0"
-                        className="font-mono text-xs"
-                      />
-                    </TextField>
+                    {!isTorrent && (
+                      <>
+                        <TextField
+                          fullWidth
+                          variant="secondary"
+                          value={editLowestSpeed}
+                          onChange={setEditLowestSpeed}
+                        >
+                          <Label htmlFor="edit-lowest-speed" className="text-xs font-medium text-[var(--muted)]">
+                            Lowest Speed Limit
+                          </Label>
+                          <Input
+                            id="edit-lowest-speed"
+                            placeholder="0"
+                            className="font-mono text-xs"
+                          />
+                        </TextField>
 
-                    <TextField
-                      fullWidth
-                      variant="secondary"
-                      value={editReferer}
-                      onChange={setEditReferer}
-                      className="sm:col-span-2"
-                    >
-                      <Label htmlFor="edit-referer" className="text-xs font-medium text-[var(--muted)]">
-                        Referer
-                      </Label>
-                      <Input
-                        id="edit-referer"
-                        placeholder="https://example.org/"
-                        className="font-mono text-xs"
-                      />
-                    </TextField>
+                        <TextField
+                          fullWidth
+                          variant="secondary"
+                          value={editUserAgent}
+                          onChange={setEditUserAgent}
+                        >
+                          <Label htmlFor="edit-user-agent" className="text-xs font-medium text-[var(--muted)]">
+                            User-Agent
+                          </Label>
+                          <Input
+                            id="edit-user-agent"
+                            placeholder="gdl/1.0"
+                            className="font-mono text-xs"
+                          />
+                        </TextField>
+
+                        <TextField
+                          fullWidth
+                          variant="secondary"
+                          value={editReferer}
+                          onChange={setEditReferer}
+                          className="sm:col-span-2"
+                        >
+                          <Label htmlFor="edit-referer" className="text-xs font-medium text-[var(--muted)]">
+                            Referer
+                          </Label>
+                          <Input
+                            id="edit-referer"
+                            placeholder="https://example.org/"
+                            className="font-mono text-xs"
+                          />
+                        </TextField>
+                      </>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--border)] pt-4">

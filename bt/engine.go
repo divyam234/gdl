@@ -22,6 +22,7 @@ import (
 // Config configures a BitTorrent Session.
 type Config struct {
 	Dir              string
+	Out              string        // optional -o override (file path for single-file, root dir for multi-file)
 	AllocMode        string        // "prealloc", "falloc", "trunc", "none"
 	SelectFile       string        // aria2c --select-file spec (e.g. "1,3-5")
 	SeedRatio        float64       // 0 = stop immediately after download (unless SeedTime > 0); e.g. 1.0 = seed to 1.0 ratio
@@ -35,8 +36,10 @@ type Config struct {
 	Sequential       bool
 	MaxDownloadSpeed int64 // bytes/sec, 0 = unlimited
 	MaxUploadSpeed   int64 // bytes/sec, 0 = unlimited
+	InitialUploaded  int64 // persisted uploaded bytes to seed the counter across restarts
 	HTTPClient       *http.Client
 	OnProgress       func(Snapshot)
+	OnMetadata       func([]byte)
 	IndexOut                 map[int]string
 	ExtraTrackers            []string
 	ExcludeTrackers          []string
@@ -180,6 +183,7 @@ func NewSessionFromMetainfo(meta *Metainfo, cfg Config) (*Session, error) {
 		s.trackerStates[tr] = &TrackerStatus{URL: tr, Status: "idle"}
 	}
 	st, err := OpenStorageWithOptions(meta, cfg.Dir, StorageOptions{
+		Out:            cfg.Out,
 		AllocMode:      cfg.AllocMode,
 		SelectFile:     cfg.SelectFile,
 		IndexOut:       cfg.IndexOut,
@@ -192,6 +196,9 @@ func NewSessionFromMetainfo(meta *Metainfo, cfg Config) (*Session, error) {
 		return nil, err
 	}
 	s.storage = st
+	if initUp := max(cfg.InitialUploaded, st.UploadedBytes()); initUp > s.uploadedBytes.Load() {
+		s.uploadedBytes.Store(initUp)
+	}
 	s.scheduler = NewScheduler(meta, st, cfg.Sequential)
 	if cfg.PrioritizePiece != "" {
 		s.scheduler.SetPrioritizePiece(cfg.PrioritizePiece)
@@ -225,6 +232,7 @@ func NewSessionFromMagnet(mag *Magnet, cfg Config) (*Session, error) {
 			if meta, err := ParseMetainfo(raw); err == nil && meta.InfoHash == mag.InfoHash {
 			meta.URLList = append(meta.URLList, s.webSeeds...)
 			st, err := OpenStorageWithOptions(meta, cfg.Dir, StorageOptions{
+				Out:            cfg.Out,
 				AllocMode:      cfg.AllocMode,
 				SelectFile:     cfg.SelectFile,
 				IndexOut:       cfg.IndexOut,
@@ -237,6 +245,9 @@ func NewSessionFromMagnet(mag *Magnet, cfg Config) (*Session, error) {
 				s.meta = meta
 				s.name = meta.Name
 				s.storage = st
+				if initUp := max(cfg.InitialUploaded, st.UploadedBytes()); initUp > s.uploadedBytes.Load() {
+					s.uploadedBytes.Store(initUp)
+				}
 				s.scheduler = NewScheduler(meta, st, cfg.Sequential)
 				if cfg.PrioritizePiece != "" {
 					s.scheduler.SetPrioritizePiece(cfg.PrioritizePiece)
@@ -320,14 +331,27 @@ func newBaseSession(ih InfoHash, name string, cfg Config) *Session {
 		peerCh:        make(chan PeerAddr, 1024),
 		writeCh:       make(chan pieceWriteJob, 256),
 		completeCh:    make(chan struct{}),
+		dlLimiter:     newTokenBucket(cfg.MaxDownloadSpeed),
+		ulLimiter:     newTokenBucket(cfg.MaxUploadSpeed),
 	}
-	if cfg.MaxDownloadSpeed > 0 {
-		s.dlLimiter = newTokenBucket(cfg.MaxDownloadSpeed)
-	}
-	if cfg.MaxUploadSpeed > 0 {
-		s.ulLimiter = newTokenBucket(cfg.MaxUploadSpeed)
+	if cfg.InitialUploaded > 0 {
+		s.uploadedBytes.Store(cfg.InitialUploaded)
 	}
 	return s
+}
+
+// SetMaxDownloadSpeed dynamically updates the session download speed cap (bytes/sec, 0 = unlimited).
+func (s *Session) SetMaxDownloadSpeed(bytesPerSec int64) {
+	if s.dlLimiter != nil {
+		s.dlLimiter.setRate(bytesPerSec)
+	}
+}
+
+// SetMaxUploadSpeed dynamically updates the session upload speed cap (bytes/sec, 0 = unlimited).
+func (s *Session) SetMaxUploadSpeed(bytesPerSec int64) {
+	if s.ulLimiter != nil {
+		s.ulLimiter.setRate(bytesPerSec)
+	}
 }
 
 // ListenPort returns the active TCP listen port (0 if not listening).
@@ -521,7 +545,11 @@ func (s *Session) Run(ctx context.Context) (*Result, error) {
 	}
 
 	// Start speed & progress reporting ticker.
-	go s.metricsLoop(runCtx)
+	metricsDone := make(chan struct{})
+	go func() {
+		defer close(metricsDone)
+		s.metricsLoop(runCtx)
+	}()
 
 	// Start BEP 19 WebSeeds once metadata is ready.
 	if len(s.webSeeds) > 0 {
@@ -569,15 +597,15 @@ func (s *Session) Run(ctx context.Context) (*Result, error) {
 	var seedStart time.Time
 	select {
 	case <-runCtx.Done():
-		s.shutdown(cancel, &writeWG, false)
+		s.shutdown(cancel, &writeWG, metricsDone, false)
 		return nil, ctx.Err()
 	case stopErr := <-stopTimeoutCh:
-		s.shutdown(cancel, &writeWG, false)
+		s.shutdown(cancel, &writeWG, metricsDone, false)
 		return nil, stopErr
 	case <-s.completeCh:
 		if s.cfg.MetadataOnly || s.cfg.PauseMetadata {
 			snap := s.Snapshot()
-			s.shutdown(cancel, &writeWG, false)
+			s.shutdown(cancel, &writeWG, metricsDone, false)
 			return &Result{
 				InfoHash:   snap.InfoHash,
 				Name:       snap.Name,
@@ -650,7 +678,7 @@ func (s *Session) Run(ctx context.Context) (*Result, error) {
 	// Clean shutdown.
 	snap := s.Snapshot()
 	completed := stIsComplete(s.getStorage())
-	s.shutdown(cancel, &writeWG, completed)
+	s.shutdown(cancel, &writeWG, metricsDone, completed)
 
 	if ctx.Err() != nil && !s.cfg.SeedOnly {
 		return nil, ctx.Err()
@@ -671,7 +699,7 @@ func stIsComplete(st *Storage) bool {
 	return st != nil && st.IsComplete()
 }
 
-func (s *Session) shutdown(cancel context.CancelFunc, writeWG *sync.WaitGroup, completed bool) {
+func (s *Session) shutdown(cancel context.CancelFunc, writeWG *sync.WaitGroup, metricsDone <-chan struct{}, completed bool) {
 	cancel()
 	// Close all peers cleanly.
 	s.peersMu.Lock()
@@ -681,7 +709,10 @@ func (s *Session) shutdown(cancel context.CancelFunc, writeWG *sync.WaitGroup, c
 	s.peersMu.Unlock()
 
 	writeWG.Wait()
-	// writeWorkers exit when runCtx is canceled above.
+	// writeWorkers and metricsLoop exit when runCtx is canceled above.
+	if metricsDone != nil {
+		<-metricsDone
+	}
 
 	if st := s.getStorage(); st != nil {
 		if completed {
@@ -1252,13 +1283,18 @@ func (s *Session) onMetadataPiece(piece, totalSize int, data []byte) {
 		return
 	}
 	meta.URLList = append([]string(nil), s.webSeeds...)
-	if s.cfg.SaveMetadata {
-		s.saveMetadataTorrent(raw)
+	var torrentBytes []byte
+	if s.cfg.SaveMetadata || s.cfg.OnMetadata != nil {
+		torrentBytes = buildTorrentBytes(raw, s.trackers, s.webSeeds)
+	}
+	if s.cfg.SaveMetadata && len(torrentBytes) > 0 {
+		s.writeMetadataTorrent(torrentBytes)
 	}
 	var st *Storage
 	var sched *Scheduler
 	if !s.cfg.MetadataOnly {
 		st, err = OpenStorageWithOptions(meta, s.cfg.Dir, StorageOptions{
+			Out:            s.cfg.Out,
 			AllocMode:      s.cfg.AllocMode,
 			SelectFile:     s.cfg.SelectFile,
 			IndexOut:       s.cfg.IndexOut,
@@ -1270,6 +1306,9 @@ func (s *Session) onMetadataPiece(piece, totalSize int, data []byte) {
 		if err != nil {
 			s.metaMu.Unlock()
 			return
+		}
+		if initUp := max(s.cfg.InitialUploaded, st.UploadedBytes()); initUp > s.uploadedBytes.Load() {
+			s.uploadedBytes.Store(initUp)
 		}
 		sched = NewScheduler(meta, st, s.cfg.Sequential)
 		if s.cfg.PrioritizePiece != "" {
@@ -1288,6 +1327,10 @@ func (s *Session) onMetadataPiece(piece, totalSize int, data []byte) {
 	close(s.metaReadyCh)
 	s.metaMu.Unlock()
 
+	if s.cfg.OnMetadata != nil && len(torrentBytes) > 0 {
+		s.cfg.OnMetadata(torrentBytes)
+	}
+
 	if s.cfg.MetadataOnly || s.cfg.PauseMetadata || (st != nil && st.IsComplete()) {
 		s.markComplete()
 		return
@@ -1304,26 +1347,45 @@ func (s *Session) onMetadataPiece(piece, totalSize int, data []byte) {
 	s.peersMu.RUnlock()
 }
 
-func (s *Session) saveMetadataTorrent(rawInfo []byte) {
+func buildTorrentBytes(rawInfo []byte, trackers, webSeeds []string) []byte {
+	var buf []byte
+	buf = append(buf, 'd')
+	if len(trackers) > 0 {
+		if ann, err := Encode(trackers[0]); err == nil {
+			buf = append(buf, []byte("8:announce")...)
+			buf = append(buf, ann...)
+		}
+		if len(trackers) > 1 {
+			al := make([]any, 0, len(trackers))
+			for _, tr := range trackers {
+				al = append(al, []any{tr})
+			}
+			if enc, err := Encode(al); err == nil {
+				buf = append(buf, []byte("13:announce-list")...)
+				buf = append(buf, enc...)
+			}
+		}
+	}
+	buf = append(buf, []byte("4:info")...)
+	buf = append(buf, rawInfo...)
+	if len(webSeeds) > 0 {
+		if enc, err := Encode(webSeeds); err == nil {
+			buf = append(buf, []byte("8:url-list")...)
+			buf = append(buf, enc...)
+		}
+	}
+	buf = append(buf, 'e')
+	return buf
+}
+
+func (s *Session) writeMetadataTorrent(torrentBytes []byte) {
 	dir := s.cfg.Dir
 	if dir == "" {
 		dir = "."
 	}
 	_ = os.MkdirAll(dir, 0o755)
-	// Build minimal valid bencoded torrent file: d4:info<rawInfo>e
-	var buf []byte
-	buf = append(buf, 'd')
-	if len(s.trackers) > 0 {
-		if ann, err := Encode(s.trackers[0]); err == nil {
-			buf = append(buf, []byte("8:announce")...)
-			buf = append(buf, ann...)
-		}
-	}
-	buf = append(buf, []byte("4:info")...)
-	buf = append(buf, rawInfo...)
-	buf = append(buf, 'e')
 	outPath := filepath.Join(dir, s.infoHash.Hex()+".torrent")
-	_ = os.WriteFile(outPath, buf, 0o644)
+	_ = os.WriteFile(outPath, torrentBytes, 0o644)
 }
 
 // BEP 19 WebSeed parallel downloader (fetches wanted pieces over HTTP Range requests).
@@ -1406,16 +1468,46 @@ type tokenBucket struct {
 }
 
 func newTokenBucket(bytesPerSec int64) *tokenBucket {
-	burst := float64(bytesPerSec)
-	if burst < 64*1024 {
-		burst = 64 * 1024
+	var rate, burst float64
+	if bytesPerSec > 0 {
+		rate = float64(bytesPerSec)
+		burst = rate
+		if burst < 64*1024 {
+			burst = 64 * 1024
+		}
 	}
 	return &tokenBucket{
-		rate:   float64(bytesPerSec),
+		rate:   rate,
 		tokens: burst,
 		burst:  burst,
 		last:   time.Now(),
 	}
+}
+
+func (tb *tokenBucket) setRate(bytesPerSec int64) {
+	if tb == nil {
+		return
+	}
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	if bytesPerSec <= 0 {
+		tb.rate = 0
+		tb.burst = 0
+		tb.tokens = 0
+		tb.last = time.Now()
+		return
+	}
+	rate := float64(bytesPerSec)
+	burst := rate
+	if burst < 64*1024 {
+		burst = 64 * 1024
+	}
+	tb.rate = rate
+	tb.burst = burst
+	if tb.tokens > burst {
+		tb.tokens = burst
+	}
+	tb.last = time.Now()
 }
 
 func (tb *tokenBucket) wait(ctx context.Context, n int64) {
@@ -1423,6 +1515,10 @@ func (tb *tokenBucket) wait(ctx context.Context, n int64) {
 		return
 	}
 	tb.mu.Lock()
+	if tb.rate <= 0 {
+		tb.mu.Unlock()
+		return
+	}
 	now := time.Now()
 	elapsed := now.Sub(tb.last).Seconds()
 	tb.last = now

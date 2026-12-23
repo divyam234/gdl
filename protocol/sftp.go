@@ -34,6 +34,7 @@ type SFTPConfig struct {
 	GlobalLimiter *ratelimit.Limiter
 	JobLimiter    *ratelimit.Limiter
 	HostKeyMD     string // aria2c --ssh-host-key-md format: "sha-256=<hex>", "sha-1=<hex>", or "md5=<hex>"
+	OnProgress    func(completed, total int64, speed float64)
 }
 
 // DownloadSFTP downloads a file via SFTP with resume support.
@@ -105,6 +106,11 @@ func DownloadSFTP(ctx context.Context, cfg SFTPConfig) (int64, error) {
 	}
 	defer rf.Close()
 
+	var totalSize int64
+	if st, serr := rf.Stat(); serr == nil && st.Size() >= 0 {
+		totalSize = st.Size()
+	}
+
 	var offset int64
 	openFlags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
 	if cfg.Continue {
@@ -127,6 +133,10 @@ func DownloadSFTP(ctx context.Context, cfg SFTPConfig) (int64, error) {
 
 	buf := make([]byte, 256<<10)
 	pos := offset
+	var written int64
+	startTime := time.Now()
+	lastTick := startTime
+	var lastBytes int64
 	for {
 		if ctx.Err() != nil {
 			return pos, ctx.Err()
@@ -147,6 +157,16 @@ func DownloadSFTP(ctx context.Context, cfg SFTPConfig) (int64, error) {
 				return pos, werr
 			}
 			pos += int64(n)
+			written += int64(n)
+			if cfg.OnProgress != nil {
+				if now := time.Now(); now.Sub(lastTick) >= 250*time.Millisecond {
+					dt := now.Sub(lastTick).Seconds()
+					speed := float64(written-lastBytes) / max(dt, 1e-6)
+					cfg.OnProgress(pos, totalSize, speed)
+					lastTick = now
+					lastBytes = written
+				}
+			}
 		}
 		if rerr != nil {
 			if rerr == io.EOF {
@@ -154,6 +174,15 @@ func DownloadSFTP(ctx context.Context, cfg SFTPConfig) (int64, error) {
 			}
 			return pos, rerr
 		}
+	}
+	if cfg.OnProgress != nil {
+		dur := time.Since(startTime).Seconds()
+		speed := float64(written) / max(dur, 1e-6)
+		finalTotal := totalSize
+		if finalTotal <= 0 {
+			finalTotal = pos
+		}
+		cfg.OnProgress(pos, finalTotal, speed)
 	}
 	if err := lf.Close(); err != nil {
 		return pos, err

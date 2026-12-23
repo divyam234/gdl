@@ -21,6 +21,7 @@ import (
 	"github.com/divyam234/gdl"
 	"github.com/divyam234/gdl/bt"
 	"github.com/divyam234/gdl/rpc"
+	"github.com/divyam234/gdl/state"
 )
 
 func TestRPCBitTorrentAddTorrentAndStatus(t *testing.T) {
@@ -86,16 +87,24 @@ func TestRPCBitTorrentAddTorrentAndStatus(t *testing.T) {
 
 	// Start local seeder session.
 	seedCtx, seedCancel := context.WithCancel(context.Background())
-	defer seedCancel()
 	seeder, err := bt.NewSessionFromMetainfo(meta, bt.Config{
 		Dir:        seedDir,
 		ListenPort: "0",
 		SeedOnly:   true,
 	})
 	if err != nil {
+		seedCancel()
 		t.Fatalf("NewSessionFromMetainfo: %v", err)
 	}
-	go func() { _, _ = seeder.Run(seedCtx) }()
+	seedDone := make(chan struct{})
+	go func() {
+		defer close(seedDone)
+		_, _ = seeder.Run(seedCtx)
+	}()
+	defer func() {
+		seedCancel()
+		<-seedDone
+	}()
 	time.Sleep(100 * time.Millisecond)
 
 	// Start RPC server.
@@ -284,5 +293,364 @@ func TestRPCInspectTorrentMultiFileAndURL(t *testing.T) {
 	}
 	if len(resURL["files"].([]any)) != 2 {
 		t.Fatalf("URL inspect files len = %d, want 2", len(resURL["files"].([]any)))
+	}
+}
+
+func TestRPCPausedTorrentRegressionsAndHTTPDetailPath(t *testing.T) {
+	// Use a relative download dir inside a temp cwd to catch double-joined dir/dir/name bugs.
+	workDir := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	relDir := "downloads"
+	if err := os.MkdirAll(relDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a multi-file torrent (2 files: a.bin and sub/b.bin).
+	seedRoot := t.TempDir()
+	bundleDir := filepath.Join(seedRoot, "MyBundle")
+	if err := os.MkdirAll(filepath.Join(bundleDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fileA := make([]byte, 256*1024)
+	fileB := make([]byte, 256*1024)
+	_, _ = rand.Read(fileA)
+	_, _ = rand.Read(fileB)
+	if err := os.WriteFile(filepath.Join(bundleDir, "a.bin"), fileA, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "sub", "b.bin"), fileB, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	multiTorrent, multiMeta, err := bt.BuildTorrent(bundleDir, 64*1024, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a single-file torrent.
+	singleSrc := filepath.Join(seedRoot, "single.bin")
+	singleData := make([]byte, 128*1024)
+	_, _ = rand.Read(singleData)
+	if err := os.WriteFile(singleSrc, singleData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	singleTorrent, singleMeta, err := bt.BuildTorrent(singleSrc, 32*1024, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := gdl.DefaultConfig()
+	cfg.Dir = relDir
+	cfg.EnableDHT = false
+	cfg.EnableLPD = false
+	cfg.ListenPort = "0"
+	cfg.RPCSaveUploadMetadata = true
+	client, err := gdl.NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	mgr := gdl.NewManager(client)
+	defer mgr.Shutdown()
+	srv := httptest.NewServer(rpc.NewServer(mgr, rpc.Options{AllowOriginAll: true, Version: "test"}))
+	defer srv.Close()
+
+	callRPC := func(method string, params ...any) map[string]any {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      "1",
+			"method":  method,
+			"params":  params,
+		})
+		resp, err := http.Post(srv.URL+"/jsonrpc", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("RPC %s: %v", method, err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode %s: %v", method, err)
+		}
+		if out["error"] != nil {
+			t.Fatalf("RPC %s error: %v", method, out["error"])
+		}
+		return out
+	}
+
+	// 1. "Add Paused" multi-file .torrent upload populates infoHash, totalLength, torrentFiles immediately.
+	multiB64 := base64.StdEncoding.EncodeToString(multiTorrent)
+	mGID := callRPC("aria2.addTorrent", multiB64, []string{}, map[string]any{
+		"dir":   relDir,
+		"pause": "true",
+	})["result"].(string)
+
+	detail := callRPC("gdl.tellTaskDetail", mGID)["result"].(map[string]any)
+	if detail["infoHash"] != multiMeta.InfoHash.Hex() {
+		t.Fatalf("Add Paused infoHash = %v, want %s", detail["infoHash"], multiMeta.InfoHash.Hex())
+	}
+	if int64(detail["totalLength"].(float64)) != int64(len(fileA)+len(fileB)) {
+		t.Fatalf("Add Paused totalLength = %v, want %d", detail["totalLength"], len(fileA)+len(fileB))
+	}
+	tfiles := detail["torrentFiles"].([]any)
+	if len(tfiles) != 2 {
+		t.Fatalf("Add Paused torrentFiles len = %d, want 2", len(tfiles))
+	}
+
+	// 2. gdl.selectFiles while paused immediately updates selected flags & totalLength.
+	callRPC("gdl.selectFiles", mGID, "2")
+	detailSel := callRPC("gdl.tellTaskDetail", mGID)["result"].(map[string]any)
+	if int64(detailSel["totalLength"].(float64)) != int64(len(fileB)) {
+		t.Fatalf("after selectFiles(2) totalLength = %v, want %d", detailSel["totalLength"], len(fileB))
+	}
+	tf2 := detailSel["torrentFiles"].([]any)
+	if tf2[0].(map[string]any)["selected"] != false || tf2[1].(map[string]any)["selected"] != true {
+		t.Fatalf("after selectFiles(2) wrong selected flags: %+v", tf2)
+	}
+	opts := callRPC("aria2.getOption", mGID)["result"].(map[string]any)
+	if opts["select-file"] != "2" {
+		t.Fatalf("aria2.getOption select-file = %v, want 2", opts["select-file"])
+	}
+
+	// 3. gdl.editTask on paused .torrent upload (empty URIs) succeeds updating category, download & upload limits.
+	callRPC("gdl.editTask", mGID, map[string]any{
+		"category":         "Programs",
+		"maxDownloadLimit": "2M",
+		"maxUploadLimit":   "500K",
+	})
+	detailEdited := callRPC("gdl.tellTaskDetail", mGID)["result"].(map[string]any)
+	if detailEdited["category"] != "Programs" || int64(detailEdited["rateLimit"].(float64)) != 2*1024*1024 || int64(detailEdited["uploadLimit"].(float64)) != 500*1024 {
+		t.Fatalf("edited torrent detail mismatch: %+v", detailEdited)
+	}
+	optsEdited := callRPC("aria2.getOption", mGID)["result"].(map[string]any)
+	if optsEdited["max-upload-limit"] != "512000" {
+		t.Fatalf("aria2.getOption max-upload-limit = %v, want 512000", optsEdited["max-upload-limit"])
+	}
+
+	// 4. Write partial piece 0 for multi-file torrent in relative dir and confirm fileMissing=false & no double-join.
+	callRPC("gdl.selectFiles", mGID, "1,2")
+	stM, err := bt.OpenStorageWithOptions(multiMeta, relDir, bt.StorageOptions{AllocMode: "none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stM.WritePiece(0, fileA[:64*1024]); err != nil {
+		t.Fatal(err)
+	}
+	_ = stM.SaveResume(1234)
+	_ = stM.Close()
+	// Refresh offline snapshot via selectFiles so task has completed bytes in relative dir.
+	callRPC("gdl.selectFiles", mGID, "1,2")
+	dM := callRPC("gdl.tellTaskDetail", mGID)["result"].(map[string]any)
+	if dM["fileMissing"] == true {
+		t.Fatalf("expected fileMissing=false for intact multi-file paused torrent in relative dir, got %+v", dM)
+	}
+	if dM["outPath"] != filepath.Join(relDir, "MyBundle") {
+		t.Fatalf("outPath = %q, want %q", dM["outPath"], filepath.Join(relDir, "MyBundle"))
+	}
+
+	// 5. Delete one file (a.bin) of paused multi-file torrent -> fileMissing=true and PruneMissing reconciles without leaking .gdl.bt.
+	if err := os.Remove(filepath.Join(relDir, "MyBundle", "a.bin")); err != nil {
+		t.Fatal(err)
+	}
+	dMissing := callRPC("gdl.tellTaskDetail", mGID)["result"].(map[string]any)
+	if dMissing["fileMissing"] != true {
+		t.Fatalf("expected fileMissing=true after deleting a.bin, got %+v", dMissing)
+	}
+	callRPC("gdl.pruneMissing")
+	if _, err := os.Stat(bt.ResumePath(relDir, multiMeta.InfoHash.Hex())); !os.IsNotExist(err) {
+		t.Fatalf("expected .gdl.bt cleaned after PruneMissing invalidated all pieces, err=%v", err)
+	}
+
+	// 6. Recreate files and test DeleteTask(gid, true) deletes all files, empty subdirs, root dir, .gdl.bt, and saved .torrent while keeping relDir.
+	stM2, err := bt.OpenStorageWithOptions(multiMeta, relDir, bt.StorageOptions{AllocMode: "none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = stM2.SaveResume(0)
+	_ = stM2.Close()
+	callRPC("gdl.deleteTask", mGID, map[string]any{"deleteFiles": true})
+	for _, gone := range []string{
+		filepath.Join(relDir, "MyBundle", "a.bin"),
+		filepath.Join(relDir, "MyBundle", "sub", "b.bin"),
+		filepath.Join(relDir, "MyBundle", "sub"),
+		filepath.Join(relDir, "MyBundle"),
+		bt.ResumePath(relDir, multiMeta.InfoHash.Hex()),
+		filepath.Join(relDir, multiMeta.InfoHash.Hex()+".torrent"),
+	} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("expected %s deleted by deleteTask, stat err=%v", gone, err)
+		}
+	}
+	if fi, err := os.Stat(relDir); err != nil || !fi.IsDir() {
+		t.Fatalf("expected download dir %s preserved, err=%v", relDir, err)
+	}
+
+	// 7. Single-file torrent with explicit -o override in relative dir -> writes to override path, fileMissing=false.
+	sGID := callRPC("aria2.addTorrent", base64.StdEncoding.EncodeToString(singleTorrent), []string{}, map[string]any{
+		"dir":   relDir,
+		"out":   "renamed.bin",
+		"pause": "true",
+	})["result"].(string)
+	stS, err := bt.OpenStorageWithOptions(singleMeta, relDir, bt.StorageOptions{Out: "renamed.bin", AllocMode: "none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stS.WritePiece(0, singleData[:32*1024]); err != nil {
+		t.Fatal(err)
+	}
+	_ = stS.SaveResume(0)
+	_ = stS.Close()
+	callRPC("gdl.selectFiles", sGID, "1")
+	dS := callRPC("gdl.tellTaskDetail", sGID)["result"].(map[string]any)
+	if dS["fileMissing"] == true {
+		t.Fatalf("expected fileMissing=false for single-file torrent with -o override, got %+v", dS)
+	}
+	if dS["outPath"] != filepath.Join(relDir, "renamed.bin") {
+		t.Fatalf("single-file outPath = %q, want %q", dS["outPath"], filepath.Join(relDir, "renamed.bin"))
+	}
+
+	// 8. HTTP download in non-CWD dir: tellTaskDetail returns full outPath and loads real .gdl segment blocks.
+	httpDir := t.TempDir()
+	httpFile := filepath.Join(httpDir, "seg.bin")
+	const totalHTTP int64 = 4 << 20
+	if err := os.WriteFile(httpFile, make([]byte, 1<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Save(state.ControlPath(httpFile), &state.ControlFile{
+		TotalSize: totalHTTP,
+		Completed: []state.Range{{Start: 0, End: 1 << 20}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hGID := callRPC("aria2.addUri", []string{"http://example.invalid/seg.bin"}, map[string]any{
+		"dir":   httpDir,
+		"out":   "seg.bin",
+		"pause": "true",
+		"split": "4",
+	})["result"].(string)
+	hDetail := callRPC("gdl.tellTaskDetail", hGID)["result"].(map[string]any)
+	if hDetail["outPath"] != httpFile {
+		t.Fatalf("HTTP detail outPath = %q, want %q", hDetail["outPath"], httpFile)
+	}
+	segs := hDetail["segments"].([]any)
+	firstSeg := segs[0].(map[string]any)
+	if firstSeg["status"] != "completed" {
+		t.Fatalf("expected segment 0 completed from real .gdl sidecar in %s, got %+v", httpDir, firstSeg)
+	}
+}
+
+func TestRPCMagnetNoDNAndDifferingDNNotPoisoned(t *testing.T) {
+	seedRoot := t.TempDir()
+	payload := make([]byte, 128*1024)
+	_, _ = rand.Read(payload)
+	srcPath := filepath.Join(seedRoot, "ActualName.bin")
+	if err := os.WriteFile(srcPath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, meta, err := bt.BuildTorrent(srcPath, 32*1024, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seedCtx, seedCancel := context.WithCancel(context.Background())
+	seeder, err := bt.NewSessionFromMetainfo(meta, bt.Config{
+		Dir:        seedRoot,
+		SeedOnly:   true,
+		ListenPort: "0",
+	})
+	if err != nil {
+		seedCancel()
+		t.Fatal(err)
+	}
+	seedDone := make(chan struct{})
+	go func() {
+		defer close(seedDone)
+		_, _ = seeder.Run(seedCtx)
+	}()
+	defer func() {
+		seedCancel()
+		<-seedDone
+	}()
+
+	var port uint16
+	for i := 0; i < 100; i++ {
+		if port = seeder.ListenPort(); port > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if port == 0 {
+		t.Fatal("seeder listen port not ready")
+	}
+
+	leechBase := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(leechBase); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	relDir := "dl"
+
+	cfg := gdl.DefaultConfig()
+	cfg.Dir = relDir
+	cfg.EnableDHT = false
+	cfg.EnableLPD = false
+	cfg.ListenPort = "0"
+	client, err := gdl.NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	mgr := gdl.NewManager(client)
+	defer mgr.Shutdown()
+
+	cases := []struct {
+		name   string
+		magnet string
+	}{
+		{"no dn", fmt.Sprintf("magnet:?xt=urn:btih:%s&x.pe=127.0.0.1:%d", meta.InfoHash.Hex(), port)},
+		{"differing dn", fmt.Sprintf("magnet:?xt=urn:btih:%s&dn=WrongDisplayName&x.pe=127.0.0.1:%d", meta.InfoHash.Hex(), port)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			task, err := mgr.Add(gdl.Request{
+				URIs: []string{tc.magnet},
+				Dir:  relDir,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Wait for completion (or metadata + download) with SeedRatio=0.
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if _, err := task.Wait(ctx); err != nil {
+				t.Fatalf("magnet download failed: %v", err)
+			}
+			snap, ok := mgr.Get(task.GID)
+			if !ok {
+				t.Fatal("task missing")
+			}
+			if snap.Out != "" {
+				t.Fatalf("expected magnet task.Out to stay empty (not poisoned), got %q", snap.Out)
+			}
+			if snap.FileMissing {
+				t.Fatalf("expected FileMissing=false for completed magnet in relative dir")
+			}
+			if got := mgr.ResolveOutPath(snap); got != filepath.Join(relDir, "ActualName.bin") {
+				t.Fatalf("ResolveOutPath = %q, want %q", got, filepath.Join(relDir, "ActualName.bin"))
+			}
+			// Clean up downloaded file before next subtest.
+			_ = mgr.DeleteTask(task.GID, true)
+		})
 	}
 }

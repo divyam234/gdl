@@ -12,8 +12,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/divyam234/gdl/state"
 	"github.com/divyam234/gdl/bt"
+	"github.com/divyam234/gdl/engine"
+	"github.com/divyam234/gdl/state"
 )
 
 // Task represents a managed download in a Manager queue.
@@ -69,6 +70,7 @@ func (t *Task) Snapshot() TaskSnapshot {
 		MaxConnPerServer: t.Request.MaxConnPerServer,
 		MinSplitSize:     t.Request.MinSplitSize,
 		RateLimit:        t.Request.RateLimit,
+		UploadLimit:      t.Request.UploadLimit,
 		LowestSpeedLimit: t.Request.LowestSpeedLimit,
 		UserAgent:        t.Request.UserAgent,
 		Referer:          t.Request.Referer,
@@ -106,6 +108,7 @@ type TaskSnapshot struct {
 	MaxConnPerServer int
 	MinSplitSize     int64
 	RateLimit        int64
+	UploadLimit      int64
 	LowestSpeedLimit int64
 	UserAgent        string
 	Referer          string
@@ -194,6 +197,7 @@ type TaskEdit struct {
 	MaxConnPerServer *int
 	MinSplitSize     *int64
 	RateLimit        *int64
+	UploadLimit      *int64
 	LowestSpeedLimit *int64
 	UserAgent        *string
 	Referer          *string
@@ -320,10 +324,12 @@ func (m *Manager) RestoreFromStore() error {
 	if err != nil {
 		return err
 	}
+	defaultDir := engine.ExpandPath(m.client.ConfigSnapshot().Dir)
 	m.mu.Lock()
 	m.categories = make(map[string]Category, len(cats))
 	for _, c := range cats {
 		if c.Name != "" {
+			c.Dir = engine.ExpandPath(strings.TrimSpace(c.Dir))
 			c.Extensions = normalizeExtensions(c.Extensions)
 			m.categories[c.Name] = c
 		}
@@ -339,8 +345,8 @@ func (m *Manager) RestoreFromStore() error {
 		req := Request{
 			GID:              rec.GID,
 			URIs:             append([]string(nil), rec.URIs...),
-			Dir:              rec.Dir,
-			Out:              rec.Out,
+			Dir:              engine.ExpandPath(rec.Dir),
+			Out:              engine.ExpandPath(rec.Out),
 			Category:         rec.Category,
 			Split:            rec.Split,
 			MaxConnPerServer: rec.MaxConnPerServer,
@@ -355,39 +361,122 @@ func (m *Manager) RestoreFromStore() error {
 		st := rec.Status
 		isTerminal := st == StatusComplete || st == StatusError || st == StatusRemoved
 		completedBytes := rec.CompletedBytes
+		totalBytes := rec.TotalBytes
+		uploadBytes := rec.UploadBytes
+		infoHash := rec.InfoHash
+		progressFilename := rec.OutPath
 		wasReconciled := false
+		isTorrent := isTorrentRequest(req) || infoHash != ""
+
+		var btSnap *bt.Snapshot
+		var bitfield string
+		var numPieces int
+		var pieceLength int64
+
 		if !isTerminal {
 			st = StatusPaused
 			cont := true
 			req.Continue = &cont
 			req.Paused = true
-			if completedBytes > 0 {
-				outPath := resolveOutPath(rec.Dir, rec.Out, rec.OutPath, "", rec.URIs, m.client.cfg.Dir)
-				if outPath != "" {
-					if _, err := os.Stat(outPath); errors.Is(err, os.ErrNotExist) {
-						_ = state.RemoveAll(outPath)
-						completedBytes = 0
+		}
+
+		if isTorrent {
+			effectiveDir := engine.ExpandPath(coalesceStr(req.Dir, defaultDir))
+			if effectiveDir == "" {
+				effectiveDir = "."
+			}
+			if infoHash == "" && len(req.URIs) > 0 && bt.IsMagnet(req.URIs[0]) {
+				if mag, merr := bt.ParseMagnet(req.URIs[0]); merr == nil {
+					infoHash = mag.InfoHash.Hex()
+					if req.Out == mag.InfoHash.Hex() || (mag.DisplayName != "" && req.Out == mag.DisplayName) {
+						req.Out = ""
 						wasReconciled = true
+					}
+					if totalBytes == 0 && mag.ExactLength > 0 {
+						totalBytes = mag.ExactLength
 					}
 				}
 			}
+			meta, _ := loadTorrentMeta(req.TorrentData, effectiveDir, infoHash)
+			if meta != nil {
+				infoHash = meta.InfoHash.Hex()
+				if req.Out != "" {
+					defPaths, defPrimary := bt.ResolveStoragePaths(meta, effectiveDir, "", req.IndexOut)
+					curPaths, curPrimary := bt.ResolveStoragePaths(meta, effectiveDir, req.Out, req.IndexOut)
+					cleanDir := filepath.Clean(effectiveDir)
+					cleanOut := filepath.Clean(req.Out)
+					doubledDir := cleanDir != "." && !filepath.IsAbs(req.Out) &&
+						(cleanOut == cleanDir || strings.HasPrefix(cleanOut, cleanDir+string(os.PathSeparator)))
+					if req.Out == infoHash || filepath.Clean(req.Out) == filepath.Clean(defPrimary) || doubledDir ||
+						(filepath.Clean(curPrimary) != filepath.Clean(defPrimary) && !anyPathExists(curPaths) && anyPathExists(defPaths)) {
+						req.Out = ""
+						wasReconciled = true
+					}
+				}
+				inspected, missing := bt.InspectOfflineSnapshot(meta, effectiveDir, req.Out, req.SelectFile, req.IndexOut, uploadBytes, st == StatusComplete)
+				btSnap = &inspected
+				progressFilename = inspected.PrimaryPath
+				totalBytes = inspected.Total
+				uploadBytes = inspected.Uploaded
+				bitfield = inspected.Bitfield
+				numPieces = inspected.NumPieces
+				pieceLength = inspected.PieceLength
+				if !isTerminal {
+					if inspected.Completed > 0 {
+						if inspected.Completed != completedBytes {
+							wasReconciled = true
+						}
+						completedBytes = inspected.Completed
+					} else if completedBytes > 0 {
+						if missing || !anySelectedFileExists(inspected.Files) {
+							removeResumeFiles(effectiveDir, infoHash)
+							completedBytes = 0
+							wasReconciled = true
+						}
+					}
+				}
+			}
+		} else if !isTerminal && completedBytes > 0 {
+			tmpSnap := TaskSnapshot{
+				URIs:     req.URIs,
+				Dir:      req.Dir,
+				Out:      req.Out,
+				Progress: Progress{Filename: rec.OutPath},
+			}
+			outPath := resolveOutPathFor(tmpSnap, defaultDir)
+			if outPath != "" {
+				if _, err := os.Stat(outPath); errors.Is(err, os.ErrNotExist) {
+					_ = state.RemoveAll(outPath)
+					completedBytes = 0
+					wasReconciled = true
+				}
+			}
 		}
+
 		t := &Task{
 			GID:     rec.GID,
 			Request: req,
 			Status:  st,
 			Progress: Progress{
-				Filename:       rec.OutPath,
-				TotalBytes:     rec.TotalBytes,
+				Filename:       progressFilename,
+				TotalBytes:     totalBytes,
 				CompletedBytes: completedBytes,
+				UploadBytes:    uploadBytes,
+				InfoHash:       infoHash,
+				Bitfield:       bitfield,
+				NumPieces:      numPieces,
+				PieceLength:    pieceLength,
 			},
-			done: make(chan struct{}),
+			btSnap: btSnap,
+			done:   make(chan struct{}),
 		}
 		if st == StatusComplete {
 			t.Result = &Result{
-				OutPath:    rec.OutPath,
-				TotalBytes: rec.TotalBytes,
-				Resumed:    rec.Resumed,
+				OutPath:     progressFilename,
+				TotalBytes:  totalBytes,
+				Resumed:     rec.Resumed,
+				InfoHash:    infoHash,
+				UploadBytes: uploadBytes,
 			}
 		}
 		if rec.ErrorMessage != "" {
@@ -399,7 +488,7 @@ func (m *Manager) RestoreFromStore() error {
 		m.tasks[rec.GID] = t
 		m.order = append(m.order, rec.GID)
 		if wasReconciled {
-			reconciled = append(reconciled, t.toRecord())
+			reconciled = append(reconciled, taskToRecord(t, defaultDir))
 		}
 	}
 	m.mu.Unlock()
@@ -409,55 +498,127 @@ func (m *Manager) RestoreFromStore() error {
 	return nil
 }
 
-func (t *Task) toRecord() TaskRecord {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	outPath := t.Progress.Filename
-	total := t.Progress.TotalBytes
-	completed := t.Progress.CompletedBytes
+func isTorrentRequest(req Request) bool {
+	return len(req.TorrentData) > 0 || (len(req.URIs) > 0 && bt.IsTorrentSource(req.URIs[0]))
+}
+
+func loadTorrentMeta(torrentData []byte, effectiveDir, infoHash string) (*bt.Metainfo, bool) {
+	if len(torrentData) > 0 {
+		if meta, err := bt.ParseMetainfo(torrentData); err == nil {
+			return meta, false
+		}
+	}
+	if infoHash != "" {
+		savedPath := filepath.Join(effectiveDir, infoHash+".torrent")
+		if raw, err := os.ReadFile(savedPath); err == nil {
+			if meta, perr := bt.ParseMetainfo(raw); perr == nil && meta.InfoHash.Hex() == infoHash {
+				return meta, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func anyPathExists(paths []string) bool {
+	for _, p := range paths {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func anySelectedFileExists(files []bt.FileProgress) bool {
+	for _, f := range files {
+		if !f.Selected || f.Length <= 0 {
+			continue
+		}
+		if st, err := os.Stat(f.Path); err == nil && !st.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func removeResumeFiles(effectiveDir, infoHash string) {
+	if infoHash == "" {
+		return
+	}
+	rp := bt.ResumePath(effectiveDir, infoHash)
+	_ = os.Remove(rp)
+	_ = os.Remove(rp + ".tmp")
+}
+
+func taskToRecord(t *Task, defaultDir string) TaskRecord {
+	snap := t.Snapshot()
+	outPath := resolveOutPathFor(snap, defaultDir)
+	total := snap.Progress.TotalBytes
+	completed := snap.Progress.CompletedBytes
+	upload := snap.Progress.UploadBytes
+	infoHash := snap.InfoHash
 	resumed := false
-	if t.Result != nil {
-		if t.Result.OutPath != "" {
-			outPath = t.Result.OutPath
+	if snap.BTSnapshot != nil {
+		if snap.BTSnapshot.Uploaded > upload {
+			upload = snap.BTSnapshot.Uploaded
 		}
-		if t.Result.TotalBytes > 0 {
-			total = t.Result.TotalBytes
+		if infoHash == "" {
+			infoHash = snap.BTSnapshot.InfoHash
 		}
-		resumed = t.Result.Resumed
+	}
+	if snap.Result != nil {
+		if snap.Result.TotalBytes > 0 {
+			total = snap.Result.TotalBytes
+		}
+		if snap.Result.UploadBytes > upload {
+			upload = snap.Result.UploadBytes
+		}
+		if infoHash == "" {
+			infoHash = snap.Result.InfoHash
+		}
+		resumed = snap.Result.Resumed
 	}
 	errMsg := ""
-	if t.Err != nil {
-		errMsg = t.Err.Error()
+	if snap.Err != nil {
+		errMsg = snap.Err.Error()
 	}
+
+	t.mu.RLock()
+	torrentData := append([]byte(nil), t.Request.TorrentData...)
+	t.mu.RUnlock()
+
 	return TaskRecord{
-		GID:              t.GID,
-		URIs:             append([]string(nil), t.Request.URIs...),
-		Dir:              t.Request.Dir,
-		Out:              t.Request.Out,
+		GID:              snap.GID,
+		URIs:             snap.URIs,
+		Dir:              snap.Dir,
+		Out:              snap.Out,
 		OutPath:          outPath,
-		Category:         t.Request.Category,
-		Status:           t.Status,
+		Category:         snap.Category,
+		Status:           snap.Status,
 		TotalBytes:       total,
 		CompletedBytes:   completed,
 		ErrorMessage:     errMsg,
-		Split:            t.Request.Split,
-		MaxConnPerServer: t.Request.MaxConnPerServer,
-		MinSplitSize:     t.Request.MinSplitSize,
-		RateLimit:        t.Request.RateLimit,
-		LowestSpeedLimit: t.Request.LowestSpeedLimit,
-		UserAgent:        t.Request.UserAgent,
-		Referer:          t.Request.Referer,
+		Split:            snap.Split,
+		MaxConnPerServer: snap.MaxConnPerServer,
+		MinSplitSize:     snap.MinSplitSize,
+		RateLimit:        snap.RateLimit,
+		LowestSpeedLimit: snap.LowestSpeedLimit,
+		UserAgent:        snap.UserAgent,
+		Referer:          snap.Referer,
 		Resumed:          resumed,
-		InfoHash:         t.Progress.InfoHash,
-		TorrentData:      append([]byte(nil), t.Request.TorrentData...),
-		SelectFile:       t.Request.SelectFile,
-		UploadBytes:      t.Progress.UploadBytes,
+		InfoHash:         infoHash,
+		TorrentData:      torrentData,
+		SelectFile:       snap.SelectFile,
+		UploadBytes:      upload,
 	}
 }
 
 func (m *Manager) persistTask(t *Task) {
-	if s := m.Store(); s != nil && t != nil {
-		_ = s.SaveTask(t.toRecord())
+	if t == nil {
+		return
+	}
+	if s := m.Store(); s != nil {
+		defaultDir := engine.ExpandPath(m.client.ConfigSnapshot().Dir)
+		_ = s.SaveTask(taskToRecord(t, defaultDir))
 	}
 }
 
@@ -470,13 +631,15 @@ func (m *Manager) Add(req Request) (*Task, error) {
 	if gid == "" {
 		gid = newGID()
 	}
+	req.Dir = engine.ExpandPath(req.Dir)
+	req.Out = engine.ExpandPath(req.Out)
 	if req.Category == "" {
 		req.Category = m.matchCategory(req)
 	}
 	if req.Category != "" && req.Dir == "" {
 		m.mu.RLock()
 		if cat, ok := m.categories[req.Category]; ok && cat.Dir != "" {
-			req.Dir = cat.Dir
+			req.Dir = engine.ExpandPath(cat.Dir)
 		}
 		m.mu.RUnlock()
 	}
@@ -489,6 +652,50 @@ func (m *Manager) Add(req Request) (*Task, error) {
 		Request: req,
 		Status:  initStatus,
 		done:    make(chan struct{}),
+	}
+
+	effectiveDir := engine.ExpandPath(coalesceStr(req.Dir, m.client.ConfigSnapshot().Dir))
+	if effectiveDir == "" {
+		effectiveDir = "."
+	}
+	if len(req.TorrentData) > 0 {
+		if meta, err := bt.ParseMetainfo(req.TorrentData); err == nil {
+			inspected, _ := bt.InspectOfflineSnapshot(meta, effectiveDir, req.Out, req.SelectFile, req.IndexOut, 0, false)
+			task.btSnap = &inspected
+			task.Progress = Progress{
+				Filename:       inspected.PrimaryPath,
+				TotalBytes:     inspected.Total,
+				CompletedBytes: inspected.Completed,
+				InfoHash:       meta.InfoHash.Hex(),
+				Bitfield:       inspected.Bitfield,
+				NumPieces:      meta.NumPieces(),
+				PieceLength:    meta.PieceLength,
+			}
+			if task.Request.Category == "" {
+				task.Request.Category = m.matchCategoryFilename(meta.Name)
+			}
+		}
+	} else if len(req.URIs) > 0 && bt.IsMagnet(req.URIs[0]) {
+		if mag, err := bt.ParseMagnet(req.URIs[0]); err == nil {
+			task.Progress = Progress{
+				Filename:   coalesceStr(mag.DisplayName, mag.InfoHash.Hex()),
+				TotalBytes: mag.ExactLength,
+				InfoHash:   mag.InfoHash.Hex(),
+			}
+			if meta, _ := loadTorrentMeta(nil, effectiveDir, mag.InfoHash.Hex()); meta != nil {
+				inspected, _ := bt.InspectOfflineSnapshot(meta, effectiveDir, req.Out, req.SelectFile, req.IndexOut, 0, false)
+				task.btSnap = &inspected
+				task.Progress.Filename = inspected.PrimaryPath
+				task.Progress.TotalBytes = inspected.Total
+				task.Progress.CompletedBytes = inspected.Completed
+				task.Progress.Bitfield = inspected.Bitfield
+				task.Progress.NumPieces = meta.NumPieces()
+				task.Progress.PieceLength = meta.PieceLength
+				if task.Request.Category == "" {
+					task.Request.Category = m.matchCategoryFilename(meta.Name)
+				}
+			}
+		}
 	}
 
 	m.mu.Lock()
@@ -549,14 +756,80 @@ func (m *Manager) SelectFiles(gid, spec string) error {
 	if !ok {
 		return fmt.Errorf("gdl: GID %s not found", gid)
 	}
+	defaultDir := engine.ExpandPath(m.client.ConfigSnapshot().Dir)
+
 	t.mu.Lock()
 	t.Request.SelectFile = spec
 	sess := t.btSession
-	t.mu.Unlock()
-	m.persistTask(t)
-	if sess != nil {
-		return sess.SelectFiles(spec)
+	torrentData := append([]byte(nil), t.Request.TorrentData...)
+	dir := t.Request.Dir
+	out := t.Request.Out
+	indexOut := t.Request.IndexOut
+	infoHash := t.Progress.InfoHash
+	if infoHash == "" && t.btSnap != nil {
+		infoHash = t.btSnap.InfoHash
 	}
+	uploadBytes := t.Progress.UploadBytes
+	if t.btSnap != nil && t.btSnap.Uploaded > uploadBytes {
+		uploadBytes = t.btSnap.Uploaded
+	}
+	isComplete := t.Status == StatusComplete
+	t.mu.Unlock()
+
+	if sess != nil {
+		if err := sess.SelectFiles(spec); err != nil {
+			return err
+		}
+		snap := sess.Snapshot()
+		t.mu.Lock()
+		t.Progress.TotalBytes = snap.Total
+		t.Progress.CompletedBytes = snap.Completed
+		t.Progress.Bitfield = snap.Bitfield
+		t.mu.Unlock()
+		m.persistTask(t)
+		return nil
+	}
+
+	effectiveDir := engine.ExpandPath(coalesceStr(dir, defaultDir))
+	if effectiveDir == "" {
+		effectiveDir = "."
+	}
+	if meta, _ := loadTorrentMeta(torrentData, effectiveDir, infoHash); meta != nil {
+		if _, err := bt.ParseSelectFile(spec, len(meta.Files)); err != nil {
+			return err
+		}
+		inspected, _ := bt.InspectOfflineSnapshot(meta, effectiveDir, out, spec, indexOut, uploadBytes, isComplete)
+		t.mu.Lock()
+		t.btSnap = &inspected
+		t.Progress.TotalBytes = inspected.Total
+		t.Progress.CompletedBytes = inspected.Completed
+		t.Progress.Bitfield = inspected.Bitfield
+		t.Progress.Filename = inspected.PrimaryPath
+		t.mu.Unlock()
+	} else {
+		t.mu.Lock()
+		if t.btSnap != nil && len(t.btSnap.Files) > 0 {
+			sel, err := bt.ParseSelectFile(spec, len(t.btSnap.Files))
+			if err != nil {
+				t.mu.Unlock()
+				return err
+			}
+			var total, comp int64
+			for i := range t.btSnap.Files {
+				t.btSnap.Files[i].Selected = sel[i]
+				if sel[i] {
+					total += t.btSnap.Files[i].Length
+					comp += t.btSnap.Files[i].CompletedLength
+				}
+			}
+			t.btSnap.Total = total
+			t.btSnap.Completed = comp
+			t.Progress.TotalBytes = total
+			t.Progress.CompletedBytes = comp
+		}
+		t.mu.Unlock()
+	}
+	m.persistTask(t)
 	return nil
 }
 
@@ -618,12 +891,32 @@ func (m *Manager) startTask(task *Task) {
 			return
 		}
 		task.Status = StatusActive
-		if task.Request.Out == "" && task.Progress.Filename != "" {
+		isTorrent := isTorrentRequest(task.Request)
+		if !isTorrent && task.Request.Out == "" && task.Progress.Filename != "" {
 			task.Request.Out = task.Progress.Filename
 		}
 		req := task.Request
+		initUp := task.Progress.UploadBytes
+		if task.btSnap != nil && task.btSnap.Uploaded > initUp {
+			initUp = task.btSnap.Uploaded
+		}
+		req.InitialUploaded = initUp
 		task.mu.Unlock()
 		m.persistTask(task)
+
+		req.OnBTMetadata = func(torrentBytes []byte) {
+			if len(torrentBytes) == 0 {
+				return
+			}
+			task.mu.Lock()
+			if task.runGen != gen {
+				task.mu.Unlock()
+				return
+			}
+			task.Request.TorrentData = append([]byte(nil), torrentBytes...)
+			task.mu.Unlock()
+			m.persistTask(task)
+		}
 
 		userOnProgress := req.OnProgress
 		req.OnProgress = func(p Progress) {
@@ -634,7 +927,7 @@ func (m *Manager) startTask(task *Task) {
 			}
 			task.Progress = p
 			resolvedChanged := false
-			if task.Request.Out == "" && p.Filename != "" {
+			if !isTorrent && task.Request.Out == "" && p.Filename != "" {
 				task.Request.Out = p.Filename
 				resolvedChanged = true
 			}
@@ -642,7 +935,7 @@ func (m *Manager) startTask(task *Task) {
 			task.mu.Unlock()
 
 			if needCat {
-				if cat := m.matchCategoryFilename(p.Filename); cat != "" {
+				if cat := m.matchCategoryFilename(filepath.Base(p.Filename)); cat != "" {
 					task.mu.Lock()
 					if task.runGen == gen && task.Request.Category == "" {
 						task.Request.Category = cat
@@ -694,6 +987,20 @@ func (m *Manager) startTask(task *Task) {
 			s := task.btSession.Snapshot()
 			task.btSnap = &s
 			task.btSession = nil
+			task.Progress.UploadBytes = s.Uploaded
+			if s.Total > 0 {
+				task.Progress.TotalBytes = s.Total
+				task.Progress.CompletedBytes = s.Completed
+			}
+			if s.InfoHash != "" {
+				task.Progress.InfoHash = s.InfoHash
+			}
+			task.Progress.Bitfield = s.Bitfield
+			task.Progress.NumPieces = s.NumPieces
+			task.Progress.PieceLength = s.PieceLength
+			if s.MetadataReady && s.PrimaryPath != "" {
+				task.Progress.Filename = s.PrimaryPath
+			}
 		}
 		task.mu.Unlock()
 
@@ -756,7 +1063,7 @@ func (m *Manager) startTask(task *Task) {
 				return
 			}
 		}
-		if res != nil && res.OutPath != "" && task.Request.Out == "" {
+		if !isTorrent && res != nil && res.OutPath != "" && task.Request.Out == "" {
 			task.Request.Out = filepath.Base(res.OutPath)
 		}
 		if completedCat != "" && task.Request.Category == "" {
@@ -877,7 +1184,70 @@ func (m *Manager) DeleteTask(gid string, deleteFiles bool) error {
 	}
 
 	if deleteFiles {
-		if outPath := m.taskResolvedOutPath(task); outPath != "" {
+		snap := task.Snapshot()
+		defaultDir := engine.ExpandPath(m.client.ConfigSnapshot().Dir)
+		effectiveDir := engine.ExpandPath(coalesceStr(snap.Dir, defaultDir))
+		if effectiveDir == "" {
+			effectiveDir = "."
+		}
+		if snap.IsTorrent {
+			cleanBase := filepath.Clean(effectiveDir)
+			var infoHash, rootDir string
+			var filePaths []string
+			infoHash = snap.InfoHash
+			if snap.BTSnapshot != nil && len(snap.BTSnapshot.Files) > 0 {
+				if infoHash == "" {
+					infoHash = snap.BTSnapshot.InfoHash
+				}
+				rootDir = snap.BTSnapshot.PrimaryPath
+				for _, f := range snap.BTSnapshot.Files {
+					if f.Path != "" {
+						filePaths = append(filePaths, f.Path)
+					}
+				}
+			}
+			task.mu.RLock()
+			torrentData := append([]byte(nil), task.Request.TorrentData...)
+			indexOut := task.Request.IndexOut
+			task.mu.RUnlock()
+			if len(filePaths) == 0 {
+				if meta, _ := loadTorrentMeta(torrentData, effectiveDir, infoHash); meta != nil {
+					if infoHash == "" {
+						infoHash = meta.InfoHash.Hex()
+					}
+					fp, primary := bt.ResolveStoragePaths(meta, effectiveDir, snap.Out, indexOut)
+					filePaths = fp
+					if meta.IsMultiFile {
+						rootDir = primary
+					}
+				}
+			} else if len(filePaths) == 1 && filepath.Clean(rootDir) == filepath.Clean(filePaths[0]) {
+				// Single-file torrent: rootDir is the file itself, not a directory to prune.
+				rootDir = ""
+			}
+			if infoHash != "" {
+				removeResumeFiles(effectiveDir, infoHash)
+				savedMeta := filepath.Join(effectiveDir, infoHash+".torrent")
+				if _, err := os.Stat(savedMeta); err == nil && !isSameFileAsURI(savedMeta, snap.URIs) {
+					_ = os.Remove(savedMeta)
+				}
+			}
+			if len(filePaths) > 0 {
+				for _, fp := range filePaths {
+					_ = os.Remove(fp)
+					_ = state.RemoveAll(fp)
+				}
+				if rootDir != "" {
+					cleanRoot := filepath.Clean(rootDir)
+					for _, fp := range filePaths {
+						pruneEmptyDirsUpTo(filepath.Dir(fp), cleanRoot, cleanBase)
+					}
+				}
+			} else if outPath := resolveOutPathFor(snap, defaultDir); outPath != "" && filepath.Clean(outPath) != cleanBase {
+				_ = os.Remove(outPath)
+				_ = state.RemoveAll(outPath)
+			}
+		} else if outPath := resolveOutPathFor(snap, defaultDir); outPath != "" {
 			_ = os.Remove(outPath)
 			_ = state.RemoveAll(outPath)
 		}
@@ -901,16 +1271,90 @@ func (m *Manager) DeleteTask(gid string, deleteFiles bool) error {
 	return nil
 }
 
-func resolveOutPath(dir, out, progressFilename, resultOutPath string, uris []string, defaultDir string) string {
-	if resultOutPath != "" {
-		return resultOutPath
+func isSameFileAsURI(savedMeta string, uris []string) bool {
+	if len(uris) == 0 {
+		return false
 	}
-	name := strings.TrimSpace(out)
-	if name == "" {
-		name = strings.TrimSpace(progressFilename)
+	src := strings.TrimSpace(uris[0])
+	if src == "" || bt.IsMagnet(src) || strings.HasPrefix(strings.ToLower(src), "http://") || strings.HasPrefix(strings.ToLower(src), "https://") {
+		return false
 	}
-	if name == "" && len(uris) > 0 {
-		if u, err := url.Parse(uris[0]); err == nil && u.Path != "" {
+	src = engine.ExpandPath(src)
+	if fi1, err1 := os.Stat(savedMeta); err1 == nil {
+		if fi2, err2 := os.Stat(src); err2 == nil && os.SameFile(fi1, fi2) {
+			return true
+		}
+	}
+	abs1, err1 := filepath.Abs(savedMeta)
+	abs2, err2 := filepath.Abs(src)
+	return err1 == nil && err2 == nil && filepath.Clean(abs1) == filepath.Clean(abs2)
+}
+
+func pruneEmptyDirsUpTo(dir, cleanRoot, cleanBase string) {
+	cur := filepath.Clean(dir)
+	for {
+		if cur == cleanBase || cur == "." || cur == string(os.PathSeparator) || cur == filepath.Dir(cur) {
+			return
+		}
+		if err := os.Remove(cur); err != nil {
+			return
+		}
+		if cur == cleanRoot {
+			return
+		}
+		next := filepath.Dir(cur)
+		if next == cur {
+			return
+		}
+		cur = next
+	}
+}
+
+func joinIfNotPrefixed(dir, p string) string {
+	if p == "" {
+		return ""
+	}
+	if filepath.IsAbs(p) {
+		return p
+	}
+	cleanDir := filepath.Clean(dir)
+	if dir == "" || cleanDir == "." {
+		return p
+	}
+	cleanP := filepath.Clean(p)
+	if cleanP == cleanDir || strings.HasPrefix(cleanP, cleanDir+string(os.PathSeparator)) {
+		return p
+	}
+	return filepath.Join(dir, p)
+}
+
+func resolveOutPathFor(snap TaskSnapshot, defaultDir string) string {
+	defaultDir = engine.ExpandPath(defaultDir)
+	dir := engine.ExpandPath(coalesceStr(snap.Dir, defaultDir))
+	if snap.Result != nil && snap.Result.OutPath != "" {
+		return engine.ExpandPath(snap.Result.OutPath)
+	}
+	if snap.IsTorrent {
+		if snap.BTSnapshot != nil && snap.BTSnapshot.PrimaryPath != "" {
+			return snap.BTSnapshot.PrimaryPath
+		}
+		if snap.Progress.Filename != "" {
+			return joinIfNotPrefixed(dir, engine.ExpandPath(snap.Progress.Filename))
+		}
+		return ""
+	}
+	if out := engine.ExpandPath(strings.TrimSpace(snap.Out)); out != "" {
+		if filepath.IsAbs(out) || dir == "" {
+			return out
+		}
+		return filepath.Join(dir, out)
+	}
+	if fn := engine.ExpandPath(strings.TrimSpace(snap.Progress.Filename)); fn != "" {
+		return joinIfNotPrefixed(dir, fn)
+	}
+	var name string
+	if len(snap.URIs) > 0 {
+		if u, err := url.Parse(snap.URIs[0]); err == nil && u.Path != "" {
 			base := path.Base(u.Path)
 			if base != "" && base != "/" && base != "." {
 				if unescaped, uerr := url.PathUnescape(base); uerr == nil && unescaped != "" {
@@ -923,36 +1367,58 @@ func resolveOutPath(dir, out, progressFilename, resultOutPath string, uris []str
 	if name == "" {
 		return ""
 	}
-	if filepath.IsAbs(name) {
+	if filepath.IsAbs(name) || dir == "" {
 		return name
 	}
-	d := coalesceStr(dir, defaultDir)
-	if d == "" {
-		return name
-	}
-	return filepath.Join(d, name)
+	return filepath.Join(dir, name)
 }
 
-func (m *Manager) taskResolvedOutPath(task *Task) string {
-	task.mu.RLock()
-	defer task.mu.RUnlock()
-
-	var resPath string
-	if task.Result != nil {
-		resPath = task.Result.OutPath
-	}
-	return resolveOutPath(task.Request.Dir, task.Request.Out, task.Progress.Filename, resPath, task.Request.URIs, m.client.cfg.Dir)
+// ResolveOutPath returns the canonical on-disk output path for snap without double-joining dir.
+func (m *Manager) ResolveOutPath(snap TaskSnapshot) string {
+	defaultDir := engine.ExpandPath(m.client.ConfigSnapshot().Dir)
+	return resolveOutPathFor(snap, defaultDir)
 }
 
 func (m *Manager) populateFileMissing(snap *TaskSnapshot) {
 	if snap.Status != StatusComplete && !(snap.Status == StatusPaused && snap.Progress.CompletedBytes > 0) {
 		return
 	}
-	var resPath string
-	if snap.Result != nil {
-		resPath = snap.Result.OutPath
+	if snap.IsTorrent && snap.BTSnapshot != nil && len(snap.BTSnapshot.Files) > 0 {
+		selectedCount := 0
+		missingSelected := 0
+		completedSelectedCount := 0
+		missingCompletedSelected := 0
+		for _, f := range snap.BTSnapshot.Files {
+			if !f.Selected || f.Length <= 0 {
+				continue
+			}
+			selectedCount++
+			_, err := os.Stat(f.Path)
+			isMissing := errors.Is(err, os.ErrNotExist)
+			if isMissing {
+				missingSelected++
+			}
+			if f.CompletedLength > 0 {
+				completedSelectedCount++
+				if isMissing {
+					missingCompletedSelected++
+				}
+			}
+		}
+		if snap.Status == StatusComplete {
+			if missingSelected > 0 {
+				snap.FileMissing = true
+			}
+			return
+		}
+		// StatusPaused: flag missing if any selected file with downloaded bytes is gone,
+		// or (when per-file progress is unavailable) if all selected files are gone.
+		if missingCompletedSelected > 0 || (completedSelectedCount == 0 && selectedCount > 0 && missingSelected == selectedCount) {
+			snap.FileMissing = true
+		}
+		return
 	}
-	outPath := resolveOutPath(snap.Dir, snap.Out, snap.Progress.Filename, resPath, snap.URIs, m.client.cfg.Dir)
+	outPath := m.ResolveOutPath(*snap)
 	if outPath == "" {
 		return
 	}
@@ -1012,10 +1478,62 @@ func (m *Manager) PruneMissing() int {
 
 	toRemove := make(map[string]struct{})
 	var reconciled []TaskRecord
+	defaultDir := engine.ExpandPath(m.client.ConfigSnapshot().Dir)
 
 	for _, t := range tasks {
 		snap := t.Snapshot()
-		outPath := m.taskResolvedOutPath(t)
+		if snap.IsTorrent {
+			m.populateFileMissing(&snap)
+			if !snap.FileMissing {
+				continue
+			}
+			switch snap.Status {
+			case StatusComplete:
+				toRemove[snap.GID] = struct{}{}
+			case StatusPaused:
+				if snap.Progress.CompletedBytes > 0 {
+					effectiveDir := engine.ExpandPath(coalesceStr(snap.Dir, defaultDir))
+					if effectiveDir == "" {
+						effectiveDir = "."
+					}
+					t.mu.RLock()
+					torrentData := append([]byte(nil), t.Request.TorrentData...)
+					indexOut := t.Request.IndexOut
+					t.mu.RUnlock()
+					meta, _ := loadTorrentMeta(torrentData, effectiveDir, snap.InfoHash)
+					if meta != nil {
+						inspected, _ := bt.InspectOfflineSnapshot(meta, effectiveDir, snap.Out, snap.SelectFile, indexOut, snap.Progress.UploadBytes, false)
+						if inspected.Completed == 0 {
+							removeResumeFiles(effectiveDir, meta.InfoHash.Hex())
+						}
+						t.mu.Lock()
+						if t.Status == StatusPaused {
+							t.btSnap = &inspected
+							t.Progress.CompletedBytes = inspected.Completed
+							t.Progress.TotalBytes = inspected.Total
+							t.Progress.Bitfield = inspected.Bitfield
+							t.Progress.Filename = inspected.PrimaryPath
+							t.mu.Unlock()
+							reconciled = append(reconciled, taskToRecord(t, defaultDir))
+						} else {
+							t.mu.Unlock()
+						}
+					} else {
+						removeResumeFiles(effectiveDir, snap.InfoHash)
+						t.mu.Lock()
+						if t.Status == StatusPaused {
+							t.Progress.CompletedBytes = 0
+							t.mu.Unlock()
+							reconciled = append(reconciled, taskToRecord(t, defaultDir))
+						} else {
+							t.mu.Unlock()
+						}
+					}
+				}
+			}
+			continue
+		}
+		outPath := resolveOutPathFor(snap, defaultDir)
 		if outPath == "" {
 			continue
 		}
@@ -1032,7 +1550,7 @@ func (m *Manager) PruneMissing() int {
 				if t.Status == StatusPaused {
 					t.Progress.CompletedBytes = 0
 					t.mu.Unlock()
-					reconciled = append(reconciled, t.toRecord())
+					reconciled = append(reconciled, taskToRecord(t, defaultDir))
 				} else {
 					t.mu.Unlock()
 				}
@@ -1154,9 +1672,55 @@ func (m *Manager) UpdateTaskOption(gid string, fn func(*Request)) error {
 	}
 	task.mu.Lock()
 	fn(&task.Request)
+	sess := task.btSession
+	dl := task.Request.RateLimit
+	ul := task.Request.UploadLimit
 	task.mu.Unlock()
+	if sess != nil {
+		cfg := m.client.ConfigSnapshot()
+		if dl <= 0 {
+			dl = cfg.GlobalRateLimit
+		}
+		if ul <= 0 {
+			ul = cfg.GlobalUploadLimit
+		}
+		sess.SetMaxDownloadSpeed(dl)
+		sess.SetMaxUploadSpeed(ul)
+	}
 	m.persistTask(task)
 	return nil
+}
+
+// SyncGlobalRateLimits propagates updated global download/upload speed caps
+// to active BitTorrent sessions whose per-task limits are unlimited (0).
+func (m *Manager) SyncGlobalRateLimits() {
+	cfg := m.client.ConfigSnapshot()
+	m.mu.RLock()
+	tasks := make([]*Task, 0, len(m.order))
+	for _, gid := range m.order {
+		if t, ok := m.tasks[gid]; ok {
+			tasks = append(tasks, t)
+		}
+	}
+	m.mu.RUnlock()
+	for _, t := range tasks {
+		t.mu.RLock()
+		sess := t.btSession
+		dl := t.Request.RateLimit
+		ul := t.Request.UploadLimit
+		t.mu.RUnlock()
+		if sess == nil {
+			continue
+		}
+		if dl <= 0 {
+			dl = cfg.GlobalRateLimit
+		}
+		if ul <= 0 {
+			ul = cfg.GlobalUploadLimit
+		}
+		sess.SetMaxDownloadSpeed(dl)
+		sess.SetMaxUploadSpeed(ul)
+	}
 }
 
 // EditTask updates editable parameters on a paused, waiting, errored, or removed download.
@@ -1184,11 +1748,13 @@ func (m *Manager) EditTask(gid string, edit TaskEdit) error {
 				cleaned = append(cleaned, u)
 			}
 		}
-		if len(cleaned) == 0 {
+		if len(cleaned) == 0 && len(task.Request.TorrentData) == 0 {
 			task.mu.Unlock()
 			return fmt.Errorf("at least one URI is required")
 		}
-		task.Request.URIs = cleaned
+		if len(cleaned) > 0 || len(task.Request.TorrentData) == 0 {
+			task.Request.URIs = cleaned
+		}
 	}
 	if edit.Category != nil {
 		task.Request.Category = strings.TrimSpace(*edit.Category)
@@ -1204,6 +1770,9 @@ func (m *Manager) EditTask(gid string, edit TaskEdit) error {
 	}
 	if edit.RateLimit != nil {
 		task.Request.RateLimit = *edit.RateLimit
+	}
+	if edit.UploadLimit != nil {
+		task.Request.UploadLimit = *edit.UploadLimit
 	}
 	if edit.LowestSpeedLimit != nil {
 		task.Request.LowestSpeedLimit = *edit.LowestSpeedLimit
@@ -1275,7 +1844,7 @@ func (m *Manager) matchCategoryFilename(filename string) string {
 // SaveCategory creates or updates a download category in memory and in the attached Store.
 func (m *Manager) SaveCategory(cat Category) error {
 	cat.Name = strings.TrimSpace(cat.Name)
-	cat.Dir = strings.TrimSpace(cat.Dir)
+	cat.Dir = engine.ExpandPath(strings.TrimSpace(cat.Dir))
 	cat.Color = strings.TrimSpace(cat.Color)
 	cat.Extensions = normalizeExtensions(cat.Extensions)
 	if cat.Name == "" {

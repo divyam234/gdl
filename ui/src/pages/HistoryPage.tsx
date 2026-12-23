@@ -285,15 +285,22 @@ export function HistoryPage() {
                             size="sm"
                             variant="ghost"
                             aria-label="Delete entry"
-                            onPress={() =>
+                            onPress={() => {
+                              const isTorrent = Boolean(
+                                task.isTorrent ||
+                                  task.infoHash ||
+                                  task.bittorrent ||
+                                  uri?.startsWith("magnet:"),
+                              );
                               uiActions.openDeleteModal({
                                 gid: task.gid,
-                                filename: name,
+                                filename: task.bittorrent?.info?.name || name,
                                 status: task.status,
                                 path: f?.path,
                                 fileMissing: task.fileMissing,
-                              })
-                            }
+                                isTorrent,
+                              });
+                            }}
                           >
                             <Trash2 className="h-3.5 w-3.5 text-[var(--danger)]" />
                           </Button>

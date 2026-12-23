@@ -131,7 +131,7 @@ func BuildTransport(cfg TransportConfig) (*http.Transport, error) {
 		MinVersion:         minTLS,
 	}
 	if cfg.CACertPath != "" {
-		pemData, err := os.ReadFile(cfg.CACertPath)
+		pemData, err := os.ReadFile(ExpandPath(cfg.CACertPath))
 		if err != nil {
 			return nil, fmt.Errorf("read ca-certificate %s: %w", cfg.CACertPath, err)
 		}
@@ -145,7 +145,7 @@ func BuildTransport(cfg TransportConfig) (*http.Transport, error) {
 		tlsCfg.RootCAs = pool
 	}
 	if cfg.ClientCertPath != "" && cfg.ClientKeyPath != "" {
-		cert, err := tls.LoadX509KeyPair(cfg.ClientCertPath, cfg.ClientKeyPath)
+		cert, err := tls.LoadX509KeyPair(ExpandPath(cfg.ClientCertPath), ExpandPath(cfg.ClientKeyPath))
 		if err != nil {
 			return nil, fmt.Errorf("load client cert/key: %w", err)
 		}

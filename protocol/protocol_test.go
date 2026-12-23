@@ -623,4 +623,92 @@ func TestDownloadSFTPScenarios(t *testing.T) {
 			t.Fatalf("expected checksum mismatch, got %v", err)
 		}
 	})
+
+	t.Run("SFTP OnProgress reports total and completed bytes", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "prog.bin")
+		var lastComp, lastTotal int64
+		var calls int
+		n, err := DownloadSFTP(context.Background(), SFTPConfig{
+			URI:     fmt.Sprintf("sftp://sftpuser:sftppass@%s%s", addr, remoteFile),
+			OutPath: out,
+			OnProgress: func(completed, total int64, speed float64) {
+				calls++
+				lastComp = completed
+				lastTotal = total
+			},
+		})
+		if err != nil {
+			t.Fatalf("DownloadSFTP progress error: %v", err)
+		}
+		if calls == 0 || lastComp != n || lastTotal != int64(len(payload)) {
+			t.Fatalf("unexpected SFTP progress: calls=%d comp=%d total=%d want=%d", calls, lastComp, lastTotal, len(payload))
+		}
+	})
+}
+
+func TestMetalinkFilenameTraversalSanitization(t *testing.T) {
+	v4 := `<?xml version="1.0" encoding="UTF-8"?>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="../../evil.txt"><url priority="1">http://m.example/a</url></file>
+  <file name="/etc/passwd"><url priority="1">http://m.example/b</url></file>
+  <file name="sub\..\ok.bin"><url priority="1">http://m.example/c</url></file>
+  <file name="C:\evil.bin"><url priority="1">http://m.example/d</url></file>
+  <file name="dir/nested/file.iso"><url priority="1">http://m.example/e</url></file>
+</metalink>`
+	entries, err := ParseMetalink([]byte(v4))
+	if err != nil {
+		t.Fatalf("ParseMetalink v4: %v", err)
+	}
+	want := []string{
+		"evil.txt",
+		filepath.Join("etc", "passwd"),
+		filepath.Join("sub", "ok.bin"),
+		"evil.bin",
+		filepath.Join("dir", "nested", "file.iso"),
+	}
+	if len(entries) != len(want) {
+		t.Fatalf("got %d entries, want %d", len(entries), len(want))
+	}
+	for i, w := range want {
+		if entries[i].Filename != w {
+			t.Errorf("v4 entry %d filename = %q, want %q", i, entries[i].Filename, w)
+		}
+	}
+
+	v3 := `<?xml version="1.0" encoding="UTF-8"?>
+<metalink version="3.0" xmlns="http://www.metalinker.org/">
+  <files>
+    <file name="..\..\win.exe"><resources><url type="http" preference="100">http://m.example/win</url></resources></file>
+  </files>
+</metalink>`
+	entries3, err := ParseMetalink([]byte(v3))
+	if err != nil || len(entries3) != 1 || entries3[0].Filename != "win.exe" {
+		t.Fatalf("v3 sanitization failed: %+v err=%v", entries3, err)
+	}
+}
+
+func TestFTPOnProgressCallback(t *testing.T) {
+	payload := bytes.Repeat([]byte("P"), 32*1024)
+	addr := startMockFTP(t, &mockFTPServer{
+		files:       map[string][]byte{"/p.bin": payload},
+		directLogin: true,
+	})
+	var calls int
+	var lastComp, lastTotal int64
+	out := filepath.Join(t.TempDir(), "p.bin")
+	n, err := DownloadFTP(context.Background(), FTPConfig{
+		URI:     fmt.Sprintf("ftp://%s/p.bin", addr),
+		OutPath: out,
+		OnProgress: func(completed, total int64, speed float64) {
+			calls++
+			lastComp = completed
+			lastTotal = total
+		},
+	})
+	if err != nil {
+		t.Fatalf("DownloadFTP progress error: %v", err)
+	}
+	if calls == 0 || lastComp != n || lastTotal != int64(len(payload)) {
+		t.Fatalf("unexpected FTP progress: calls=%d comp=%d total=%d want=%d", calls, lastComp, lastTotal, len(payload))
+	}
 }

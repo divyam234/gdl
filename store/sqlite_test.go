@@ -3,15 +3,18 @@
 package store_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/divyam234/gdl"
+	"github.com/divyam234/gdl/bt"
 	"github.com/divyam234/gdl/rpc"
 	"github.com/divyam234/gdl/store"
 	_ "modernc.org/sqlite"
@@ -503,5 +506,138 @@ VALUES ('legacy0000000001', '["http://example.invalid/old.zip"]', 'old.zip', 'co
 	}
 	if count != 4 {
 		t.Fatalf("expected 4 recorded migrations, got %d", count)
+	}
+}
+
+func TestSQLiteTorrentRestartPersistenceAndLegacyOutHealing(t *testing.T) {
+	workDir := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	relDir := "downloads"
+	if err := os.MkdirAll(relDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(workDir, "bt.db")
+
+	// Build a single-file torrent and write piece 0 + resume file with non-zero uploadBytes.
+	srcFile := filepath.Join(t.TempDir(), "linux.iso")
+	data := bytes.Repeat([]byte("L"), 64*1024)
+	if err := os.WriteFile(srcFile, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	torrentBytes, meta, err := bt.BuildTorrent(srcFile, 32*1024, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	btSt, err := bt.OpenStorageWithOptions(meta, relDir, bt.StorageOptions{AllocMode: "none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := btSt.WritePiece(0, data[:32*1024]); err != nil {
+		t.Fatal(err)
+	}
+	const wantUpload int64 = 98765
+	if err := btSt.SaveResume(wantUpload); err != nil {
+		t.Fatal(err)
+	}
+	if err := btSt.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Persist two legacy poisoned paused records directly into SQLite:
+	// 1. Out = <infoHash> (legacy magnet without dn=)
+	// 2. Out = "downloads/linux.iso" (legacy double-joined relative dir)
+	st1, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poisonedHashGID := "bt-poisoned-hash"
+	poisonedDoubleGID := "bt-poisoned-double"
+	if err := st1.SaveTask(gdl.TaskRecord{
+		GID:            poisonedHashGID,
+		URIs:           []string{"magnet:?xt=urn:btih:" + meta.InfoHash.Hex()},
+		Dir:            relDir,
+		Out:            meta.InfoHash.Hex(),
+		OutPath:        filepath.Join(relDir, meta.InfoHash.Hex()),
+		Status:         gdl.StatusPaused,
+		TotalBytes:     int64(len(data)),
+		CompletedBytes: 32 * 1024,
+		InfoHash:       meta.InfoHash.Hex(),
+		TorrentData:    torrentBytes,
+		UploadBytes:    wantUpload,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st1.SaveTask(gdl.TaskRecord{
+		GID:            poisonedDoubleGID,
+		URIs:           []string{"magnet:?xt=urn:btih:" + meta.InfoHash.Hex()},
+		Dir:            relDir,
+		Out:            filepath.Join(relDir, "linux.iso"),
+		OutPath:        filepath.Join(relDir, relDir, "linux.iso"),
+		Status:         gdl.StatusPaused,
+		TotalBytes:     int64(len(data)),
+		CompletedBytes: 32 * 1024,
+		InfoHash:       meta.InfoHash.Hex(),
+		TorrentData:    torrentBytes,
+		UploadBytes:    wantUpload,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st1.Close()
+
+	// Reopen store and RestoreFromStore.
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+
+	cfg := gdl.DefaultConfig()
+	cfg.Dir = relDir
+	client, err := gdl.NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	mgr := gdl.NewManager(client)
+	defer mgr.Shutdown()
+	mgr.SetStore(st2)
+	if err := mgr.RestoreFromStore(); err != nil {
+		t.Fatalf("RestoreFromStore: %v", err)
+	}
+
+	for _, gid := range []string{poisonedHashGID, poisonedDoubleGID} {
+		snap, ok := mgr.Get(gid)
+		if !ok {
+			t.Fatalf("task %s missing after RestoreFromStore", gid)
+		}
+		if snap.Out != "" {
+			t.Fatalf("expected legacy poisoned Out healed to empty for %s, got %q", gid, snap.Out)
+		}
+		if snap.FileMissing {
+			t.Fatalf("expected FileMissing=false after restore for %s", gid)
+		}
+		if snap.InfoHash != meta.InfoHash.Hex() {
+			t.Fatalf("InfoHash = %q, want %q", snap.InfoHash, meta.InfoHash.Hex())
+		}
+		if snap.Progress.CompletedBytes != 32*1024 {
+			t.Fatalf("CompletedBytes = %d, want 32768", snap.Progress.CompletedBytes)
+		}
+		if snap.Progress.UploadBytes != wantUpload {
+			t.Fatalf("UploadBytes = %d, want %d", snap.Progress.UploadBytes, wantUpload)
+		}
+		if snap.BTSnapshot == nil || len(snap.BTSnapshot.Files) != 1 || snap.BTSnapshot.Bitfield == "" {
+			t.Fatalf("expected offline BTSnapshot restored for %s, got %+v", gid, snap.BTSnapshot)
+		}
+		if got := mgr.ResolveOutPath(snap); got != filepath.Join(relDir, "linux.iso") {
+			t.Fatalf("ResolveOutPath(%s) = %q, want %q", gid, got, filepath.Join(relDir, "linux.iso"))
+		}
 	}
 }

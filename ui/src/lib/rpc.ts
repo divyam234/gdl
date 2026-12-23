@@ -164,6 +164,7 @@ export interface GdlTaskDetail {
   category?: string;
   minSplitSize?: number;
   rateLimit?: number;
+  uploadLimit?: number;
   lowestSpeedLimit?: number;
   userAgent?: string;
   referer?: string;
@@ -202,6 +203,7 @@ export interface GdlTaskEditPayload {
   maxConnectionPerServer?: number;
   minSplitSize?: string;
   maxDownloadLimit?: string;
+  maxUploadLimit?: string;
   lowestSpeedLimit?: string;
   userAgent?: string;
   referer?: string;

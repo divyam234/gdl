@@ -23,6 +23,7 @@ import (
 	"github.com/divyam234/gdl/bt"
 	"github.com/divyam234/gdl/checksum"
 	"github.com/divyam234/gdl/compat"
+	"github.com/divyam234/gdl/engine"
 	"github.com/divyam234/gdl/protocol"
 )
 
@@ -213,11 +214,11 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 	case "aria2.tellStatus":
 		result, err = s.methodTellStatus(params)
 	case "aria2.tellActive":
-		result = formatTasks(s.mgr.ListByStatus(gdl.StatusActive))
+		result = s.formatTasks(s.mgr.ListByStatus(gdl.StatusActive))
 	case "aria2.tellWaiting":
-		result = formatTasks(s.mgr.ListByStatus(gdl.StatusWaiting, gdl.StatusPaused))
+		result = s.formatTasks(s.mgr.ListByStatus(gdl.StatusWaiting, gdl.StatusPaused))
 	case "aria2.tellStopped":
-		result = formatTasks(s.mgr.ListByStatus(gdl.StatusComplete, gdl.StatusError, gdl.StatusRemoved))
+		result = s.formatTasks(s.mgr.ListByStatus(gdl.StatusComplete, gdl.StatusError, gdl.StatusRemoved))
 	case "aria2.getGlobalStat":
 		gs := s.mgr.GlobalStat()
 		result = map[string]string{
@@ -404,9 +405,9 @@ func applyRPCOptions(req *gdl.Request, raw json.RawMessage) {
 		v := fmt.Sprint(rawVal)
 		switch k {
 		case "dir":
-			req.Dir = v
+			req.Dir = engine.ExpandPath(v)
 		case "out":
-			req.Out = v
+			req.Out = engine.ExpandPath(v)
 		case "split":
 			req.Split, _ = strconv.Atoi(v)
 		case "max-connection-per-server":
@@ -588,7 +589,7 @@ func (s *Server) methodTellStatus(params []json.RawMessage) (map[string]any, err
 	if !ok {
 		return nil, fmt.Errorf("GID %s is not found", gid)
 	}
-	return formatTask(snap), nil
+	return s.formatTask(snap), nil
 }
 
 // ApplyGlobalOptions applies aria2-style global option key/value pairs onto a gdl.Config.
@@ -597,7 +598,7 @@ func ApplyGlobalOptions(cfg *gdl.Config, opts map[string]string) {
 		switch k {
 		case "dir":
 			if v != "" {
-				cfg.Dir = v
+				cfg.Dir = engine.ExpandPath(v)
 			}
 		case "max-concurrent-downloads":
 			if n, err := strconv.Atoi(v); err == nil && n > 0 {
@@ -790,6 +791,7 @@ func (s *Server) methodChangeGlobalOption(params []json.RawMessage) (string, err
 	s.mgr.Client().UpdateConfig(func(cfg *gdl.Config) {
 		ApplyGlobalOptions(cfg, opts)
 	})
+	s.mgr.SyncGlobalRateLimits()
 	if st := s.mgr.Store(); st != nil {
 		if err := st.SetOptions(opts); err != nil {
 			return "", err
@@ -882,7 +884,7 @@ func (s *Server) methodGetFiles(params []json.RawMessage) ([]map[string]any, err
 	if !ok {
 		return nil, fmt.Errorf("GID %s is not found", gid)
 	}
-	return formatTaskFiles(snap), nil
+	return s.formatTaskFiles(snap), nil
 }
 
 func (s *Server) methodGetPeers(params []json.RawMessage) ([]map[string]string, error) {
@@ -1051,9 +1053,11 @@ func (s *Server) methodGetOption(params []json.RawMessage) (map[string]string, e
 		"max-connection-per-server": strconv.Itoa(snap.MaxConnPerServer),
 		"min-split-size":            strconv.FormatInt(snap.MinSplitSize, 10),
 		"max-download-limit":        strconv.FormatInt(snap.RateLimit, 10),
+		"max-upload-limit":          strconv.FormatInt(snap.UploadLimit, 10),
 		"lowest-speed-limit":        strconv.FormatInt(snap.LowestSpeedLimit, 10),
 		"user-agent":                snap.UserAgent,
 		"referer":                   snap.Referer,
+		"select-file":               snap.SelectFile,
 	}, nil
 }
 
@@ -1071,10 +1075,10 @@ func (s *Server) methodChangeOption(params []json.RawMessage) (string, error) {
 	}
 	err := s.mgr.UpdateTaskOption(gid, func(req *gdl.Request) {
 		if v, ok := opts["dir"]; ok {
-			req.Dir = v
+			req.Dir = engine.ExpandPath(v)
 		}
 		if v, ok := opts["out"]; ok {
-			req.Out = v
+			req.Out = engine.ExpandPath(v)
 		}
 		if v, ok := opts["max-download-limit"]; ok {
 			req.RateLimit, _ = compat.ParseSize(v)
@@ -1209,6 +1213,7 @@ func (s *Server) methodEditTask(params []json.RawMessage) (string, error) {
 		MaxConnPerServer *int     `json:"maxConnectionPerServer"`
 		MinSplitSize     *string  `json:"minSplitSize"`
 		MaxDownloadLimit *string  `json:"maxDownloadLimit"`
+		MaxUploadLimit   *string  `json:"maxUploadLimit"`
 		LowestSpeedLimit *string  `json:"lowestSpeedLimit"`
 		UserAgent        *string  `json:"userAgent"`
 		Referer          *string  `json:"referer"`
@@ -1251,6 +1256,18 @@ func (s *Server) methodEditTask(params []json.RawMessage) (string, error) {
 			parsed = n
 		}
 		edit.RateLimit = &parsed
+	}
+	if payload.MaxUploadLimit != nil {
+		v := strings.TrimSpace(*payload.MaxUploadLimit)
+		var parsed int64
+		if v != "" && v != "0" {
+			n, err := compat.ParseSize(v)
+			if err != nil {
+				return "", fmt.Errorf("invalid maxUploadLimit: %w", err)
+			}
+			parsed = n
+		}
+		edit.UploadLimit = &parsed
 	}
 	if payload.LowestSpeedLimit != nil {
 		v := strings.TrimSpace(*payload.LowestSpeedLimit)
@@ -1387,18 +1404,18 @@ func (s *Server) methodMulticall(params []json.RawMessage) ([]any, error) {
 	return results, nil
 }
 
-func formatTasks(snaps []gdl.TaskSnapshot) []map[string]any {
+func (s *Server) formatTasks(snaps []gdl.TaskSnapshot) []map[string]any {
 	out := make([]map[string]any, len(snaps))
-	for i, s := range snaps {
-		out[i] = formatTask(s)
+	for i, snap := range snaps {
+		out[i] = s.formatTask(snap)
 	}
 	return out
 }
 
-func formatTaskFiles(s gdl.TaskSnapshot) []map[string]any {
-	if s.BTSnapshot != nil && len(s.BTSnapshot.Files) > 0 {
-		out := make([]map[string]any, len(s.BTSnapshot.Files))
-		for i, f := range s.BTSnapshot.Files {
+func (s *Server) formatTaskFiles(snap gdl.TaskSnapshot) []map[string]any {
+	if snap.BTSnapshot != nil && len(snap.BTSnapshot.Files) > 0 {
+		out := make([]map[string]any, len(snap.BTSnapshot.Files))
+		for i, f := range snap.BTSnapshot.Files {
 			out[i] = map[string]any{
 				"index":           strconv.Itoa(f.Index),
 				"path":            f.Path,
@@ -1410,101 +1427,91 @@ func formatTaskFiles(s gdl.TaskSnapshot) []map[string]any {
 		}
 		return out
 	}
-	path := s.Out
-	if s.Result != nil && s.Result.OutPath != "" {
-		path = s.Result.OutPath
-	} else {
-		if path == "" && s.Progress.Filename != "" {
-			path = s.Progress.Filename
-		}
-		if path != "" && s.Dir != "" && !filepath.IsAbs(path) {
-			path = filepath.Join(s.Dir, path)
-		}
-	}
-	uris := make([]map[string]string, len(s.URIs))
-	for i, u := range s.URIs {
+	outPath := s.mgr.ResolveOutPath(snap)
+	uris := make([]map[string]string, len(snap.URIs))
+	for i, u := range snap.URIs {
 		st := "waiting"
-		if i == 0 && (s.Status == gdl.StatusActive || s.Status == gdl.StatusComplete) {
+		if i == 0 && (snap.Status == gdl.StatusActive || snap.Status == gdl.StatusComplete) {
 			st = "used"
 		}
 		uris[i] = map[string]string{"uri": u, "status": st}
 	}
 	return []map[string]any{{
 		"index":           "1",
-		"path":            path,
-		"length":          strconv.FormatInt(s.Progress.TotalBytes, 10),
-		"completedLength": strconv.FormatInt(s.Progress.CompletedBytes, 10),
+		"path":            outPath,
+		"length":          strconv.FormatInt(snap.Progress.TotalBytes, 10),
+		"completedLength": strconv.FormatInt(snap.Progress.CompletedBytes, 10),
 		"selected":        "true",
 		"uris":            uris,
 	}}
 }
 
-func formatTask(s gdl.TaskSnapshot) map[string]any {
+func (s *Server) formatTask(snap gdl.TaskSnapshot) map[string]any {
 	m := map[string]any{
-		"gid":             s.GID,
-		"status":          string(s.Status),
-		"totalLength":     strconv.FormatInt(s.Progress.TotalBytes, 10),
-		"completedLength": strconv.FormatInt(s.Progress.CompletedBytes, 10),
-		"downloadSpeed":   strconv.FormatInt(int64(s.Progress.Speed), 10),
-		"uploadLength":    strconv.FormatInt(s.Progress.UploadBytes, 10),
-		"uploadSpeed":     strconv.FormatInt(int64(s.Progress.UploadSpeed), 10),
-		"connections":     strconv.Itoa(s.Progress.ActiveConns),
-		"dir":             s.Dir,
-		"files":           formatTaskFiles(s),
+		"gid":             snap.GID,
+		"status":          string(snap.Status),
+		"totalLength":     strconv.FormatInt(snap.Progress.TotalBytes, 10),
+		"completedLength": strconv.FormatInt(snap.Progress.CompletedBytes, 10),
+		"downloadSpeed":   strconv.FormatInt(int64(snap.Progress.Speed), 10),
+		"uploadLength":    strconv.FormatInt(snap.Progress.UploadBytes, 10),
+		"uploadSpeed":     strconv.FormatInt(int64(snap.Progress.UploadSpeed), 10),
+		"connections":     strconv.Itoa(snap.Progress.ActiveConns),
+		"dir":             snap.Dir,
+		"files":           s.formatTaskFiles(snap),
 	}
-	if s.Category != "" {
-		m["category"] = s.Category
+	if snap.Category != "" {
+		m["category"] = snap.Category
 	}
-	if s.IsTorrent || s.InfoHash != "" || s.BTSnapshot != nil {
+	if snap.IsTorrent || snap.InfoHash != "" || snap.BTSnapshot != nil {
 		m["isTorrent"] = true
-		ih := s.InfoHash
-		if ih == "" && s.BTSnapshot != nil {
-			ih = s.BTSnapshot.InfoHash
+		ih := snap.InfoHash
+		if ih == "" && snap.BTSnapshot != nil {
+			ih = snap.BTSnapshot.InfoHash
 		}
 		if ih != "" {
 			m["infoHash"] = ih
 		}
-		if s.BTSnapshot != nil {
-			m["numSeeders"] = strconv.Itoa(s.BTSnapshot.NumSeeders)
-			m["seeder"] = strconv.FormatBool(s.BTSnapshot.Seeder)
-			m["bitfield"] = s.BTSnapshot.Bitfield
-			m["numPieces"] = strconv.Itoa(s.BTSnapshot.NumPieces)
-			m["pieceLength"] = strconv.FormatInt(s.BTSnapshot.PieceLength, 10)
+		if snap.BTSnapshot != nil {
+			m["numSeeders"] = strconv.Itoa(snap.BTSnapshot.NumSeeders)
+			m["seeder"] = strconv.FormatBool(snap.BTSnapshot.Seeder)
+			m["bitfield"] = snap.BTSnapshot.Bitfield
+			m["numPieces"] = strconv.Itoa(snap.BTSnapshot.NumPieces)
+			m["pieceLength"] = strconv.FormatInt(snap.BTSnapshot.PieceLength, 10)
 			btObj := map[string]any{
-				"info": map[string]any{"name": s.BTSnapshot.Name},
+				"info": map[string]any{"name": snap.BTSnapshot.Name},
 			}
-			if s.BTSnapshot.Comment != "" {
-				btObj["comment"] = s.BTSnapshot.Comment
+			if snap.BTSnapshot.Comment != "" {
+				btObj["comment"] = snap.BTSnapshot.Comment
 			}
-			if s.BTSnapshot.CreationDate > 0 {
-				btObj["creationDate"] = s.BTSnapshot.CreationDate
+			if snap.BTSnapshot.CreationDate > 0 {
+				btObj["creationDate"] = snap.BTSnapshot.CreationDate
 			}
-			if len(s.BTSnapshot.Trackers) > 0 {
-				announce := make([][]string, len(s.BTSnapshot.Trackers))
-				for i, tr := range s.BTSnapshot.Trackers {
+			if len(snap.BTSnapshot.Trackers) > 0 {
+				announce := make([][]string, len(snap.BTSnapshot.Trackers))
+				for i, tr := range snap.BTSnapshot.Trackers {
 					announce[i] = []string{tr.URL}
 				}
 				btObj["announceList"] = announce
 			}
 			m["bittorrent"] = btObj
 		} else {
-			m["numSeeders"] = strconv.Itoa(s.Progress.NumSeeders)
-			m["seeder"] = strconv.FormatBool(s.Progress.Seeder)
-			if s.Progress.Bitfield != "" {
-				m["bitfield"] = s.Progress.Bitfield
+			m["numSeeders"] = strconv.Itoa(snap.Progress.NumSeeders)
+			m["seeder"] = strconv.FormatBool(snap.Progress.Seeder)
+			if snap.Progress.Bitfield != "" {
+				m["bitfield"] = snap.Progress.Bitfield
 			}
-			if s.Progress.NumPieces > 0 {
-				m["numPieces"] = strconv.Itoa(s.Progress.NumPieces)
-				m["pieceLength"] = strconv.FormatInt(s.Progress.PieceLength, 10)
+			if snap.Progress.NumPieces > 0 {
+				m["numPieces"] = strconv.Itoa(snap.Progress.NumPieces)
+				m["pieceLength"] = strconv.FormatInt(snap.Progress.PieceLength, 10)
 			}
 		}
 	}
-	if s.FileMissing {
+	if snap.FileMissing {
 		m["fileMissing"] = true
 	}
-	if s.Err != nil {
-		m["errorCode"] = strconv.Itoa(compat.ExitCode(s.Err))
-		m["errorMessage"] = s.Err.Error()
+	if snap.Err != nil {
+		m["errorCode"] = strconv.Itoa(compat.ExitCode(snap.Err))
+		m["errorMessage"] = snap.Err.Error()
 	}
 	return m
 }

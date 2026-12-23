@@ -102,12 +102,21 @@ export function WaitingPage() {
               onResume={(gid) => unpause.mutate(gid)}
               onRemove={() => {
                 const f = task.files?.[0];
+                const isTorrent = Boolean(
+                  task.isTorrent ||
+                    task.infoHash ||
+                    task.bittorrent ||
+                    f?.uris?.[0]?.uri?.startsWith("magnet:"),
+                );
                 uiActions.openDeleteModal({
                   gid: task.gid,
-                  filename: extractFilename(f?.path || f?.uris?.[0]?.uri, task.gid),
+                  filename:
+                    task.bittorrent?.info?.name ||
+                    extractFilename(f?.path || f?.uris?.[0]?.uri, task.gid),
                   status: task.status,
                   path: f?.path,
                   fileMissing: task.fileMissing,
+                  isTorrent,
                 });
               }}
             />

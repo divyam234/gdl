@@ -59,6 +59,7 @@ type taskDetailResponse struct {
 	MaxConnPerServer int               `json:"maxConnPerServer"`
 	MinSplitSize     int64             `json:"minSplitSize"`
 	RateLimit        int64             `json:"rateLimit"`
+	UploadLimit      int64             `json:"uploadLimit,omitempty"`
 	LowestSpeedLimit int64             `json:"lowestSpeedLimit"`
 	UserAgent        string            `json:"userAgent,omitempty"`
 	Referer          string            `json:"referer,omitempty"`
@@ -144,10 +145,7 @@ func (s *Server) methodTellTaskDetail(params []json.RawMessage) (*taskDetailResp
 		return nil, fmt.Errorf("GID %s not found", gid)
 	}
 
-	outPath := snap.Progress.Filename
-	if snap.Result != nil && snap.Result.OutPath != "" {
-		outPath = snap.Result.OutPath
-	}
+	outPath := s.mgr.ResolveOutPath(snap)
 	total := snap.Progress.TotalBytes
 	completed := snap.Progress.CompletedBytes
 	if snap.Result != nil {
@@ -213,6 +211,7 @@ func (s *Server) methodTellTaskDetail(params []json.RawMessage) (*taskDetailResp
 		MaxConnPerServer: maxConn,
 		MinSplitSize:     snap.MinSplitSize,
 		RateLimit:        snap.RateLimit,
+		UploadLimit:      snap.UploadLimit,
 		LowestSpeedLimit: snap.LowestSpeedLimit,
 		UserAgent:        snap.UserAgent,
 		Referer:          snap.Referer,
@@ -275,6 +274,15 @@ func buildSegmentBlocks(outPath string, total, completed int64, split int, statu
 		count = 32
 	}
 	blocks := make([]segmentBlock, count)
+	var cf *state.ControlFile
+	if status != gdl.StatusComplete && outPath != "" {
+		if loaded, _, err := state.LoadFor(outPath); err == nil && loaded != nil && len(loaded.Completed) > 0 {
+			cf = loaded
+			if total <= 0 && loaded.TotalSize > 0 {
+				total = loaded.TotalSize
+			}
+		}
+	}
 	if total <= 0 {
 		for i := 0; i < count; i++ {
 			st := "pending"
@@ -286,13 +294,6 @@ func buildSegmentBlocks(outPath string, total, completed int64, split int, statu
 			blocks[i] = segmentBlock{Index: i, Status: st}
 		}
 		return blocks
-	}
-
-	var cf *state.ControlFile
-	if status != gdl.StatusComplete && outPath != "" {
-		if loaded, _, err := state.LoadFor(outPath); err == nil && loaded != nil && len(loaded.Completed) > 0 {
-			cf = loaded
-		}
 	}
 
 	blockSize := (total + int64(count) - 1) / int64(count)

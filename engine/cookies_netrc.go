@@ -22,6 +22,7 @@ func LoadCookiesFile(path string) (http.CookieJar, error) {
 	if path == "" {
 		return jar, nil
 	}
+	path = ExpandPath(path)
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -103,6 +104,8 @@ func LoadNetrc(path string) (*Netrc, error) {
 			return &Netrc{}, nil
 		}
 		path = filepath.Join(home, ".netrc")
+	} else {
+		path = ExpandPath(path)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -188,6 +191,7 @@ func SaveCookiesFile(path string, jar http.CookieJar, urls []string) error {
 	if path == "" || jar == nil {
 		return nil
 	}
+	path = ExpandPath(path)
 	var sb strings.Builder
 	sb.WriteString("# Netscape HTTP Cookie File\n")
 	seen := make(map[string]bool)

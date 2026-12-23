@@ -36,6 +36,7 @@ type FTPConfig struct {
 	Proxy         string
 	ProxyUser     string
 	ProxyPasswd   string
+	OnProgress    func(completed, total int64, speed float64)
 }
 
 // DownloadFTP downloads a file via RFC 959 FTP (passive mode) with resume (REST) support.
@@ -159,6 +160,13 @@ func DownloadFTP(ctx context.Context, cfg FTPConfig) (int64, error) {
 	if remotePath == "" {
 		remotePath = "/"
 	}
+	var totalSize int64
+	if code, msg, serr := ftpCmd(tp, "SIZE "+remotePath); serr == nil && code == 213 {
+		if n, perr := strconv.ParseInt(strings.TrimSpace(msg), 10, 64); perr == nil && n >= 0 {
+			totalSize = n
+		}
+	}
+
 	code, msg, err := ftpCmd(tp, "RETR "+remotePath)
 	if err != nil || (code != 150 && code != 125) {
 		return 0, fmt.Errorf("ftp RETR %s failed (%d %s): %w", remotePath, code, msg, err)
@@ -186,6 +194,9 @@ func DownloadFTP(ctx context.Context, cfg FTPConfig) (int64, error) {
 	buf := make([]byte, 256<<10)
 	pos := offset
 	var written int64
+	startTime := time.Now()
+	lastTick := startTime
+	var lastBytes int64
 	reader := bufio.NewReaderSize(dataConn, 256<<10)
 	for {
 		if ctx.Err() != nil {
@@ -208,6 +219,15 @@ func DownloadFTP(ctx context.Context, cfg FTPConfig) (int64, error) {
 			}
 			pos += int64(n)
 			written += int64(n)
+			if cfg.OnProgress != nil {
+				if now := time.Now(); now.Sub(lastTick) >= 250*time.Millisecond {
+					dt := now.Sub(lastTick).Seconds()
+					speed := float64(written-lastBytes) / max(dt, 1e-6)
+					cfg.OnProgress(pos, totalSize, speed)
+					lastTick = now
+					lastBytes = written
+				}
+			}
 		}
 		if rerr != nil {
 			if rerr == io.EOF {
@@ -215,6 +235,15 @@ func DownloadFTP(ctx context.Context, cfg FTPConfig) (int64, error) {
 			}
 			return written, rerr
 		}
+	}
+	if cfg.OnProgress != nil {
+		dur := time.Since(startTime).Seconds()
+		speed := float64(written) / max(dur, 1e-6)
+		finalTotal := totalSize
+		if finalTotal <= 0 {
+			finalTotal = pos
+		}
+		cfg.OnProgress(pos, finalTotal, speed)
 	}
 
 	_ = dataConn.Close()

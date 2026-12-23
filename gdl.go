@@ -262,9 +262,9 @@ func (c *Client) doRemoteMetalink(ctx context.Context, req Request) (*Result, er
 		return nil, fmt.Errorf("gdl: fetch metalink %s: HTTP %d", rawURI, resp.StatusCode)
 	}
 	if strings.ToLower(cfg.FollowMetalink) != "mem" {
-		dir := coalesceStr(req.Dir, cfg.Dir)
-		base := filepath.Base(rawURI)
-		if base == "" || base == "." || base == "/" {
+		dir := engine.ExpandPath(coalesceStr(req.Dir, cfg.Dir))
+		base := engine.FilenameFromURL(rawURI)
+		if base == "" || base == "index.html" {
 			base = "download.metalink"
 		}
 		_ = os.MkdirAll(dir, 0o755)
@@ -326,7 +326,8 @@ func (c *Client) doBitTorrent(ctx context.Context, req Request) (*Result, error)
 	excludeTrackers = append(excludeTrackers, req.BTExcludeTracker...)
 
 	btCfg := bt.Config{
-		Dir:                      coalesceStr(req.Dir, cfg.Dir),
+		Dir:                      engine.ExpandPath(coalesceStr(req.Dir, cfg.Dir)),
+		Out:                      engine.ExpandPath(req.Out),
 		AllocMode:                coalesceStr(req.FileAllocation, cfg.FileAllocation),
 		SelectFile:               req.SelectFile,
 		IndexOut:                 req.IndexOut,
@@ -341,6 +342,7 @@ func (c *Client) doBitTorrent(ctx context.Context, req Request) (*Result, error)
 		Sequential:               coalesceBool(req.BTSequential, cfg.BTSequential),
 		MaxDownloadSpeed:         maxDownload,
 		MaxUploadSpeed:           maxUpload,
+		InitialUploaded:          req.InitialUploaded,
 		HTTPClient:               c.http1Client,
 		ExtraTrackers:            extraTrackers,
 		ExcludeTrackers:          excludeTrackers,
@@ -374,6 +376,7 @@ func (c *Client) doBitTorrent(ctx context.Context, req Request) (*Result, error)
 		PeerAgent:                cfg.PeerAgent,
 		HashCheckOnly:            coalesceBool(req.HashCheckOnly, cfg.HashCheckOnly),
 		PauseMetadata:            coalesceBool(req.PauseMetadata, cfg.PauseMetadata),
+		OnMetadata:               req.OnBTMetadata,
 	}
 	if req.OnBTComplete != nil {
 		btCfg.OnDownloadComplete = func(r *bt.Result) {
@@ -398,9 +401,9 @@ func (c *Client) doBitTorrent(ctx context.Context, req Request) (*Result, error)
 			if snap.DownloadSpeed > 0 && snap.Total > snap.Completed {
 				eta = time.Duration(float64(snap.Total-snap.Completed)/float64(snap.DownloadSpeed)) * time.Second
 			}
-			fname := snap.PrimaryPath
-			if fname == "" {
-				fname = snap.Name
+			fname := snap.Name
+			if snap.MetadataReady && snap.PrimaryPath != "" {
+				fname = snap.PrimaryPath
 			}
 			req.OnProgress(Progress{
 				CompletedBytes: snap.Completed,
@@ -578,36 +581,65 @@ func (c *Client) doHTTP(ctx context.Context, req Request) (*Result, error) {
 }
 
 func (c *Client) doFTP(ctx context.Context, req Request) (*Result, error) {
+	c.mu.RLock()
+	cfg := c.cfg
+	c.mu.RUnlock()
+
 	start := time.Now()
-	dir := coalesceStr(req.Dir, c.cfg.Dir)
-	out := req.Out
+	dir := engine.ExpandPath(coalesceStr(req.Dir, cfg.Dir))
+	out := engine.ExpandPath(req.Out)
 	if out == "" {
-		out = filepath.Base(req.URIs[0])
+		out = engine.FilenameFromURL(req.URIs[0])
 	}
-	outPath := out
-	if !filepath.IsAbs(outPath) {
-		outPath = filepath.Join(dir, outPath)
+	outPath := engine.ResolveOutputPath(dir, out)
+	cont := coalesceBool(req.Continue, cfg.Continue)
+	if !cont {
+		var collErr error
+		outPath, collErr = engine.ResolveCollisions(outPath, coalesceBool(req.AllowOverwrite, cfg.AllowOverwrite), coalesceBool(req.AutoFileRename, cfg.AutoFileRename))
+		if collErr != nil {
+			return nil, collErr
+		}
 	}
 	var jobLim *ratelimit.Limiter
 	if req.RateLimit > 0 {
 		jobLim = ratelimit.New(req.RateLimit)
 	}
+	var onProg func(completed, total int64, speed float64)
+	if req.OnProgress != nil {
+		base := filepath.Base(outPath)
+		onProg = func(completed, total int64, speed float64) {
+			var eta time.Duration
+			if speed > 0 && total > completed {
+				eta = time.Duration(float64(total-completed)/speed) * time.Second
+			}
+			req.OnProgress(Progress{
+				CompletedBytes: completed,
+				TotalBytes:     total,
+				Speed:          speed,
+				ActiveConns:    1,
+				Elapsed:        time.Since(start),
+				ETA:            eta,
+				Filename:       base,
+			})
+		}
+	}
 	n, err := protocol.DownloadFTP(ctx, protocol.FTPConfig{
 		URI:           req.URIs[0],
 		OutPath:       outPath,
-		User:          coalesceStr(req.FTPUser, c.cfg.FTPUser),
-		Password:      coalesceStr(req.FTPPasswd, c.cfg.FTPPasswd),
-		Timeout:       coalesceDur(req.Timeout, c.cfg.Timeout),
-		Continue:      coalesceBool(req.Continue, c.cfg.Continue),
+		User:          coalesceStr(req.FTPUser, cfg.FTPUser),
+		Password:      coalesceStr(req.FTPPasswd, cfg.FTPPasswd),
+		Timeout:       coalesceDur(req.Timeout, cfg.Timeout),
+		Continue:      cont,
 		Checksum:      req.Checksum,
-		Passive:       &c.cfg.FTPPasv,
-		Type:          c.cfg.FTPType,
-		ReuseConn:     c.cfg.FTPReuseConnection,
-		Proxy:         c.cfg.FTPProxy,
-		ProxyUser:     c.cfg.FTPProxyUser,
-		ProxyPasswd:   c.cfg.FTPProxyPasswd,
+		Passive:       &cfg.FTPPasv,
+		Type:          cfg.FTPType,
+		ReuseConn:     cfg.FTPReuseConnection,
+		Proxy:         cfg.FTPProxy,
+		ProxyUser:     cfg.FTPProxyUser,
+		ProxyPasswd:   cfg.FTPProxyPasswd,
 		GlobalLimiter: c.globalLimiter,
 		JobLimiter:    jobLim,
+		OnProgress:    onProg,
 	})
 	if err != nil {
 		return nil, err
@@ -623,32 +655,61 @@ func (c *Client) doFTP(ctx context.Context, req Request) (*Result, error) {
 }
 
 func (c *Client) doSFTP(ctx context.Context, req Request) (*Result, error) {
+	c.mu.RLock()
+	cfg := c.cfg
+	c.mu.RUnlock()
+
 	start := time.Now()
-	dir := coalesceStr(req.Dir, c.cfg.Dir)
-	out := req.Out
+	dir := engine.ExpandPath(coalesceStr(req.Dir, cfg.Dir))
+	out := engine.ExpandPath(req.Out)
 	if out == "" {
-		out = filepath.Base(req.URIs[0])
+		out = engine.FilenameFromURL(req.URIs[0])
 	}
-	outPath := out
-	if !filepath.IsAbs(outPath) {
-		outPath = filepath.Join(dir, outPath)
+	outPath := engine.ResolveOutputPath(dir, out)
+	cont := coalesceBool(req.Continue, cfg.Continue)
+	if !cont {
+		var collErr error
+		outPath, collErr = engine.ResolveCollisions(outPath, coalesceBool(req.AllowOverwrite, cfg.AllowOverwrite), coalesceBool(req.AutoFileRename, cfg.AutoFileRename))
+		if collErr != nil {
+			return nil, collErr
+		}
 	}
 	var jobLim *ratelimit.Limiter
 	if req.RateLimit > 0 {
 		jobLim = ratelimit.New(req.RateLimit)
 	}
+	var onProg func(completed, total int64, speed float64)
+	if req.OnProgress != nil {
+		base := filepath.Base(outPath)
+		onProg = func(completed, total int64, speed float64) {
+			var eta time.Duration
+			if speed > 0 && total > completed {
+				eta = time.Duration(float64(total-completed)/speed) * time.Second
+			}
+			req.OnProgress(Progress{
+				CompletedBytes: completed,
+				TotalBytes:     total,
+				Speed:          speed,
+				ActiveConns:    1,
+				Elapsed:        time.Since(start),
+				ETA:            eta,
+				Filename:       base,
+			})
+		}
+	}
 	n, err := protocol.DownloadSFTP(ctx, protocol.SFTPConfig{
 		URI:           req.URIs[0],
 		OutPath:       outPath,
-		User:          coalesceStr(req.HTTPUser, c.cfg.HTTPUser),
-		Password:      coalesceStr(req.HTTPPasswd, c.cfg.HTTPPasswd),
-		PrivateKey:    c.cfg.ClientKeyPath,
-		HostKeyMD:     c.cfg.SSHHostKeyMD,
-		Timeout:       coalesceDur(req.Timeout, c.cfg.Timeout),
-		Continue:      coalesceBool(req.Continue, c.cfg.Continue),
+		User:          coalesceStr(req.HTTPUser, cfg.HTTPUser),
+		Password:      coalesceStr(req.HTTPPasswd, cfg.HTTPPasswd),
+		PrivateKey:    engine.ExpandPath(cfg.ClientKeyPath),
+		HostKeyMD:     cfg.SSHHostKeyMD,
+		Timeout:       coalesceDur(req.Timeout, cfg.Timeout),
+		Continue:      cont,
 		Checksum:      req.Checksum,
 		GlobalLimiter: c.globalLimiter,
 		JobLimiter:    jobLim,
+		OnProgress:    onProg,
 	})
 	if err != nil {
 		return nil, err

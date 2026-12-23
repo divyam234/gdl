@@ -66,30 +66,35 @@ type FileProgress struct {
 
 // Storage manages multi-file disk I/O, piece verification, selective downloads, and fast-resume state.
 type Storage struct {
-	meta      *Metainfo
-	baseDir   string
-	allocMode string
+	meta       *Metainfo
+	baseDir    string
+	outName    string
+	allocMode  string
 	resumePath string
 
-	mu            sync.RWMutex
-	files         []*os.File
-	filePaths     []string
-	selected      []bool // per file
-	have          []bool // per piece
-	wantPiece     []bool // per piece (overlaps any selected file)
+	mu              sync.RWMutex
+	files           []*os.File
+	filePaths       []string
+	primaryPath     string
+	selected        []bool // per file
+	have            []bool // per piece
+	wantPiece       []bool // per piece (overlaps any selected file)
 	haveCount       int
 	haveWantedCount int
-	wantCount     int
-	completedBytes int64
-	selectedBytes  int64
-	fileCompleted []int64 // per file completed bytes (approximate from completed pieces)
-	closed        bool
-	maxOpenFiles  int
-	openOrder     []int // FIFO/LRU order of open file indices when maxOpenFiles > 0
+	wantCount       int
+	completedBytes  int64
+	selectedBytes   int64
+	fileCompleted   []int64 // per file completed bytes (approximate from completed pieces)
+	resumeUploaded  int64
+	resumeRemoved   bool
+	closed          bool
+	maxOpenFiles    int
+	openOrder       []int // FIFO/LRU order of open file indices when maxOpenFiles > 0
 }
 
 // StorageOptions configures multi-file BitTorrent storage behavior.
 type StorageOptions struct {
+	Out            string         // optional -o override (file path for single-file, root dir for multi-file)
 	AllocMode      string
 	SelectFile     string
 	IndexOut       map[int]string // 1-based file index -> custom output path
@@ -97,6 +102,64 @@ type StorageOptions struct {
 	SeedUnverified bool           // true = mark all pieces have if files exist with expected sizes (no hashing)
 	MaxOpenFiles   int            // > 0 caps simultaneously open file descriptors
 	HashCheckOnly  bool           // true = verify existing files only without creating/allocating missing files
+}
+
+// ResumePath returns the fast-resume sidecar path for a torrent in baseDir.
+func ResumePath(baseDir, infoHashHex string) string {
+	baseDir = engine.ExpandPath(baseDir)
+	if baseDir == "" {
+		baseDir = "."
+	}
+	return filepath.Join(baseDir, "."+infoHashHex+".gdl.bt")
+}
+
+// ResolveStoragePaths computes per-file disk paths and the primary root path for meta.
+func ResolveStoragePaths(meta *Metainfo, baseDir, outName string, indexOut map[int]string) (filePaths []string, primaryPath string) {
+	baseDir = engine.ExpandPath(baseDir)
+	if baseDir == "" {
+		baseDir = "."
+	}
+	outName = engine.ExpandPath(strings.TrimSpace(outName))
+	filePaths = make([]string, len(meta.Files))
+
+	var multiRoot string
+	if meta.IsMultiFile && outName != "" {
+		if filepath.IsAbs(outName) {
+			multiRoot = outName
+		} else {
+			multiRoot = filepath.Join(baseDir, outName)
+		}
+	}
+
+	for i, fs := range meta.Files {
+		if custom, ok := indexOut[i+1]; ok && strings.TrimSpace(custom) != "" {
+			custom = engine.ExpandPath(strings.TrimSpace(custom))
+			if filepath.IsAbs(custom) {
+				filePaths[i] = custom
+			} else {
+				filePaths[i] = filepath.Join(baseDir, custom)
+			}
+		} else if !meta.IsMultiFile && i == 0 && outName != "" {
+			if filepath.IsAbs(outName) {
+				filePaths[i] = outName
+			} else {
+				filePaths[i] = filepath.Join(baseDir, outName)
+			}
+		} else if meta.IsMultiFile && multiRoot != "" && len(fs.Path) > 0 {
+			filePaths[i] = filepath.Join(append([]string{multiRoot}, fs.Path[1:]...)...)
+		} else {
+			filePaths[i] = filepath.Join(append([]string{baseDir}, fs.Path...)...)
+		}
+	}
+
+	if !meta.IsMultiFile && len(filePaths) > 0 {
+		primaryPath = filePaths[0]
+	} else if multiRoot != "" {
+		primaryPath = multiRoot
+	} else {
+		primaryPath = filepath.Join(baseDir, meta.Name)
+	}
+	return filePaths, primaryPath
 }
 
 // OpenStorage initializes multi-file storage for meta under baseDir.
@@ -109,6 +172,7 @@ func OpenStorage(meta *Metainfo, baseDir string, allocMode string, selectFileSpe
 
 // OpenStorageWithOptions initializes multi-file storage with full aria2c-compatible options.
 func OpenStorageWithOptions(meta *Metainfo, baseDir string, opts StorageOptions) (*Storage, error) {
+	baseDir = engine.ExpandPath(baseDir)
 	if baseDir == "" {
 		baseDir = "."
 	}
@@ -120,34 +184,27 @@ func OpenStorageWithOptions(meta *Metainfo, baseDir string, opts StorageOptions)
 		return nil, err
 	}
 
+	filePaths, primaryPath := ResolveStoragePaths(meta, baseDir, opts.Out, opts.IndexOut)
 	s := &Storage{
 		meta:          meta,
 		baseDir:       baseDir,
+		outName:       engine.ExpandPath(strings.TrimSpace(opts.Out)),
 		allocMode:     opts.AllocMode,
-		resumePath:    filepath.Join(baseDir, "."+meta.InfoHash.Hex()+".gdl.bt"),
+		resumePath:    ResumePath(baseDir, meta.InfoHash.Hex()),
 		files:         make([]*os.File, len(meta.Files)),
-		filePaths:     make([]string, len(meta.Files)),
+		filePaths:     filePaths,
+		primaryPath:   primaryPath,
 		selected:      sel,
 		have:          make([]bool, meta.NumPieces()),
 		wantPiece:     make([]bool, meta.NumPieces()),
 		fileCompleted: make([]int64, len(meta.Files)),
 		maxOpenFiles:  opts.MaxOpenFiles,
-	}
-
-	for i, fs := range meta.Files {
-		if custom, ok := opts.IndexOut[i+1]; ok && strings.TrimSpace(custom) != "" {
-			if filepath.IsAbs(custom) {
-				s.filePaths[i] = custom
-			} else {
-				s.filePaths[i] = filepath.Join(baseDir, custom)
-			}
-		} else {
-			s.filePaths[i] = filepath.Join(append([]string{baseDir}, fs.Path...)...)
-		}
+		resumeRemoved: opts.HashCheckOnly,
 	}
 	s.recomputeWantPiecesLocked()
 
 	skipHashCheck := opts.SeedUnverified || (opts.HashCheckSeed != nil && !*opts.HashCheckSeed)
+	explicitSelect := strings.TrimSpace(opts.SelectFile) != ""
 	if opts.SeedUnverified {
 		allExist := len(s.filePaths) > 0
 		for i, p := range s.filePaths {
@@ -162,7 +219,7 @@ func OpenStorageWithOptions(meta *Metainfo, baseDir string, opts StorageOptions)
 				s.have[p] = true
 			}
 		}
-	} else if !s.loadResumeLocked() {
+	} else if !s.loadResumeLocked(explicitSelect) {
 		// Check if any target files already exist on disk (e.g. seeding or resuming without .gdl.bt).
 		anyExisting := false
 		for i, p := range s.filePaths {
@@ -213,7 +270,9 @@ func (s *Storage) Close() error {
 		return nil
 	}
 	s.closed = true
-	_ = s.saveResumeLocked(0)
+	if !s.resumeRemoved {
+		_ = s.saveResumeLocked(s.resumeUploaded)
+	}
 	var firstErr error
 	for i, f := range s.files {
 		if f != nil {
@@ -226,12 +285,16 @@ func (s *Storage) Close() error {
 	return firstErr
 }
 
+// UploadedBytes returns the uploaded byte counter restored from or last saved to the resume file.
+func (s *Storage) UploadedBytes() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.resumeUploaded
+}
+
 // PrimaryPath returns the root file path (single-file) or root directory path (multi-file).
 func (s *Storage) PrimaryPath() string {
-	if !s.meta.IsMultiFile && len(s.filePaths) > 0 {
-		return s.filePaths[0]
-	}
-	return filepath.Join(s.baseDir, s.meta.Name)
+	return s.primaryPath
 }
 
 func (s *Storage) ensureFileOpenLocked(idx int) (*os.File, error) {
@@ -727,14 +790,16 @@ func (s *Storage) SetSelectedFiles(spec string) error {
 		return err
 	}
 	s.recomputeStatsLocked()
-	_ = s.saveResumeLocked(0)
+	_ = s.saveResumeLocked(s.resumeUploaded)
 	return nil
 }
 
 // SaveResume persists the fast-resume bitfield and upload counter to disk.
 func (s *Storage) SaveResume(uploaded int64) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.resumeUploaded = uploaded
+	s.resumeRemoved = false
 	return s.saveResumeLocked(uploaded)
 }
 
@@ -771,61 +836,285 @@ func (s *Storage) saveResumeLocked(uploaded int64) error {
 	return os.Rename(tmp, s.resumePath)
 }
 
-func (s *Storage) loadResumeLocked() bool {
-	data, err := os.ReadFile(s.resumePath)
-	if err != nil || len(data) < 44 {
-		return false
-	}
-	if string(data[0:8]) != resumeMagic {
-		return false
-	}
-	var ih InfoHash
-	copy(ih[:], data[8:28])
-	if ih != s.meta.InfoHash {
-		return false
-	}
-	numPieces := int(binary.BigEndian.Uint32(data[36:40]))
-	if numPieces != len(s.have) {
-		return false
-	}
-	bfLen := (numPieces + 7) / 8
-	if len(data) < 40+bfLen+4 {
-		return false
-	}
-	for i := 0; i < numPieces; i++ {
-		if data[40+i/8]&(1<<(7-uint(i%8))) != 0 {
-			s.have[i] = true
+func statFileSizes(paths []string) []int64 {
+	sizes := make([]int64, len(paths))
+	for i, p := range paths {
+		st, err := os.Stat(p)
+		if err != nil || st.IsDir() {
+			sizes[i] = -1
+			continue
 		}
+		sizes[i] = st.Size()
 	}
-	// Verify at least one selected file still exists on disk if we claim to have pieces.
-	hasAny := false
-	for _, h := range s.have {
-		if h {
-			hasAny = true
-			break
+	return sizes
+}
+
+func validatePiecesAgainstSizes(meta *Metainfo, selected []bool, have []bool, fileSizes []int64) (hadAny, anyRemain, missingSelectedFile bool) {
+	pieceLen := meta.PieceLength
+	for p, h := range have {
+		if !h {
+			continue
 		}
-	}
-	if hasAny {
-		foundFile := false
-		for _, p := range s.filePaths {
-			if _, err := os.Stat(p); err == nil {
-				foundFile = true
+		hadAny = true
+		pStart := int64(p) * pieceLen
+		pEnd := pStart + meta.PieceSize(p)
+		valid := true
+		for fi, fs := range meta.Files {
+			fStart := fs.Offset
+			fEnd := fStart + fs.Length
+			if fEnd <= pStart {
+				continue
+			}
+			if fStart >= pEnd {
+				break
+			}
+			if !selected[fi] || fs.Length == 0 {
+				continue
+			}
+			ovEnd := min(pEnd, fEnd)
+			reqSize := ovEnd - fStart
+			if fileSizes[fi] < reqSize {
+				valid = false
+				if fileSizes[fi] < 0 {
+					missingSelectedFile = true
+				}
 				break
 			}
 		}
-		if !foundFile {
-			for i := range s.have {
-				s.have[i] = false
-			}
-			return false
+		if valid {
+			anyRemain = true
+		} else {
+			have[p] = false
 		}
+	}
+	return hadAny, anyRemain, missingSelectedFile
+}
+
+func parseResumeBytes(data []byte, meta *Metainfo) (uploaded int64, have []bool, selected []bool, ok bool) {
+	if len(data) < 44 || string(data[0:8]) != resumeMagic {
+		return 0, nil, nil, false
+	}
+	var ih InfoHash
+	copy(ih[:], data[8:28])
+	if ih != meta.InfoHash {
+		return 0, nil, nil, false
+	}
+	uploaded = int64(binary.BigEndian.Uint64(data[28:36]))
+	numPieces := int(binary.BigEndian.Uint32(data[36:40]))
+	if numPieces != meta.NumPieces() {
+		return 0, nil, nil, false
+	}
+	bfLen := (numPieces + 7) / 8
+	if len(data) < 40+bfLen+4 {
+		return 0, nil, nil, false
+	}
+	have = make([]bool, numPieces)
+	for i := 0; i < numPieces; i++ {
+		if data[40+i/8]&(1<<(7-uint(i%8))) != 0 {
+			have[i] = true
+		}
+	}
+	off := 40 + bfLen
+	selCount := int(binary.BigEndian.Uint32(data[off : off+4]))
+	off += 4
+	selLen := (selCount + 7) / 8
+	if selCount == len(meta.Files) && len(data) >= off+selLen {
+		sel := make([]bool, selCount)
+		anySel := false
+		for i := 0; i < selCount; i++ {
+			if data[off+i/8]&(1<<(7-uint(i%8))) != 0 {
+				sel[i] = true
+				anySel = true
+			}
+		}
+		if anySel {
+			selected = sel
+		}
+	}
+	return uploaded, have, selected, true
+}
+
+func (s *Storage) loadResumeLocked(explicitSelect bool) bool {
+	data, err := os.ReadFile(s.resumePath)
+	if err != nil {
+		return false
+	}
+	uploaded, have, sel, ok := parseResumeBytes(data, s.meta)
+	if !ok {
+		return false
+	}
+	s.resumeUploaded = uploaded
+	if !explicitSelect && len(sel) == len(s.selected) {
+		s.selected = sel
+		s.recomputeWantPiecesLocked()
+	}
+	copy(s.have, have)
+	fileSizes := statFileSizes(s.filePaths)
+	hadAny, anyRemain, _ := validatePiecesAgainstSizes(s.meta, s.selected, s.have, fileSizes)
+	if hadAny && !anyRemain {
+		return false
 	}
 	return true
 }
 
+// InspectOfflineSnapshot builds a read-only zero-hash Snapshot of meta's on-disk state
+// without opening, creating, or modifying any files. It returns filesMissing=true when
+// selected files referenced by the resume file or a completed torrent do not exist on disk.
+func InspectOfflineSnapshot(
+	meta *Metainfo,
+	baseDir, outName, selectFile string,
+	indexOut map[int]string,
+	fallbackUploaded int64,
+	isComplete bool,
+) (snap Snapshot, filesMissing bool) {
+	filePaths, primaryPath := ResolveStoragePaths(meta, baseDir, outName, indexOut)
+	selected, err := ParseSelectFile(selectFile, len(meta.Files))
+	if err != nil {
+		selected = make([]bool, len(meta.Files))
+		for i := range selected {
+			selected[i] = true
+		}
+	}
+	explicitSelect := strings.TrimSpace(selectFile) != ""
+	numPieces := meta.NumPieces()
+	have := make([]bool, numPieces)
+	var resumeUploaded int64
+	hasResume := false
+
+	if data, rerr := os.ReadFile(ResumePath(baseDir, meta.InfoHash.Hex())); rerr == nil {
+		if up, rHave, rSel, ok := parseResumeBytes(data, meta); ok {
+			hasResume = true
+			resumeUploaded = up
+			if !explicitSelect && len(rSel) == len(selected) {
+				selected = rSel
+			}
+			copy(have, rHave)
+		}
+	}
+
+	wantPiece := make([]bool, numPieces)
+	pieceLen := meta.PieceLength
+	for fi, fs := range meta.Files {
+		if !selected[fi] || fs.Length == 0 || pieceLen <= 0 {
+			continue
+		}
+		first := int(fs.Offset / pieceLen)
+		last := int((fs.Offset + fs.Length - 1) / pieceLen)
+		if last >= numPieces {
+			last = numPieces - 1
+		}
+		for p := first; p <= last; p++ {
+			wantPiece[p] = true
+		}
+	}
+
+	fileSizes := statFileSizes(filePaths)
+	if hasResume {
+		_, _, missing := validatePiecesAgainstSizes(meta, selected, have, fileSizes)
+		filesMissing = missing
+	} else if isComplete {
+		for fi, sel := range selected {
+			if sel && meta.Files[fi].Length > 0 && fileSizes[fi] < 0 {
+				filesMissing = true
+			}
+		}
+		for p, want := range wantPiece {
+			if want {
+				have[p] = true
+			}
+		}
+		_, _, missing := validatePiecesAgainstSizes(meta, selected, have, fileSizes)
+		if missing {
+			filesMissing = true
+		}
+	}
+
+	var completedBytes, selectedBytes int64
+	fileCompleted := make([]int64, len(meta.Files))
+	for i, sel := range selected {
+		if sel {
+			selectedBytes += meta.Files[i].Length
+		}
+	}
+	for p, h := range have {
+		if !h || !wantPiece[p] {
+			continue
+		}
+		pStart := int64(p) * pieceLen
+		pEnd := pStart + meta.PieceSize(p)
+		for fi, fs := range meta.Files {
+			fStart := fs.Offset
+			fEnd := fStart + fs.Length
+			if fEnd <= pStart {
+				continue
+			}
+			if fStart >= pEnd {
+				break
+			}
+			ovStart := max(pStart, fStart)
+			ovEnd := min(pEnd, fEnd)
+			if ovEnd > ovStart {
+				fileCompleted[fi] += ovEnd - ovStart
+				if selected[fi] {
+					completedBytes += ovEnd - ovStart
+				}
+			}
+		}
+	}
+
+	bfBytes := make([]byte, (numPieces+7)/8)
+	for i, h := range have {
+		if h {
+			bfBytes[i/8] |= 1 << (7 - uint(i%8))
+		}
+	}
+	files := make([]FileProgress, len(meta.Files))
+	for i, fs := range meta.Files {
+		comp := fileCompleted[i]
+		if comp > fs.Length {
+			comp = fs.Length
+		}
+		files[i] = FileProgress{
+			Index:           fs.Index,
+			Path:            filePaths[i],
+			Length:          fs.Length,
+			CompletedLength: comp,
+			Selected:        selected[i],
+		}
+	}
+	trURLs := meta.Trackers()
+	trackers := make([]TrackerStatus, len(trURLs))
+	for i, u := range trURLs {
+		trackers[i] = TrackerStatus{URL: u, Status: "idle"}
+	}
+	uploaded := max(fallbackUploaded, resumeUploaded)
+
+	return Snapshot{
+		InfoHash:      meta.InfoHash.Hex(),
+		Name:          meta.Name,
+		Comment:       meta.Comment,
+		CreationDate:  meta.CreationDate,
+		MetadataReady: true,
+		Completed:     completedBytes,
+		Total:         selectedBytes,
+		Uploaded:      uploaded,
+		Bitfield:      hex.EncodeToString(bfBytes),
+		NumPieces:     numPieces,
+		PieceLength:   meta.PieceLength,
+		Files:         files,
+		Trackers:      trackers,
+		PrimaryPath:   primaryPath,
+	}, filesMissing
+}
+
 // RemoveResume deletes the fast-resume file (called when download is completely done and not seeding).
 func (s *Storage) RemoveResume() {
-	_ = os.Remove(s.resumePath)
+	s.mu.Lock()
+	s.resumeRemoved = true
+	p := s.resumePath
+	s.mu.Unlock()
+	_ = os.Remove(p)
+	_ = os.Remove(p + ".tmp")
 }
 // RemoveUnselectedFiles deletes any unselected torrent files that exist on disk.
 func (s *Storage) RemoveUnselectedFiles() {

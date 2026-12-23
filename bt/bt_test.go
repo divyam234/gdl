@@ -206,16 +206,24 @@ func TestMagnetBEP9MetadataAndMultiFileSelective(t *testing.T) {
 	}
 
 	seedCtx, seedCancel := context.WithCancel(context.Background())
-	defer seedCancel()
 	seeder, err := NewSessionFromMetainfo(meta, Config{
 		Dir:        seedRoot,
 		SeedOnly:   true,
 		ListenPort: "0",
 	})
 	if err != nil {
+		seedCancel()
 		t.Fatalf("seeder: %v", err)
 	}
-	go seeder.Run(seedCtx)
+	seedDone := make(chan struct{})
+	go func() {
+		defer close(seedDone)
+		_, _ = seeder.Run(seedCtx)
+	}()
+	defer func() {
+		seedCancel()
+		<-seedDone
+	}()
 
 	var port uint16
 	for i := 0; i < 100; i++ {

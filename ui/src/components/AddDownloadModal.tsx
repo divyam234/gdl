@@ -47,7 +47,7 @@ type ComposerMode = "urls" | "mirrors" | "file";
 export function AddDownloadModal({ open }: AddDownloadModalProps) {
   const { data: globalOpts } = useGlobalOptions();
   const { data: categories = [] } = useCategories();
-  const { addUri, addMetalink, addTorrent, inspectTorrent, pause } = useDownloadMutations();
+  const { addUri, addMetalink, addTorrent, inspectTorrent } = useDownloadMutations();
 
   const [mode, setMode] = useState<ComposerMode>("urls");
   const [urisText, setUrisText] = useState("");
@@ -201,13 +201,10 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
 
     if (pendingTorrent) {
       try {
-        const gid = await addTorrent.mutateAsync({
+        await addTorrent.mutateAsync({
           base64: pendingTorrent.base64,
           options: opts,
         });
-        if (startPaused) {
-          await pause.mutateAsync(gid).catch(() => {});
-        }
         clearPendingTorrent();
         setOut("");
         setSelectFile("");
@@ -231,17 +228,11 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
 
     try {
       if (mode === "mirrors" || lines.length === 1) {
-        const gid = await addUri.mutateAsync({ uris: lines, options: opts });
-        if (startPaused) {
-          await pause.mutateAsync(gid).catch(() => {});
-        }
+        await addUri.mutateAsync({ uris: lines, options: opts });
       } else {
         for (const line of lines) {
           const mirrors = line.split(/\t+/).map((s) => s.trim()).filter(Boolean);
-          const gid = await addUri.mutateAsync({ uris: mirrors, options: opts });
-          if (startPaused) {
-            await pause.mutateAsync(gid).catch(() => {});
-          }
+          await addUri.mutateAsync({ uris: mirrors, options: opts });
         }
       }
       setUrisText("");

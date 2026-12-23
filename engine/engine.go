@@ -173,6 +173,10 @@ func Execute(ctx context.Context, cfg JobConfig) (*Result, error) {
 	if cfg.Dir == "" {
 		cfg.Dir = "."
 	}
+	cfg.Dir = ExpandPath(cfg.Dir)
+	cfg.Out = ExpandPath(cfg.Out)
+	cfg.ServerStatIf = ExpandPath(cfg.ServerStatIf)
+	cfg.ServerStatOf = ExpandPath(cfg.ServerStatOf)
 	if cfg.UserAgent == "" {
 		cfg.UserAgent = "gdl/1.0 (aria2-compat)"
 	}
@@ -206,9 +210,9 @@ func Execute(ctx context.Context, cfg JobConfig) (*Result, error) {
 	// Determine tentative output path to check for existing resume state / conditional-get.
 	tentativeName := cfg.Out
 	if tentativeName == "" {
-		tentativeName = filenameFromURL(cfg.URIs[0])
+		tentativeName = FilenameFromURL(cfg.URIs[0])
 	}
-	tentativePath := resolveOutputPath(cfg.Dir, tentativeName)
+	tentativePath := ResolveOutputPath(cfg.Dir, tentativeName)
 
 	// Check existing control file or partial file for --continue.
 	var priorCF *state.ControlFile
@@ -360,12 +364,18 @@ func Execute(ctx context.Context, cfg JobConfig) (*Result, error) {
 		if cd := filenameFromContentDisposition(resp.Header.Get("Content-Disposition"), cfg.ContentDispUTF8); cd != "" {
 			finalName = cd
 		} else {
-			finalName = filenameFromURL(resp.Request.URL.String())
+			finalName = FilenameFromURL(resp.Request.URL.String())
 		}
 	}
-	outPath := resolveOutputPath(cfg.Dir, finalName)
+	outPath := ResolveOutputPath(cfg.Dir, finalName)
 	if !cfg.Continue {
-		outPath = resolveCollisions(outPath, cfg.AllowOverwrite, cfg.AutoFileRename)
+		var collErr error
+		outPath, collErr = ResolveCollisions(outPath, cfg.AllowOverwrite, cfg.AutoFileRename)
+		if collErr != nil {
+			resp.Body.Close()
+			selector.Release(probeIdx)
+			return nil, collErr
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 		resp.Body.Close()
@@ -567,6 +577,9 @@ func Execute(ctx context.Context, cfg JobConfig) (*Result, error) {
 					LastModified: lastMod,
 					Completed:    []state.Range{{Start: 0, End: pos}},
 				})
+			} else if !acceptRanges {
+				// Avoid leaving a preallocated full-size file without a control file on abort.
+				_ = os.Truncate(outPath, pos)
 			}
 			return nil, copyErr
 		}
@@ -1336,6 +1349,15 @@ func parseTotalFromContentRange(cr string) int64 {
 	return n
 }
 
+func sanitizeBasename(raw string) string {
+	raw = strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	base := path.Base(raw)
+	if base == "" || base == "." || base == ".." || base == "/" {
+		return ""
+	}
+	return base
+}
+
 func filenameFromContentDisposition(cd string, defaultUTF8 bool) string {
 	if cd == "" {
 		return ""
@@ -1349,14 +1371,14 @@ func filenameFromContentDisposition(cd string, defaultUTF8 bool) string {
 					raw = strings.Trim(strings.TrimSpace(raw[:semi]), `"`)
 				}
 				if raw != "" {
-					return filepath.Base(raw)
+					return sanitizeBasename(raw)
 				}
 			}
 		}
 		return ""
 	}
 	if fn := params["filename"]; fn != "" {
-		return filepath.Base(fn)
+		return sanitizeBasename(fn)
 	}
 	return ""
 }
@@ -1418,6 +1440,30 @@ func saveServerStats(path string, selector *MirrorSelector) {
 	}
 }
 
+// ExpandPath expands a leading "~" or "~/" (or "~\") to the current user's home directory.
+func ExpandPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	if p == "~" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return home
+		}
+		return p
+	}
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
+// FilenameFromURL extracts a decoded basename from a URL, falling back to "index.html".
+func FilenameFromURL(raw string) string {
+	return filenameFromURL(raw)
+}
+
 func filenameFromURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -1430,36 +1476,44 @@ func filenameFromURL(raw string) string {
 	if unescaped, err := url.PathUnescape(base); err == nil && unescaped != "" {
 		base = unescaped
 	}
-	return base
+	if clean := sanitizeBasename(base); clean != "" {
+		return clean
+	}
+	return "index.html"
 }
 
-func resolveOutputPath(dir, out string) string {
+// ResolveOutputPath expands "~" on dir and out, returning out if absolute or joining dir and out.
+func ResolveOutputPath(dir, out string) string {
+	dir = ExpandPath(dir)
+	out = ExpandPath(out)
 	if filepath.IsAbs(out) {
 		return out
 	}
 	return filepath.Join(dir, out)
 }
 
-func resolveCollisions(outPath string, allowOverwrite, autoRename bool) string {
+// ResolveCollisions resolves an existing file collision according to allowOverwrite and autoRename.
+// When both allowOverwrite and autoRename are false and outPath already exists, it returns an error wrapping os.ErrExist.
+func ResolveCollisions(outPath string, allowOverwrite, autoRename bool) (string, error) {
 	if allowOverwrite {
-		return outPath
+		return outPath, nil
 	}
-	if _, err := os.Stat(outPath); os.IsNotExist(err) {
-		return outPath
+	if _, err := os.Stat(outPath); errors.Is(err, os.ErrNotExist) {
+		return outPath, nil
 	}
 	if !autoRename {
-		return outPath
+		return "", fmt.Errorf("file already exists: %s: %w", outPath, os.ErrExist)
 	}
 	// aria2c convention: file.ext -> file.1.ext, file.2.ext (or file.1 if no ext).
 	ext := filepath.Ext(outPath)
 	stem := strings.TrimSuffix(outPath, ext)
 	for i := 1; i < 10000; i++ {
 		cand := fmt.Sprintf("%s.%d%s", stem, i, ext)
-		if _, err := os.Stat(cand); os.IsNotExist(err) {
-			return cand
+		if _, err := os.Stat(cand); errors.Is(err, os.ErrNotExist) {
+			return cand, nil
 		}
 	}
-	return outPath
+	return "", fmt.Errorf("file already exists: %s: %w", outPath, os.ErrExist)
 }
 
 func applyRemoteTime(outPath string, remoteTime bool, lastMod string) {

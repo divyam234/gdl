@@ -15,6 +15,7 @@ import (
 
 	"github.com/divyam234/gdl"
 	"github.com/divyam234/gdl/checksum"
+	"github.com/divyam234/gdl/engine"
 	"github.com/divyam234/gdl/protocol"
 )
 
@@ -354,11 +355,11 @@ func (p *ParsedCLI) loadConfFile(path string) error {
 func (p *ParsedCLI) applyOption(name, val string, cliOut *string, cliChecksum *checksum.Spec, cliDryRun *bool, cliRateLimit *int64, cliGID *string, cliPaused *bool, cliSelectFile *string, cliUploadLimit *int64, cliIndexOut map[int]string) error {
 	switch name {
 	case "dir":
-		p.Config.Dir = val
+		p.Config.Dir = engine.ExpandPath(val)
 	case "out":
-		*cliOut = val
+		*cliOut = engine.ExpandPath(val)
 	case "input-file":
-		p.InputFile = val
+		p.InputFile = engine.ExpandPath(val)
 	case "metalink-file":
 		p.MetalinkFile = val
 	case "torrent-file":
@@ -516,7 +517,7 @@ func (p *ParsedCLI) applyOption(name, val string, cliOut *string, cliChecksum *c
 	case "index-out":
 		if eq := strings.IndexByte(val, '='); eq > 0 {
 			if idx, err := strconv.Atoi(strings.TrimSpace(val[:eq])); err == nil && idx > 0 {
-				cliIndexOut[idx] = strings.TrimSpace(val[eq+1:])
+				cliIndexOut[idx] = engine.ExpandPath(strings.TrimSpace(val[eq+1:]))
 			}
 		}
 	case "on-bt-download-complete":
@@ -779,13 +780,13 @@ func (p *ParsedCLI) applyOption(name, val string, cliOut *string, cliChecksum *c
 	case "ftp-passwd":
 		p.Config.FTPPasswd = val
 	case "load-cookies":
-		p.Config.LoadCookiesPath = val
+		p.Config.LoadCookiesPath = engine.ExpandPath(val)
 	case "save-cookies":
-		p.Config.SaveCookiesPath = val
+		p.Config.SaveCookiesPath = engine.ExpandPath(val)
 	case "no-netrc":
 		p.Config.NoNetrc = parseBool(val)
 	case "netrc-path":
-		p.Config.NetrcPath = val
+		p.Config.NetrcPath = engine.ExpandPath(val)
 	case "all-proxy":
 		p.Config.AllProxy = val
 	case "all-proxy-user":
@@ -882,7 +883,7 @@ func (p *ParsedCLI) applyOption(name, val string, cliOut *string, cliChecksum *c
 	case "log-level":
 		p.LogLevel = strings.ToLower(val)
 	case "save-session":
-		p.SaveSession = val
+		p.SaveSession = engine.ExpandPath(val)
 	case "save-session-interval":
 		n, _ := strconv.Atoi(val)
 		p.SaveSessionInterval = time.Duration(n) * time.Second
@@ -1014,9 +1015,9 @@ func ParseInputFile(path string, parameterized bool) ([]gdl.Request, error) {
 func applyRequestOption(req *gdl.Request, k, v string) {
 	switch k {
 	case "dir":
-		req.Dir = v
+		req.Dir = engine.ExpandPath(v)
 	case "out":
-		req.Out = v
+		req.Out = engine.ExpandPath(v)
 	case "split":
 		req.Split, _ = strconv.Atoi(v)
 	case "max-connection-per-server":
@@ -1087,7 +1088,7 @@ func applyRequestOption(req *gdl.Request, k, v string) {
 				if req.IndexOut == nil {
 					req.IndexOut = make(map[int]string)
 				}
-				req.IndexOut[idx] = strings.TrimSpace(v[eq+1:])
+				req.IndexOut[idx] = engine.ExpandPath(strings.TrimSpace(v[eq+1:]))
 			}
 		}
 	case "bt-tracker":

@@ -14,6 +14,8 @@ export function DeleteDownloadModal({ target }: DeleteDownloadModalProps) {
   const { deleteTask } = useDownloadMutations();
   const isIncomplete = target ? INCOMPLETE_STATUSES.has(target.status) : false;
   const isMissing = Boolean(target?.fileMissing);
+  const isTorrent = Boolean(target?.isTorrent);
+  const canToggleDeleteFiles = !isMissing || isTorrent;
   const [deleteFiles, setDeleteFiles] = useState(!isMissing && isIncomplete);
 
   useEffect(() => {
@@ -37,7 +39,7 @@ export function DeleteDownloadModal({ target }: DeleteDownloadModalProps) {
 
   const handleConfirm = () => {
     deleteTask.mutate(
-      { gid: target.gid, deleteFiles: isMissing ? false : deleteFiles },
+      { gid: target.gid, deleteFiles: canToggleDeleteFiles ? deleteFiles : false },
       {
         onSuccess: () => {
           const cb = target.onDeleted;
@@ -106,7 +108,7 @@ export function DeleteDownloadModal({ target }: DeleteDownloadModalProps) {
             )}
           </div>
 
-          {isMissing ? (
+          {isMissing && !isTorrent ? (
             <div className="flex items-start gap-2.5 rounded-xl border border-[var(--warning)]/35 bg-[var(--warning)]/10 px-3.5 py-3 text-xs text-[var(--warning)]">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>
@@ -114,32 +116,47 @@ export function DeleteDownloadModal({ target }: DeleteDownloadModalProps) {
               </span>
             </div>
           ) : (
-            <div className="flex items-start justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-secondary)]/35 px-3.5 py-3">
-              <div className="min-w-0 space-y-0.5">
-                <p className="text-sm font-medium text-[var(--foreground)]">
-                  {isIncomplete
-                    ? "Also delete partial file(s) from disk"
-                    : "Also delete file from disk"}
-                </p>
-                <p className="text-xs text-[var(--muted)]">
-                  {isIncomplete
-                    ? "Cleans up incomplete data and .gdl resume checkpoint files."
-                    : "Permanently deletes the downloaded file from disk."}
-                </p>
+            <div className="space-y-3">
+              {isMissing && isTorrent && (
+                <div className="flex items-start gap-2.5 rounded-xl border border-[var(--warning)]/35 bg-[var(--warning)]/10 px-3.5 py-3 text-xs text-[var(--warning)]">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    One or more torrent files are already missing from disk. You can still remove
+                    any remaining files and resume metadata below.
+                  </span>
+                </div>
+              )}
+              <div className="flex items-start justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-secondary)]/35 px-3.5 py-3">
+                <div className="min-w-0 space-y-0.5">
+                  <p className="text-sm font-medium text-[var(--foreground)]">
+                    {isMissing && isTorrent
+                      ? "Also delete remaining torrent files & resume data from disk"
+                      : isIncomplete
+                        ? "Also delete partial file(s) from disk"
+                        : "Also delete file from disk"}
+                  </p>
+                  <p className="text-xs text-[var(--muted)]">
+                    {isTorrent
+                      ? "Cleans up torrent payload files, empty folders, and .gdl.bt resume data."
+                      : isIncomplete
+                        ? "Cleans up incomplete data and .gdl resume checkpoint files."
+                        : "Permanently deletes the downloaded file from disk."}
+                  </p>
+                </div>
+                <Switch
+                  isSelected={deleteFiles}
+                  onChange={setDeleteFiles}
+                  aria-label="Also delete file from disk"
+                >
+                  <Switch.Control>
+                    <Switch.Thumb />
+                  </Switch.Control>
+                </Switch>
               </div>
-              <Switch
-                isSelected={deleteFiles}
-                onChange={setDeleteFiles}
-                aria-label="Also delete file from disk"
-              >
-                <Switch.Control>
-                  <Switch.Thumb />
-                </Switch.Control>
-              </Switch>
             </div>
           )}
 
-          {!isMissing && deleteFiles && target.status === "complete" && (
+          {canToggleDeleteFiles && deleteFiles && target.status === "complete" && (
             <div className="flex items-center gap-2 rounded-lg border border-[var(--danger)]/30 bg-[var(--danger)]/10 px-3 py-2 text-xs text-[var(--danger)]">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
               <span>This permanently deletes the completed file and cannot be undone.</span>
@@ -163,7 +180,7 @@ export function DeleteDownloadModal({ target }: DeleteDownloadModalProps) {
             onPress={handleConfirm}
           >
             <Trash2 className="h-3.5 w-3.5" />
-            {!isMissing && deleteFiles ? "Delete & Clean Files" : "Delete"}
+            {canToggleDeleteFiles && deleteFiles ? "Delete & Clean Files" : "Delete"}
           </Button>
         </div>
       </div>

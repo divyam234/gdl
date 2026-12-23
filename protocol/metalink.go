@@ -4,6 +4,7 @@ import (
 	"encoding/xml"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -204,7 +205,7 @@ func ParseMetalinkWithOptions(data []byte, filter MetalinkFilter) ([]MetalinkEnt
 			continue
 		}
 		entries = append(entries, MetalinkEntry{
-			Filename: f.Name,
+			Filename: sanitizeMetalinkFilename(f.Name),
 			Size:     f.Size,
 			URIs:     uris,
 			Checksum: pickBestHash(f.Hashes),
@@ -230,13 +231,34 @@ func ParseMetalinkWithOptions(data []byte, filter MetalinkFilter) ([]MetalinkEnt
 			continue
 		}
 		entries = append(entries, MetalinkEntry{
-			Filename: f.Name,
+			Filename: sanitizeMetalinkFilename(f.Name),
 			Size:     f.Size,
 			URIs:     uris,
 			Checksum: pickBestHash(f.Hashes),
 		})
 	}
 	return entries, nil
+}
+
+func sanitizeMetalinkFilename(raw string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	// Strip Windows drive prefix (e.g. "C:") if present.
+	if len(s) >= 2 && s[1] == ':' && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) {
+		s = s[2:]
+	}
+	s = strings.TrimLeft(s, "/")
+	var safe []string
+	for _, seg := range strings.Split(s, "/") {
+		seg = strings.TrimSpace(seg)
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		safe = append(safe, seg)
+	}
+	if len(safe) == 0 {
+		return ""
+	}
+	return filepath.Join(safe...)
 }
 
 func parseLocationSet(s string) map[string]bool {

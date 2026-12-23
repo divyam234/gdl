@@ -61,6 +61,7 @@ export interface DeleteModalTarget {
   status: string;
   path?: string;
   fileMissing?: boolean;
+  isTorrent?: boolean;
   onDeleted?: () => void;
 }
 

@@ -923,7 +923,7 @@ func (p *peerConn) fillPipeline() error {
 		p.mu.Unlock()
 		return nil
 	}
-	bfCopy := p.has
+	bfCopy := append([]bool(nil), p.has...)
 	p.mu.Unlock()
 
 	reqs := sched.NextBlocks(p.key, bfCopy, need)
