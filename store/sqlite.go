@@ -87,8 +87,9 @@ INSERT INTO downloads (
 	total_bytes, completed_bytes, error_message,
 	split, max_conn_per_server, min_split_size,
 	rate_limit, lowest_speed_limit, user_agent, referer,
-	resumed, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	resumed, info_hash, torrent_data, select_file, upload_bytes,
+	created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(gid) DO UPDATE SET
 	uris_json           = excluded.uris_json,
 	dir                 = excluded.dir,
@@ -107,13 +108,18 @@ ON CONFLICT(gid) DO UPDATE SET
 	user_agent          = excluded.user_agent,
 	referer             = excluded.referer,
 	resumed             = excluded.resumed,
+	info_hash           = excluded.info_hash,
+	torrent_data        = excluded.torrent_data,
+	select_file         = excluded.select_file,
+	upload_bytes        = excluded.upload_bytes,
 	updated_at          = excluded.updated_at
 `,
 		rec.GID, string(urisJSON), rec.Dir, rec.Out, rec.OutPath, rec.Category, string(rec.Status),
 		rec.TotalBytes, rec.CompletedBytes, rec.ErrorMessage,
 		rec.Split, rec.MaxConnPerServer, rec.MinSplitSize,
 		rec.RateLimit, rec.LowestSpeedLimit, rec.UserAgent, rec.Referer,
-		resumedInt, now, now,
+		resumedInt, rec.InfoHash, rec.TorrentData, rec.SelectFile, rec.UploadBytes,
+		now, now,
 	)
 	return err
 }
@@ -143,7 +149,8 @@ func (s *sqliteStore) ListTasks() ([]gdl.TaskRecord, error) {
 SELECT gid, uris_json, dir, out, out_path, category, status,
        total_bytes, completed_bytes, error_message,
        split, max_conn_per_server, min_split_size,
-       rate_limit, lowest_speed_limit, user_agent, referer, resumed
+       rate_limit, lowest_speed_limit, user_agent, referer, resumed,
+       info_hash, torrent_data, select_file, upload_bytes
 FROM downloads
 ORDER BY created_at ASC
 `)
@@ -162,7 +169,7 @@ ORDER BY created_at ASC
 			&rec.TotalBytes, &rec.CompletedBytes, &rec.ErrorMessage,
 			&rec.Split, &rec.MaxConnPerServer, &rec.MinSplitSize,
 			&rec.RateLimit, &rec.LowestSpeedLimit, &rec.UserAgent, &rec.Referer,
-			&resumedInt,
+			&resumedInt, &rec.InfoHash, &rec.TorrentData, &rec.SelectFile, &rec.UploadBytes,
 		); err != nil {
 			return nil, err
 		}

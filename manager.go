@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/divyam234/gdl/state"
+	"github.com/divyam234/gdl/bt"
 )
 
 // Task represents a managed download in a Manager queue.
@@ -30,6 +31,8 @@ type Task struct {
 	runDone  chan struct{}
 	done     chan struct{}
 	doneOnce sync.Once
+	btSession *bt.Session
+	btSnap    *bt.Snapshot
 }
 
 func (t *Task) closeDone() {
@@ -40,6 +43,22 @@ func (t *Task) closeDone() {
 func (t *Task) Snapshot() TaskSnapshot {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
+	var btSnap *bt.Snapshot
+	if t.btSession != nil {
+		s := t.btSession.Snapshot()
+		btSnap = &s
+	} else if t.btSnap != nil {
+		s := *t.btSnap
+		btSnap = &s
+	}
+	isTorrent := len(t.Request.TorrentData) > 0 || (len(t.Request.URIs) > 0 && bt.IsTorrentSource(t.Request.URIs[0])) || btSnap != nil
+	infoHash := t.Progress.InfoHash
+	if infoHash == "" && btSnap != nil {
+		infoHash = btSnap.InfoHash
+	}
+	if infoHash == "" && t.Result != nil {
+		infoHash = t.Result.InfoHash
+	}
 	return TaskSnapshot{
 		GID:              t.GID,
 		URIs:             append([]string(nil), t.Request.URIs...),
@@ -57,6 +76,10 @@ func (t *Task) Snapshot() TaskSnapshot {
 		Progress:         t.Progress,
 		Result:           t.Result,
 		Err:              t.Err,
+		IsTorrent:        isTorrent,
+		InfoHash:         infoHash,
+		SelectFile:       t.Request.SelectFile,
+		BTSnapshot:       btSnap,
 	}
 }
 
@@ -91,6 +114,10 @@ type TaskSnapshot struct {
 	Result           *Result
 	Err              error
 	FileMissing      bool
+	IsTorrent        bool
+	InfoHash         string
+	SelectFile       string
+	BTSnapshot       *bt.Snapshot
 }
 
 // Category groups downloads with an optional default save directory, color accent,
@@ -175,6 +202,7 @@ type TaskEdit struct {
 // GlobalStat aggregates live statistics across all tasks in a Manager.
 type GlobalStat struct {
 	DownloadSpeed float64
+	UploadSpeed   float64
 	NumActive     int
 	NumWaiting    int
 	NumStopped    int
@@ -200,6 +228,10 @@ type TaskRecord struct {
 	UserAgent        string
 	Referer          string
 	Resumed          bool
+	InfoHash         string
+	TorrentData      []byte
+	SelectFile       string
+	UploadBytes      int64
 }
 
 // Store is an optional persistence backend for Manager tasks and global options.
@@ -317,6 +349,8 @@ func (m *Manager) RestoreFromStore() error {
 			LowestSpeedLimit: rec.LowestSpeedLimit,
 			UserAgent:        rec.UserAgent,
 			Referer:          rec.Referer,
+			TorrentData:      append([]byte(nil), rec.TorrentData...),
+			SelectFile:       rec.SelectFile,
 		}
 		st := rec.Status
 		isTerminal := st == StatusComplete || st == StatusError || st == StatusRemoved
@@ -414,6 +448,10 @@ func (t *Task) toRecord() TaskRecord {
 		UserAgent:        t.Request.UserAgent,
 		Referer:          t.Request.Referer,
 		Resumed:          resumed,
+		InfoHash:         t.Progress.InfoHash,
+		TorrentData:      append([]byte(nil), t.Request.TorrentData...),
+		SelectFile:       t.Request.SelectFile,
+		UploadBytes:      t.Progress.UploadBytes,
 	}
 }
 
@@ -425,8 +463,8 @@ func (m *Manager) persistTask(t *Task) {
 
 // Add enqueues a new download task and starts it as soon as a concurrency slot is available.
 func (m *Manager) Add(req Request) (*Task, error) {
-	if len(req.URIs) == 0 {
-		return nil, fmt.Errorf("gdl: no URIs provided")
+	if len(req.URIs) == 0 && len(req.TorrentData) == 0 {
+		return nil, fmt.Errorf("gdl: no URIs or torrent data provided")
 	}
 	gid := req.GID
 	if gid == "" {
@@ -472,6 +510,54 @@ func (m *Manager) AddURL(rawURL string, opts ...Option) (*Task, error) {
 		opt(&req)
 	}
 	return m.Add(req)
+}
+
+// AddTorrent enqueues a BitTorrent download from raw .torrent bytes.
+func (m *Manager) AddTorrent(torrentData []byte, opts ...Option) (*Task, error) {
+	if len(torrentData) == 0 {
+		return nil, fmt.Errorf("gdl: empty torrent data")
+	}
+	req := Request{TorrentData: append([]byte(nil), torrentData...)}
+	for _, opt := range opts {
+		opt(&req)
+	}
+	return m.Add(req)
+}
+
+// GetPeers returns connected BitTorrent peers for a task (used by aria2.getPeers).
+func (m *Manager) GetPeers(gid string) ([]bt.PeerInfo, error) {
+	m.mu.RLock()
+	t, ok := m.tasks[gid]
+	m.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("gdl: GID %s not found", gid)
+	}
+	t.mu.RLock()
+	sess := t.btSession
+	t.mu.RUnlock()
+	if sess == nil {
+		return []bt.PeerInfo{}, nil
+	}
+	return sess.Snapshot().Peers, nil
+}
+
+// SelectFiles dynamically updates selected files for a BitTorrent task (aria2 --select-file syntax).
+func (m *Manager) SelectFiles(gid, spec string) error {
+	m.mu.RLock()
+	t, ok := m.tasks[gid]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("gdl: GID %s not found", gid)
+	}
+	t.mu.Lock()
+	t.Request.SelectFile = spec
+	sess := t.btSession
+	t.mu.Unlock()
+	m.persistTask(t)
+	if sess != nil {
+		return sess.SelectFiles(spec)
+	}
+	return nil
 }
 
 func (m *Manager) startTask(task *Task) {
@@ -576,8 +662,24 @@ func (m *Manager) startTask(task *Task) {
 			m.client.cfg.Hooks.OnStart(task.GID, &req)
 		}
 
+		req.OnBTSession = func(sess *bt.Session) {
+			task.mu.Lock()
+			if task.runGen == gen {
+				task.btSession = sess
+			}
+			task.mu.Unlock()
+		}
+
 		res, err := m.client.Do(tctx, req)
 		tcancel()
+		// Capture final BT snapshot before clearing live session reference.
+		task.mu.Lock()
+		if task.runGen == gen && task.btSession != nil {
+			s := task.btSession.Snapshot()
+			task.btSnap = &s
+			task.btSession = nil
+		}
+		task.mu.Unlock()
 
 		task.mu.Lock()
 		if task.runGen != gen {
@@ -1197,6 +1299,7 @@ func (m *Manager) GlobalStat() GlobalStat {
 		case StatusActive:
 			gs.NumActive++
 			gs.DownloadSpeed += snap.Progress.Speed
+			gs.UploadSpeed += snap.Progress.UploadSpeed
 		case StatusWaiting, StatusPaused:
 			gs.NumWaiting++
 		default:

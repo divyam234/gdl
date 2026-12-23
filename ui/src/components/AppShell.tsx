@@ -126,7 +126,7 @@ function Sidebar({ collapsed, mobile, onNavigate, onClose }: SidebarProps) {
           >
             <div className="text-sm font-bold tracking-tight">gdl</div>
             <div className="text-[11px] text-[var(--muted)]">
-              Adaptive Download Engine
+              HTTP &amp; BitTorrent Engine
             </div>
           </div>
         </Link>
@@ -409,7 +409,12 @@ function Sidebar({ collapsed, mobile, onNavigate, onClose }: SidebarProps) {
               >
                 <span>Throughput</span>
                 <span className="font-mono font-semibold text-[var(--accent)] tabular-nums">
-                  {telemetry ? formatSpeed(telemetry.downloadSpeed) : "0 B/s"}
+                  ↓ {telemetry ? formatSpeed(telemetry.downloadSpeed) : "0 B/s"}
+                  {(telemetry?.uploadSpeed ?? 0) > 0 && (
+                    <span className="ml-1.5 text-[var(--success)]">
+                      ↑ {formatSpeed(telemetry?.uploadSpeed ?? 0)}
+                    </span>
+                  )}
                 </span>
               </Link>
               {telemetry?.persistenceMode && (
@@ -622,14 +627,26 @@ export function AppShell({ children }: AppShellProps) {
                 RPC Disconnected
               </Chip>
             ) : (
-              <Chip
-                size="sm"
-                variant="soft"
-                color="accent"
-                className="hidden font-mono tabular-nums sm:inline-flex"
-              >
-                {formatSpeed(telemetry?.downloadSpeed ?? 0)}
-              </Chip>
+              <div className="hidden items-center gap-1.5 sm:flex">
+                <Chip
+                  size="sm"
+                  variant="soft"
+                  color="accent"
+                  className="font-mono tabular-nums"
+                >
+                  ↓ {formatSpeed(telemetry?.downloadSpeed ?? 0)}
+                </Chip>
+                {(telemetry?.uploadSpeed ?? 0) > 0 && (
+                  <Chip
+                    size="sm"
+                    variant="soft"
+                    color="success"
+                    className="font-mono tabular-nums"
+                  >
+                    ↑ {formatSpeed(telemetry?.uploadSpeed ?? 0)}
+                  </Chip>
+                )}
+              </div>
             )}
 
             {!desktop && (

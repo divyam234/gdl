@@ -174,6 +174,38 @@ export function useDownloadMutations() {
     onError: (err: Error) => toast.error(err.message),
   });
 
+  const addTorrent = useMutation({
+    mutationFn: ({
+      base64,
+      uris = [],
+      options = {},
+    }: {
+      base64: string;
+      uris?: string[];
+      options?: Record<string, string>;
+    }) => gdlRpc.addTorrent(cfg, base64, uris, options),
+    onSuccess: (gid) => {
+      uiActions.pushEngineEvent("QUEUE", `Added torrent #${gid.slice(0, 8)}`);
+      toast.success("Torrent queued");
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const selectFiles = useMutation({
+    mutationFn: ({ gid, spec }: { gid: string; spec: string }) =>
+      gdlRpc.selectFiles(cfg, gid, spec),
+    onSuccess: (_res, vars) => {
+      uiActions.pushEngineEvent(
+        "OPT",
+        `Updated file selection for #${vars.gid.slice(0, 8)} (${vars.spec})`,
+      );
+      toast.success("File selection updated");
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
   const pause = useMutation({
     mutationFn: (gid: string) => gdlRpc.pause(cfg, gid),
     onSuccess: (_res, gid) => {
@@ -340,6 +372,8 @@ export function useDownloadMutations() {
   return {
     addUri,
     addMetalink,
+    addTorrent,
+    selectFiles,
     pause,
     unpause,
     remove,

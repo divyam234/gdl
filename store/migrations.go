@@ -108,6 +108,27 @@ CREATE TABLE IF NOT EXISTS categories (
 			return nil
 		},
 	},
+	{
+		version: 4,
+		name:    "add_bittorrent_columns",
+		up: func(tx *sql.Tx) error {
+			cols := []struct {
+				name string
+				def  string
+			}{
+				{"info_hash", "TEXT NOT NULL DEFAULT ''"},
+				{"torrent_data", "BLOB"},
+				{"select_file", "TEXT NOT NULL DEFAULT ''"},
+				{"upload_bytes", "INTEGER NOT NULL DEFAULT 0"},
+			}
+			for _, c := range cols {
+				if err := addColumnIfMissing(tx, "downloads", c.name, c.def); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	},
 }
 
 func runMigrations(db *sql.DB) error {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/divyam234/gdl"
+	"github.com/divyam234/gdl/bt"
 	"github.com/divyam234/gdl/state"
 )
 
@@ -19,6 +20,7 @@ var serverStartTime = time.Now()
 
 type telemetryResponse struct {
 	DownloadSpeed   int64          `json:"downloadSpeed"`
+	UploadSpeed     int64          `json:"uploadSpeed"`
 	NumActive       int            `json:"numActive"`
 	NumWaiting      int            `json:"numWaiting"`
 	NumStopped      int            `json:"numStopped"`
@@ -66,6 +68,19 @@ type taskDetailResponse struct {
 	FileMissing      bool              `json:"fileMissing,omitempty"`
 	Segments         []segmentBlock    `json:"segments"`
 	Mirrors          []gdl.MirrorStats `json:"mirrors"`
+	IsTorrent        bool               `json:"isTorrent,omitempty"`
+	InfoHash         string             `json:"infoHash,omitempty"`
+	UploadLength     int64              `json:"uploadLength,omitempty"`
+	UploadSpeed      int64              `json:"uploadSpeed,omitempty"`
+	NumSeeders       int                `json:"numSeeders,omitempty"`
+	Seeder           bool               `json:"seeder,omitempty"`
+	Bitfield         string             `json:"bitfield,omitempty"`
+	NumPieces        int                `json:"numPieces,omitempty"`
+	PieceLength      int64              `json:"pieceLength,omitempty"`
+	SelectFile       string             `json:"selectFile,omitempty"`
+	TorrentFiles     []bt.FileProgress  `json:"torrentFiles,omitempty"`
+	Peers            []bt.PeerInfo      `json:"peers,omitempty"`
+	Trackers         []bt.TrackerStatus `json:"trackers,omitempty"`
 }
 
 func (s *Server) methodGetTelemetry() telemetryResponse {
@@ -99,6 +114,7 @@ func (s *Server) methodGetTelemetry() telemetryResponse {
 
 	return telemetryResponse{
 		DownloadSpeed:   int64(gs.DownloadSpeed),
+		UploadSpeed:     int64(gs.UploadSpeed),
 		NumActive:       gs.NumActive,
 		NumWaiting:      gs.NumWaiting,
 		NumStopped:      gs.NumStopped,
@@ -179,7 +195,7 @@ func (s *Server) methodTellTaskDetail(params []json.RawMessage) (*taskDetailResp
 		}
 	}
 
-	return &taskDetailResponse{
+	resp := &taskDetailResponse{
 		GID:              snap.GID,
 		Status:           string(snap.Status),
 		URIs:             snap.URIs,
@@ -190,6 +206,8 @@ func (s *Server) methodTellTaskDetail(params []json.RawMessage) (*taskDetailResp
 		TotalLength:      total,
 		CompletedLength:  completed,
 		DownloadSpeed:    int64(snap.Progress.Speed),
+		UploadLength:     snap.Progress.UploadBytes,
+		UploadSpeed:      int64(snap.Progress.UploadSpeed),
 		Connections:      snap.Progress.ActiveConns,
 		Split:            split,
 		MaxConnPerServer: maxConn,
@@ -203,7 +221,32 @@ func (s *Server) methodTellTaskDetail(params []json.RawMessage) (*taskDetailResp
 		FileMissing:      snap.FileMissing,
 		Segments:         segments,
 		Mirrors:          mirrors,
-	}, nil
+		IsTorrent:        snap.IsTorrent,
+		InfoHash:         snap.InfoHash,
+		SelectFile:       snap.SelectFile,
+		NumSeeders:       snap.Progress.NumSeeders,
+		Seeder:           snap.Progress.Seeder,
+		Bitfield:         snap.Progress.Bitfield,
+		NumPieces:        snap.Progress.NumPieces,
+		PieceLength:      snap.Progress.PieceLength,
+	}
+	if snap.BTSnapshot != nil {
+		resp.IsTorrent = true
+		if snap.BTSnapshot.InfoHash != "" {
+			resp.InfoHash = snap.BTSnapshot.InfoHash
+		}
+		resp.UploadLength = snap.BTSnapshot.Uploaded
+		resp.UploadSpeed = int64(snap.BTSnapshot.UploadSpeed)
+		resp.NumSeeders = snap.BTSnapshot.NumSeeders
+		resp.Seeder = snap.BTSnapshot.Seeder
+		resp.Bitfield = snap.BTSnapshot.Bitfield
+		resp.NumPieces = snap.BTSnapshot.NumPieces
+		resp.PieceLength = snap.BTSnapshot.PieceLength
+		resp.TorrentFiles = snap.BTSnapshot.Files
+		resp.Peers = snap.BTSnapshot.Peers
+		resp.Trackers = snap.BTSnapshot.Trackers
+	}
+	return resp, nil
 }
 
 func (s *Server) methodExportConfig() string {

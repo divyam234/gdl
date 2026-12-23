@@ -199,6 +199,8 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 	switch req.Method {
 	case "aria2.addUri":
 		result, err = s.methodAddURI(params)
+	case "aria2.addTorrent":
+		result, err = s.methodAddTorrent(params)
 	case "aria2.remove", "aria2.forceRemove":
 		result, err = s.methodSingleGID(params, s.mgr.Remove)
 	case "aria2.pause", "aria2.forcePause":
@@ -217,7 +219,7 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 		gs := s.mgr.GlobalStat()
 		result = map[string]string{
 			"downloadSpeed": strconv.FormatInt(int64(gs.DownloadSpeed), 10),
-			"uploadSpeed":   "0",
+			"uploadSpeed":   strconv.FormatInt(int64(gs.UploadSpeed), 10),
 			"numActive":     strconv.Itoa(gs.NumActive),
 			"numWaiting":    strconv.Itoa(gs.NumWaiting),
 			"numStopped":    strconv.Itoa(gs.NumStopped),
@@ -230,7 +232,7 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 	case "aria2.getVersion":
 		result = map[string]any{
 			"version":         s.version,
-			"enabledFeatures": []string{"Async DNS", "GZip", "HTTPS", "Message Digest", "Metalink", "SFTP", "JSON-RPC"},
+			"enabledFeatures": []string{"Async DNS", "BitTorrent", "GZip", "HTTPS", "Message Digest", "Metalink", "SFTP", "JSON-RPC"},
 		}
 	case "aria2.shutdown", "aria2.forceShutdown":
 		result = "OK"
@@ -249,6 +251,8 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 		result, err = s.methodGetUris(params)
 	case "aria2.getFiles":
 		result, err = s.methodGetFiles(params)
+	case "aria2.getPeers":
+		result, err = s.methodGetPeers(params)
 	case "aria2.getOption":
 		result, err = s.methodGetOption(params)
 	case "aria2.changeOption":
@@ -266,11 +270,11 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 		result = "OK"
 	case "system.listMethods":
 		result = []string{
-			"aria2.addUri", "aria2.addMetalink",
+			"aria2.addUri", "aria2.addTorrent", "aria2.addMetalink",
 			"aria2.remove", "aria2.forceRemove",
 			"aria2.pause", "aria2.forcePause", "aria2.pauseAll", "aria2.forcePauseAll",
 			"aria2.unpause", "aria2.unpauseAll",
-			"aria2.tellStatus", "aria2.getUris", "aria2.getFiles",
+			"aria2.tellStatus", "aria2.getUris", "aria2.getFiles", "aria2.getPeers",
 			"aria2.tellActive", "aria2.tellWaiting", "aria2.tellStopped",
 			"aria2.getOption", "aria2.changeOption",
 			"aria2.getGlobalOption", "aria2.changeGlobalOption",
@@ -280,7 +284,7 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 			"aria2.shutdown", "aria2.forceShutdown",
 			"system.multicall", "system.listMethods", "system.listNotifications",
 			"gdl.getTelemetry", "gdl.tellTaskDetail", "gdl.exportConfig",
-			"gdl.listCategories", "gdl.saveCategory", "gdl.deleteCategory", "gdl.editTask", "gdl.deleteTask", "gdl.pruneMissing",
+			"gdl.listCategories", "gdl.saveCategory", "gdl.deleteCategory", "gdl.editTask", "gdl.deleteTask", "gdl.pruneMissing", "gdl.selectFiles",
 		}
 	case "system.listNotifications":
 		result = []string{
@@ -307,6 +311,8 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 		result, err = s.methodDeleteTask(params)
 	case "gdl.pruneMissing":
 		result = map[string]any{"removed": s.mgr.PruneMissing()}
+	case "gdl.selectFiles":
+		result, err = s.methodSelectFiles(params)
 	default:
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "Method not found: " + req.Method}}
 	}
@@ -327,66 +333,133 @@ func (s *Server) methodAddURI(params []json.RawMessage) (string, error) {
 	}
 	req := gdl.Request{URIs: uris}
 	if len(params) >= 2 {
-		var opts map[string]any
-		if err := json.Unmarshal(params[1], &opts); err == nil {
-			for k, rawVal := range opts {
-				v := fmt.Sprint(rawVal)
-				switch k {
-				case "dir":
-					req.Dir = v
-				case "out":
-					req.Out = v
-				case "split":
-					req.Split, _ = strconv.Atoi(v)
-				case "max-connection-per-server":
-					req.MaxConnPerServer, _ = strconv.Atoi(v)
-				case "min-split-size":
-					req.MinSplitSize, _ = compat.ParseSize(v)
-				case "checksum":
-					if cs, err := checksum.Parse(v); err == nil {
-						req.Checksum = cs
-					}
-				case "max-download-limit":
-					req.RateLimit, _ = compat.ParseSize(v)
-				case "user-agent":
-					req.UserAgent = v
-				case "referer":
-					req.Referer = v
-				case "category":
-					req.Category = strings.TrimSpace(v)
-				case "lowest-speed-limit":
-					req.LowestSpeedLimit, _ = compat.ParseSize(v)
-				case "pause":
-					if b, err := strconv.ParseBool(v); err == nil {
-						req.Paused = b
-					}
-				case "continue":
-					if b, err := strconv.ParseBool(v); err == nil {
-						req.Continue = &b
-					}
-				case "allow-overwrite":
-					if b, err := strconv.ParseBool(v); err == nil {
-						req.AllowOverwrite = &b
-					}
-				case "auto-file-renaming":
-					if b, err := strconv.ParseBool(v); err == nil {
-						req.AutoFileRename = &b
-					}
-				case "file-allocation":
-					if v != "" {
-						req.FileAllocation = v
-					}
-				case "header":
-					addRPCHeaders(&req, rawVal)
-				}
-			}
-		}
+		applyRPCOptions(&req, params[1])
 	}
 	task, err := s.mgr.Add(req)
 	if err != nil {
 		return "", err
 	}
 	return task.GID, nil
+}
+
+func (s *Server) methodAddTorrent(params []json.RawMessage) (string, error) {
+	if len(params) == 0 {
+		return "", fmt.Errorf("missing torrent parameter")
+	}
+	var b64 string
+	if err := json.Unmarshal(params[0], &b64); err != nil {
+		return "", fmt.Errorf("invalid torrent parameter: %w", err)
+	}
+	torrentBytes, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return "", fmt.Errorf("decode torrent base64: %w", err)
+	}
+	req := gdl.Request{TorrentData: torrentBytes}
+	if len(params) >= 2 {
+		var uris []string
+		if err := json.Unmarshal(params[1], &uris); err == nil && len(uris) > 0 {
+			req.URIs = uris
+		}
+	}
+	if len(params) >= 3 {
+		applyRPCOptions(&req, params[2])
+	}
+	task, err := s.mgr.Add(req)
+	if err != nil {
+		return "", err
+	}
+	return task.GID, nil
+}
+
+func applyRPCOptions(req *gdl.Request, raw json.RawMessage) {
+	var opts map[string]any
+	if err := json.Unmarshal(raw, &opts); err != nil {
+		return
+	}
+	for k, rawVal := range opts {
+		v := fmt.Sprint(rawVal)
+		switch k {
+		case "dir":
+			req.Dir = v
+		case "out":
+			req.Out = v
+		case "split":
+			req.Split, _ = strconv.Atoi(v)
+		case "max-connection-per-server":
+			req.MaxConnPerServer, _ = strconv.Atoi(v)
+		case "min-split-size":
+			req.MinSplitSize, _ = compat.ParseSize(v)
+		case "checksum":
+			if cs, err := checksum.Parse(v); err == nil {
+				req.Checksum = cs
+			}
+		case "max-download-limit":
+			req.RateLimit, _ = compat.ParseSize(v)
+		case "max-upload-limit":
+			req.UploadLimit, _ = compat.ParseSize(v)
+		case "user-agent":
+			req.UserAgent = v
+		case "referer":
+			req.Referer = v
+		case "category":
+			req.Category = strings.TrimSpace(v)
+		case "lowest-speed-limit":
+			req.LowestSpeedLimit, _ = compat.ParseSize(v)
+		case "pause":
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.Paused = b
+			}
+		case "continue":
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.Continue = &b
+			}
+		case "allow-overwrite":
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.AllowOverwrite = &b
+			}
+		case "auto-file-renaming":
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.AutoFileRename = &b
+			}
+		case "file-allocation":
+			if v != "" {
+				req.FileAllocation = v
+			}
+		case "header":
+			addRPCHeaders(req, rawVal)
+		case "select-file":
+			req.SelectFile = strings.TrimSpace(v)
+		case "seed-ratio":
+			if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 {
+				req.SeedRatio = &f
+			}
+		case "seed-time":
+			if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 {
+				d := time.Duration(f * float64(time.Minute))
+				req.SeedTime = &d
+			}
+		case "bt-max-peers":
+			req.BTMaxPeers, _ = strconv.Atoi(v)
+		case "listen-port":
+			req.ListenPort = strings.TrimSpace(v)
+		case "enable-dht":
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.EnableDHT = &b
+			}
+		case "enable-peer-exchange":
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.EnablePEX = &b
+			}
+		case "bt-enable-lpd":
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.EnableLPD = &b
+			}
+		case "bt-sequential":
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.BTSequential = &b
+			}
+		}
+	}
 }
 
 func addRPCHeaders(req *gdl.Request, raw any) {
@@ -494,6 +567,42 @@ func ApplyGlobalOptions(cfg *gdl.Config, opts map[string]string) {
 			}
 		case "user-agent":
 			cfg.UserAgent = v
+		case "max-overall-upload-limit":
+			if n, err := compat.ParseSize(v); err == nil && n >= 0 {
+				cfg.GlobalUploadLimit = n
+			}
+		case "listen-port":
+			if strings.TrimSpace(v) != "" {
+				cfg.ListenPort = strings.TrimSpace(v)
+			}
+		case "bt-max-peers":
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+				cfg.BTMaxPeers = n
+			}
+		case "seed-ratio":
+			if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 {
+				cfg.SeedRatio = f
+			}
+		case "seed-time":
+			if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 {
+				cfg.SeedTime = time.Duration(f * float64(time.Minute))
+			}
+		case "enable-dht":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.EnableDHT = b
+			}
+		case "enable-peer-exchange":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.EnablePEX = b
+			}
+		case "bt-enable-lpd":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.EnableLPD = b
+			}
+		case "bt-sequential":
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.BTSequential = b
+			}
 		}
 	}
 }
@@ -586,6 +695,52 @@ func (s *Server) methodGetFiles(params []json.RawMessage) ([]map[string]any, err
 	return formatTaskFiles(snap), nil
 }
 
+func (s *Server) methodGetPeers(params []json.RawMessage) ([]map[string]string, error) {
+	if len(params) == 0 {
+		return nil, fmt.Errorf("missing GID")
+	}
+	var gid string
+	if err := json.Unmarshal(params[0], &gid); err != nil {
+		return nil, err
+	}
+	peers, err := s.mgr.GetPeers(gid)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]string, len(peers))
+	for i, p := range peers {
+		out[i] = map[string]string{
+			"peerId":        p.PeerID,
+			"ip":            p.IP,
+			"port":          p.Port,
+			"bitfield":      p.Bitfield,
+			"amChoking":     strconv.FormatBool(p.AmChoking),
+			"peerChoking":   strconv.FormatBool(p.PeerChoking),
+			"downloadSpeed": strconv.FormatInt(p.DownloadSpeed, 10),
+			"uploadSpeed":   strconv.FormatInt(p.UploadSpeed, 10),
+			"seeder":        strconv.FormatBool(p.Seeder),
+		}
+	}
+	return out, nil
+}
+
+func (s *Server) methodSelectFiles(params []json.RawMessage) (string, error) {
+	if len(params) < 2 {
+		return "", fmt.Errorf("missing GID or select-file spec")
+	}
+	var gid, spec string
+	if err := json.Unmarshal(params[0], &gid); err != nil {
+		return "", err
+	}
+	if err := json.Unmarshal(params[1], &spec); err != nil {
+		return "", err
+	}
+	if err := s.mgr.SelectFiles(gid, spec); err != nil {
+		return "", err
+	}
+	return "OK", nil
+}
+
 func (s *Server) methodGetOption(params []json.RawMessage) (map[string]string, error) {
 	if len(params) == 0 {
 		return nil, fmt.Errorf("missing GID")
@@ -673,9 +828,37 @@ func (s *Server) methodChangeOption(params []json.RawMessage) (string, error) {
 		if v, ok := opts["file-allocation"]; ok && v != "" {
 			req.FileAllocation = v
 		}
+		if v, ok := opts["select-file"]; ok {
+			req.SelectFile = strings.TrimSpace(v)
+		}
+		if v, ok := opts["max-upload-limit"]; ok {
+			req.UploadLimit, _ = compat.ParseSize(v)
+		}
+		if v, ok := opts["seed-ratio"]; ok {
+			if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 {
+				req.SeedRatio = &f
+			}
+		}
+		if v, ok := opts["seed-time"]; ok {
+			if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 {
+				d := time.Duration(f * float64(time.Minute))
+				req.SeedTime = &d
+			}
+		}
+		if v, ok := opts["bt-max-peers"]; ok {
+			req.BTMaxPeers, _ = strconv.Atoi(v)
+		}
+		if v, ok := opts["bt-sequential"]; ok {
+			if b, err := strconv.ParseBool(v); err == nil {
+				req.BTSequential = &b
+			}
+		}
 	})
 	if err != nil {
 		return "", err
+	}
+	if v, ok := opts["select-file"]; ok {
+		_ = s.mgr.SelectFiles(gid, strings.TrimSpace(v))
 	}
 	return "OK", nil
 }
@@ -798,6 +981,15 @@ func (s *Server) methodGetGlobalOption() map[string]string {
 		"allow-overwrite":            strconv.FormatBool(cfg.AllowOverwrite),
 		"auto-file-renaming":         strconv.FormatBool(cfg.AutoFileRename),
 		"user-agent":                 cfg.UserAgent,
+		"max-overall-upload-limit":   strconv.FormatInt(cfg.GlobalUploadLimit, 10),
+		"listen-port":                cfg.ListenPort,
+		"bt-max-peers":               strconv.Itoa(cfg.BTMaxPeers),
+		"seed-ratio":                 strconv.FormatFloat(cfg.SeedRatio, 'f', -1, 64),
+		"seed-time":                  strconv.FormatFloat(cfg.SeedTime.Minutes(), 'f', -1, 64),
+		"enable-dht":                 strconv.FormatBool(cfg.EnableDHT),
+		"enable-peer-exchange":       strconv.FormatBool(cfg.EnablePEX),
+		"bt-enable-lpd":              strconv.FormatBool(cfg.EnableLPD),
+		"bt-sequential":              strconv.FormatBool(cfg.BTSequential),
 	}
 }
 
@@ -875,6 +1067,20 @@ func formatTasks(snaps []gdl.TaskSnapshot) []map[string]any {
 }
 
 func formatTaskFiles(s gdl.TaskSnapshot) []map[string]any {
+	if s.BTSnapshot != nil && len(s.BTSnapshot.Files) > 0 {
+		out := make([]map[string]any, len(s.BTSnapshot.Files))
+		for i, f := range s.BTSnapshot.Files {
+			out[i] = map[string]any{
+				"index":           strconv.Itoa(f.Index),
+				"path":            f.Path,
+				"length":          strconv.FormatInt(f.Length, 10),
+				"completedLength": strconv.FormatInt(f.CompletedLength, 10),
+				"selected":        strconv.FormatBool(f.Selected),
+				"uris":            []map[string]string{},
+			}
+		}
+		return out
+	}
 	path := s.Out
 	if s.Result != nil && s.Result.OutPath != "" {
 		path = s.Result.OutPath
@@ -911,12 +1117,58 @@ func formatTask(s gdl.TaskSnapshot) map[string]any {
 		"totalLength":     strconv.FormatInt(s.Progress.TotalBytes, 10),
 		"completedLength": strconv.FormatInt(s.Progress.CompletedBytes, 10),
 		"downloadSpeed":   strconv.FormatInt(int64(s.Progress.Speed), 10),
+		"uploadLength":    strconv.FormatInt(s.Progress.UploadBytes, 10),
+		"uploadSpeed":     strconv.FormatInt(int64(s.Progress.UploadSpeed), 10),
 		"connections":     strconv.Itoa(s.Progress.ActiveConns),
 		"dir":             s.Dir,
 		"files":           formatTaskFiles(s),
 	}
 	if s.Category != "" {
 		m["category"] = s.Category
+	}
+	if s.IsTorrent || s.InfoHash != "" || s.BTSnapshot != nil {
+		m["isTorrent"] = true
+		ih := s.InfoHash
+		if ih == "" && s.BTSnapshot != nil {
+			ih = s.BTSnapshot.InfoHash
+		}
+		if ih != "" {
+			m["infoHash"] = ih
+		}
+		if s.BTSnapshot != nil {
+			m["numSeeders"] = strconv.Itoa(s.BTSnapshot.NumSeeders)
+			m["seeder"] = strconv.FormatBool(s.BTSnapshot.Seeder)
+			m["bitfield"] = s.BTSnapshot.Bitfield
+			m["numPieces"] = strconv.Itoa(s.BTSnapshot.NumPieces)
+			m["pieceLength"] = strconv.FormatInt(s.BTSnapshot.PieceLength, 10)
+			btObj := map[string]any{
+				"info": map[string]any{"name": s.BTSnapshot.Name},
+			}
+			if s.BTSnapshot.Comment != "" {
+				btObj["comment"] = s.BTSnapshot.Comment
+			}
+			if s.BTSnapshot.CreationDate > 0 {
+				btObj["creationDate"] = s.BTSnapshot.CreationDate
+			}
+			if len(s.BTSnapshot.Trackers) > 0 {
+				announce := make([][]string, len(s.BTSnapshot.Trackers))
+				for i, tr := range s.BTSnapshot.Trackers {
+					announce[i] = []string{tr.URL}
+				}
+				btObj["announceList"] = announce
+			}
+			m["bittorrent"] = btObj
+		} else {
+			m["numSeeders"] = strconv.Itoa(s.Progress.NumSeeders)
+			m["seeder"] = strconv.FormatBool(s.Progress.Seeder)
+			if s.Progress.Bitfield != "" {
+				m["bitfield"] = s.Progress.Bitfield
+			}
+			if s.Progress.NumPieces > 0 {
+				m["numPieces"] = strconv.Itoa(s.Progress.NumPieces)
+				m["pieceLength"] = strconv.FormatInt(s.Progress.PieceLength, 10)
+			}
+		}
 	}
 	if s.FileMissing {
 		m["fileMissing"] = true

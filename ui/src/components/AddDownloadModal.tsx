@@ -17,6 +17,7 @@ import {
   FileUp,
   Layers,
   Link2,
+  Magnet,
   Pause,
   Tag,
   X,
@@ -38,10 +39,15 @@ type ComposerMode = "urls" | "mirrors" | "file";
 export function AddDownloadModal({ open }: AddDownloadModalProps) {
   const { data: globalOpts } = useGlobalOptions();
   const { data: categories = [] } = useCategories();
-  const { addUri, addMetalink, pause } = useDownloadMutations();
+  const { addUri, addMetalink, addTorrent, pause } = useDownloadMutations();
 
   const [mode, setMode] = useState<ComposerMode>("urls");
   const [urisText, setUrisText] = useState("");
+  const [pendingTorrent, setPendingTorrent] = useState<{
+    name: string;
+    size: number;
+    base64: string;
+  } | null>(null);
   const [dir, setDir] = useState("");
   const [out, setOut] = useState("");
   const [category, setCategory] = useState("");
@@ -49,6 +55,10 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
   const [split, setSplit] = useState("16");
   const [checksum, setChecksum] = useState("");
   const [maxSpeed, setMaxSpeed] = useState("");
+  const [maxUpload, setMaxUpload] = useState("");
+  const [selectFile, setSelectFile] = useState("");
+  const [seedRatio, setSeedRatio] = useState("");
+  const [btSequential, setBtSequential] = useState(false);
   const [headers, setHeaders] = useState("");
   const [proxy, setProxy] = useState("");
   const [allocation, setAllocation] = useState("falloc");
@@ -89,6 +99,15 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
 
   if (!open) return null;
 
+  const isTorrentInput =
+    Boolean(pendingTorrent) ||
+    urisText
+      .split(/\r?\n/)
+      .some((l) => {
+        const s = l.trim().toLowerCase();
+        return s.startsWith("magnet:") || s.endsWith(".torrent");
+      });
+
   const buildOptions = (): Record<string, string> => {
     const opts: Record<string, string> = {};
     if (dir.trim()) opts["dir"] = dir.trim();
@@ -98,6 +117,10 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
     if (split.trim()) opts["split"] = split.trim();
     if (checksum.trim()) opts["checksum"] = checksum.trim();
     if (maxSpeed.trim()) opts["max-download-limit"] = maxSpeed.trim();
+    if (maxUpload.trim()) opts["max-upload-limit"] = maxUpload.trim();
+    if (selectFile.trim()) opts["select-file"] = selectFile.trim();
+    if (seedRatio.trim()) opts["seed-ratio"] = seedRatio.trim();
+    if (btSequential) opts["bt-sequential"] = "true";
     if (proxy.trim()) opts["all-proxy"] = proxy.trim();
     if (headers.trim()) opts["header"] = headers.trim();
     if (allocation.trim()) opts["file-allocation"] = allocation.trim();
@@ -106,19 +129,39 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
   };
 
   const handleSubmit = async (startPaused = false) => {
+    const opts = buildOptions();
+    if (startPaused) {
+      opts["pause"] = "true";
+    }
+
+    if (pendingTorrent) {
+      try {
+        const gid = await addTorrent.mutateAsync({
+          base64: pendingTorrent.base64,
+          options: opts,
+        });
+        if (startPaused) {
+          await pause.mutateAsync(gid).catch(() => {});
+        }
+        setPendingTorrent(null);
+        setOut("");
+        setSelectFile("");
+        setCategory("");
+        uiActions.setAddModalOpen(false);
+      } catch {
+        // toast handled by mutation
+      }
+      return;
+    }
+
     const lines = urisText
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter((l) => l && !l.startsWith("#"));
 
     if (lines.length === 0) {
-      toast.error("Paste at least one HTTP/HTTPS URL");
+      toast.error("Paste an HTTP/HTTPS URL, magnet link, or drop a .torrent file");
       return;
-    }
-
-    const opts = buildOptions();
-    if (startPaused) {
-      opts["pause"] = "true";
     }
 
     try {
@@ -139,6 +182,7 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
       setUrisText("");
       setOut("");
       setChecksum("");
+      setSelectFile("");
       setCategory("");
       uiActions.setAddModalOpen(false);
     } catch {
@@ -146,17 +190,29 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
     }
   };
 
+  const readFileAsBase64 = async (file: File): Promise<string> => {
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  };
+
   const handleFileUpload = async (file: File | undefined) => {
     if (!file) return;
     const lower = file.name.toLowerCase();
+    if (lower.endsWith(".torrent")) {
+      const b64 = await readFileAsBase64(file);
+      setPendingTorrent({ name: file.name, size: file.size, base64: b64 });
+      setMode("file");
+      toast.success(`Loaded torrent: ${file.name}`);
+      return;
+    }
     if (lower.endsWith(".metalink") || lower.endsWith(".meta4")) {
-      const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      let binary = "";
-      for (let i = 0; i < bytes.length; i++) {
-        binary += String.fromCharCode(bytes[i]!);
-      }
-      const b64 = btoa(binary);
+      const b64 = await readFileAsBase64(file);
       await addMetalink.mutateAsync({ base64: b64, options: buildOptions() });
       uiActions.setAddModalOpen(false);
       return;
@@ -195,7 +251,7 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
                 Add Download
               </h2>
               <p className="text-xs text-[var(--muted)]">
-                Unrestricted multi-connection & adaptive mirror composer
+                HTTP/HTTPS, mirrors, magnet links &amp; .torrent files
               </p>
             </div>
           </div>
@@ -217,7 +273,7 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
                     <Tabs.Indicator />
                   </Tabs.Tab>
                   <Tabs.Tab id="file" className="text-xs">
-                    -i / Metalink
+                    Torrent / File
                     <Tabs.Indicator />
                   </Tabs.Tab>
                 </Tabs.List>
@@ -261,13 +317,35 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
                   : "border-[var(--border)] bg-[var(--surface-secondary)]/50 hover:border-[var(--accent)]/60"
               }`}
             >
-              <FileUp className="h-7 w-7 text-[var(--accent)]" />
-              <div className="text-sm font-medium text-[var(--foreground)]">
-                Drop a .metalink, .meta4, or aria2c -i URL list here
-              </div>
-              <div className="text-xs text-[var(--muted)]">
-                Or click to browse from your filesystem
-              </div>
+              {pendingTorrent ? (
+                <>
+                  <Magnet className="h-7 w-7 text-[var(--accent)]" />
+                  <div className="text-sm font-semibold text-[var(--foreground)]">
+                    {pendingTorrent.name}
+                  </div>
+                  <div className="font-mono text-xs text-[var(--muted)]">
+                    {(pendingTorrent.size / 1024).toFixed(1)} KiB · Ready to start
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onPress={() => setPendingTorrent(null)}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    Choose another file
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <FileUp className="h-7 w-7 text-[var(--accent)]" />
+                  <div className="text-sm font-medium text-[var(--foreground)]">
+                    Drop a .torrent, .metalink, .meta4, or aria2c -i URL list here
+                  </div>
+                  <div className="text-xs text-[var(--muted)]">
+                    Or click to browse from your filesystem
+                  </div>
+                </>
+              )}
             </div>
           ) : (
             <div className="space-y-2">
@@ -306,7 +384,7 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
                 placeholder={
                   mode === "mirrors"
                     ? "https://mirror1.example.org/ubuntu-24.04.iso\nhttps://mirror2.example.org/ubuntu-24.04.iso"
-                    : "https://example.org/file1.iso\nhttps://example.org/file2.tar.zst"
+                    : "https://example.org/file1.iso\nmagnet:?xt=urn:btih:..."
                 }
                 className="resize-y font-mono text-xs leading-relaxed"
                 autoFocus
@@ -317,7 +395,7 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
           <input
             ref={fileInputRef}
             type="file"
-            accept=".metalink,.meta4,.txt,.list"
+            accept=".torrent,.metalink,.meta4,.txt,.list"
             className="hidden"
             onChange={(e) => {
               void handleFileUpload(e.target.files?.[0]);
@@ -464,6 +542,45 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
             </TextField>
           </div>
 
+          {isTorrentInput && (
+            <div className="rounded-xl border border-[var(--accent)]/30 bg-[var(--accent)]/5 p-3.5 space-y-3">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[var(--foreground)]">
+                <Magnet className="h-3.5 w-3.5 text-[var(--accent)]" />
+                BitTorrent Options
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <TextField fullWidth variant="secondary" value={selectFile} onChange={setSelectFile}>
+                  <Label className="text-xs font-medium text-[var(--muted)]">
+                    Select Files (<code className="font-mono">--select-file</code>)
+                  </Label>
+                  <Input placeholder="e.g. 1,3-5 (all)" className="font-mono text-xs" />
+                </TextField>
+                <TextField fullWidth variant="secondary" value={seedRatio} onChange={setSeedRatio}>
+                  <Label className="text-xs font-medium text-[var(--muted)]">
+                    Seed Ratio (<code className="font-mono">--seed-ratio</code>)
+                  </Label>
+                  <Input placeholder="1.0 (0 = no seed)" className="font-mono text-xs" />
+                </TextField>
+                <TextField fullWidth variant="secondary" value={maxUpload} onChange={setMaxUpload}>
+                  <Label className="text-xs font-medium text-[var(--muted)]">
+                    Upload Limit
+                  </Label>
+                  <Input placeholder="0 (unlimited)" className="font-mono text-xs" />
+                </TextField>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-[var(--foreground)]">
+                  Sequential piece download (<code className="font-mono">--bt-sequential</code>)
+                </span>
+                <Switch
+                  isSelected={btSequential}
+                  onChange={setBtSequential}
+                  aria-label="Sequential download"
+                />
+              </div>
+            </div>
+          )}
+
           {/* Collapsible Advanced Options */}
           <Disclosure
             isExpanded={showAdvanced}
@@ -560,7 +677,7 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
           <Button
             size="sm"
             variant="secondary"
-            isPending={addUri.isPending || addMetalink.isPending}
+            isPending={addUri.isPending || addMetalink.isPending || addTorrent.isPending}
             onPress={() => void handleSubmit(true)}
           >
             <Pause className="h-3.5 w-3.5" />
@@ -569,7 +686,7 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
           <Button
             size="sm"
             variant="primary"
-            isPending={addUri.isPending || addMetalink.isPending}
+            isPending={addUri.isPending || addMetalink.isPending || addTorrent.isPending}
             onPress={() => void handleSubmit(false)}
           >
             <Download className="h-3.5 w-3.5" />

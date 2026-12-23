@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/divyam234/gdl/checksum"
+	"github.com/divyam234/gdl/bt"
 	"github.com/divyam234/gdl/engine"
 )
 
@@ -88,6 +89,17 @@ type Config struct {
 	NoNetrc          bool
 	NetrcPath        string
 	UseHTTP2Batch    bool
+	// BitTorrent defaults
+	GlobalUploadLimit int64         // bytes/sec, 0 = unlimited
+	ListenPort        string        // e.g. "6881-6999" or "0"
+	BTMaxPeers        int           // default 55
+	SeedRatio         float64       // 0 = stop after download; >0 = seed until ratio
+	SeedTime          time.Duration // 0 = no time limit
+	EnableDHT         bool
+	EnablePEX         bool
+	EnableLPD         bool
+	BTSequential      bool
+	FollowTorrent     bool
 	Hooks            Hooks
 }
 
@@ -112,6 +124,13 @@ func DefaultConfig() Config {
 		ConnectTimeout:   30 * time.Second,
 		CheckCertificate: true,
 		UseHTTP2Batch:    false,
+		ListenPort:       "6881-6999",
+		BTMaxPeers:       55,
+		SeedRatio:        0,
+		EnableDHT:        true,
+		EnablePEX:        true,
+		EnableLPD:        true,
+		FollowTorrent:    true,
 	}
 }
 
@@ -154,6 +173,19 @@ type Request struct {
 	UseHTTP2         bool
 	OnProgress       func(Progress)
 	ProgressTick     time.Duration
+	// BitTorrent per-request fields
+	TorrentData  []byte
+	SelectFile   string
+	SeedRatio    *float64
+	SeedTime     *time.Duration
+	BTMaxPeers   int
+	ListenPort   string
+	EnableDHT    *bool
+	EnablePEX    *bool
+	EnableLPD    *bool
+	BTSequential *bool
+	UploadLimit  int64
+	OnBTSession  func(*bt.Session)
 }
 
 // Option mutates a Request.

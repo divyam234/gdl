@@ -48,6 +48,14 @@ type ProgressSnapshot struct {
 	Elapsed        time.Duration
 	ETA            time.Duration
 	Filename       string
+	UploadBytes    int64
+	UploadSpeed    float64
+	InfoHash       string
+	NumSeeders     int
+	Seeder         bool
+	Bitfield       string
+	NumPieces      int
+	PieceLength    int64
 }
 
 // JobConfig holds all parameters for executing a single download job.
@@ -112,6 +120,8 @@ type Result struct {
 	ETag           string
 	LastModified   string
 	MirrorSnapshot []MirrorStats
+	UploadBytes    int64
+	InfoHash       string
 }
 
 // Execute runs a single HTTP/HTTPS download job using the work-stealing segmented engine.

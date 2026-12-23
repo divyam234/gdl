@@ -2,12 +2,16 @@ import { Button, Chip } from "@heroui/react";
 import {
   Activity,
   AlertTriangle,
+  ArrowUp,
   ChevronRight,
+  FolderTree,
   Globe,
   Layers,
+  Magnet,
   Pause,
   Play,
   Trash2,
+  Users,
 } from "lucide-react";
 import {
   extractFilename,
@@ -41,14 +45,30 @@ export function DownloadRow({
   const total = Number(task.totalLength) || 0;
   const completed = Number(task.completedLength) || 0;
   const speed = Number(task.downloadSpeed) || 0;
+  const uploadSpeed = Number(task.uploadSpeed) || 0;
+  const uploadLength = Number(task.uploadLength) || 0;
   const conns = Number(task.connections) || 0;
+  const numSeeders = Number(task.numSeeders) || 0;
   const pct = total > 0 ? Math.min(100, (completed / total) * 100) : 0;
 
   const firstFile = task.files?.[0];
   const uris = firstFile?.uris ?? [];
   const firstUri = uris[0]?.uri;
-  const filename = extractFilename(firstFile?.path || firstUri, task.gid);
-  const host = extractHost(firstUri);
+  const isTorrent = Boolean(
+    task.isTorrent ||
+      task.infoHash ||
+      task.bittorrent ||
+      firstUri?.startsWith("magnet:"),
+  );
+  const isSeeding =
+    isTorrent &&
+    (task.seeder === "true" || (task.status === "active" && pct >= 99.95 && uploadSpeed > 0));
+  const filename =
+    task.bittorrent?.info?.name ||
+    extractFilename(firstFile?.path || firstUri, task.gid);
+  const host = isTorrent ? "BitTorrent" : extractHost(firstUri);
+  const fileCount = task.files?.length ?? 0;
+  const shareRatio = completed > 0 ? uploadLength / completed : 0;
   const isActive = task.status === "active";
   const isPaused = task.status === "paused" || task.status === "waiting";
 
@@ -85,8 +105,16 @@ export function DownloadRow({
               {filename}
             </span>
             <Chip size="sm" variant="soft" color={statusColor} className="capitalize">
-              {task.status}
+              {isSeeding ? "Seeding" : task.status}
             </Chip>
+            {isTorrent && (
+              <Chip size="sm" variant="soft" color="accent" className="font-mono text-[10px]">
+                <span className="inline-flex items-center gap-1">
+                  <Magnet className="h-3 w-3" />
+                  BT
+                </span>
+              </Chip>
+            )}
             {task.fileMissing && (
               <Chip size="sm" variant="soft" color="warning">
                 <span className="inline-flex items-center gap-1">
@@ -107,23 +135,50 @@ export function DownloadRow({
           </div>
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--muted)]">
             <span className="inline-flex items-center gap-1 font-mono">
-              <Globe className="h-3.5 w-3.5 opacity-75" />
+              {isTorrent ? (
+                <Magnet className="h-3.5 w-3.5 text-[var(--accent)] opacity-85" />
+              ) : (
+                <Globe className="h-3.5 w-3.5 opacity-75" />
+              )}
               {host}
             </span>
-            {uris.length > 1 && (
+            {!isTorrent && uris.length > 1 && (
               <span className="inline-flex items-center gap-1 font-mono text-[var(--accent)]">
                 <Layers className="h-3.5 w-3.5" />
                 {uris.length} mirrors
               </span>
             )}
+            {isTorrent && fileCount > 1 && (
+              <span className="inline-flex items-center gap-1 font-mono">
+                <FolderTree className="h-3.5 w-3.5 opacity-75" />
+                {fileCount} files
+              </span>
+            )}
             <span className="font-mono tabular-nums">
               {formatBytes(completed)} / {total > 0 ? formatBytes(total) : "Unknown"}
             </span>
-            {isActive && (
-              <span className="inline-flex items-center gap-1 font-mono tabular-nums">
-                <Activity className="h-3.5 w-3.5 text-[var(--accent)]" />
-                {conns} conn{conns === 1 ? "" : "s"}
-              </span>
+            {isActive && isTorrent ? (
+              <>
+                <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                  <Users className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  {conns} peer{conns === 1 ? "" : "s"}
+                  {numSeeders > 0 ? ` (${numSeeders} seed)` : ""}
+                </span>
+                {(uploadSpeed > 0 || uploadLength > 0) && (
+                  <span className="inline-flex items-center gap-1 font-mono tabular-nums text-[var(--success)]">
+                    <ArrowUp className="h-3 w-3" />
+                    {formatSpeed(uploadSpeed)}
+                    {shareRatio > 0 ? ` · ${shareRatio.toFixed(2)}x` : ""}
+                  </span>
+                )}
+              </>
+            ) : (
+              isActive && (
+                <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                  <Activity className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  {conns} conn{conns === 1 ? "" : "s"}
+                </span>
+              )
             )}
             <span className="font-mono text-[11px] opacity-70">#{task.gid.slice(0, 8)}</span>
           </div>
@@ -135,20 +190,26 @@ export function DownloadRow({
         >
           <div className="text-right font-mono tabular-nums">
             <div className="text-sm font-semibold text-[var(--foreground)]">
-              {isActive ? formatSpeed(speed) : `${pct.toFixed(1)}%`}
+              {isSeeding
+                ? `↑ ${formatSpeed(uploadSpeed)}`
+                : isActive
+                  ? formatSpeed(speed)
+                  : `${pct.toFixed(1)}%`}
             </div>
             <div className="text-[11px] text-[var(--muted)]">
-              {isActive
-                ? `ETA ${formatEta(Math.max(0, total - completed), speed)}`
-                : task.status === "complete"
-                  ? "Completed"
-                  : task.status === "error"
-                    ? "Error"
-                    : task.status === "removed"
-                      ? "Removed"
-                      : task.status === "paused"
-                        ? "Paused"
-                        : "Queued"}
+              {isSeeding
+                ? `Ratio ${shareRatio.toFixed(2)}`
+                : isActive
+                  ? `ETA ${formatEta(Math.max(0, total - completed), speed)}`
+                  : task.status === "complete"
+                    ? "Completed"
+                    : task.status === "error"
+                      ? "Error"
+                      : task.status === "removed"
+                        ? "Removed"
+                        : task.status === "paused"
+                          ? "Paused"
+                          : "Queued"}
             </div>
           </div>
 

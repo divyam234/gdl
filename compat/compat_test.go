@@ -142,11 +142,15 @@ https://cdn.example/part-{1,2}.bin
 			t.Fatalf("parameterized req[1] = %+v", p.Requests[1].URIs)
 		}
 
-		// Magnet inside input file is rejected
-		badIn := filepath.Join(dir, "bad.txt")
-		_ = os.WriteFile(badIn, []byte("magnet:?xt=urn:btih:deadbeef\n"), 0o644)
-		if _, err := ParseArgs([]string{"-i", badIn}); !errors.Is(err, engine.ErrTorrentUnsupported) {
-			t.Fatalf("expected ErrTorrentUnsupported for magnet in -i, got %v", err)
+		// Magnet inside input file is natively accepted
+		magIn := filepath.Join(dir, "mag.txt")
+		_ = os.WriteFile(magIn, []byte("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567\n  select-file=1,2\n"), 0o644)
+		mp, err := ParseArgs([]string{"-i", magIn})
+		if err != nil {
+			t.Fatalf("expected magnet in -i to succeed, got %v", err)
+		}
+		if len(mp.Requests) != 1 || mp.Requests[0].SelectFile != "1,2" {
+			t.Fatalf("unexpected magnet input request: %+v", mp.Requests)
 		}
 	})
 
@@ -209,7 +213,7 @@ https://cdn.example/part-{1,2}.bin
 			{"--split=notanumber"},   // invalid int
 			{"--min-split-size=abc"}, // invalid size
 			{"--rpc-listen-port=0"},  // invalid port
-			{"https://example.com/file.torrent"},
+			{"--seed-ratio=-1"},       // invalid seed-ratio
 		}
 		for _, args := range badCases {
 			if _, err := ParseArgs(args); err == nil {

@@ -21,15 +21,18 @@ import {
   FolderOpen,
   Globe,
   Lock,
+  Magnet,
   Pause,
   Pencil,
   Play,
+  Radio,
   RotateCcw,
   Save,
   Server,
   ShieldCheck,
   Sliders,
   Trash2,
+  Users,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -50,6 +53,53 @@ import { uiActions } from "../store/uiStore";
 
 type DetailTab = "segments" | "files" | "http" | "options";
 
+function decodeBitfieldCells(bitfieldHex: string | undefined, numPieces: number, maxCells = 240): ("have" | "partial" | "missing")[] {
+  if (numPieces <= 0) return [];
+  const hex = (bitfieldHex ?? "").trim();
+  const havePiece = (idx: number): boolean => {
+    const byteIdx = Math.floor(idx / 8);
+    if (byteIdx * 2 + 1 >= hex.length) return false;
+    const byteVal = Number.parseInt(hex.slice(byteIdx * 2, byteIdx * 2 + 2), 16);
+    if (Number.isNaN(byteVal)) return false;
+    const bit = 7 - (idx % 8);
+    return ((byteVal >> bit) & 1) === 1;
+  };
+  const cellCount = Math.min(numPieces, maxCells);
+  const cells: ("have" | "partial" | "missing")[] = [];
+  for (let c = 0; c < cellCount; c++) {
+    const start = Math.floor((c * numPieces) / cellCount);
+    const end = Math.max(start + 1, Math.floor(((c + 1) * numPieces) / cellCount));
+    let haveCount = 0;
+    for (let p = start; p < end; p++) {
+      if (havePiece(p)) haveCount++;
+    }
+    if (haveCount === end - start) cells.push("have");
+    else if (haveCount > 0) cells.push("partial");
+    else cells.push("missing");
+  }
+  return cells;
+}
+
+function buildSelectSpec(selectedIndices: number[]): string {
+  if (selectedIndices.length === 0) return "";
+  const sorted = [...selectedIndices].sort((a, b) => a - b);
+  const parts: string[] = [];
+  let start = sorted[0]!;
+  let prev = sorted[0]!;
+  for (let i = 1; i < sorted.length; i++) {
+    const cur = sorted[i]!;
+    if (cur === prev + 1) {
+      prev = cur;
+    } else {
+      parts.push(start === prev ? String(start) : `${start}-${prev}`);
+      start = cur;
+      prev = cur;
+    }
+  }
+  parts.push(start === prev ? String(start) : `${start}-${prev}`);
+  return parts.join(",");
+}
+
 export function DownloadDetailPage() {
   const { gid } = useParams({ from: "/downloads/$gid" });
   const navigate = useNavigate();
@@ -58,7 +108,8 @@ export function DownloadDetailPage() {
   const { data: detail, isLoading, isError } = useTaskDetail(gid);
   const { data: taskOpts } = useTaskOption(gid);
   const { data: categories = [] } = useCategories();
-  const { addUri, pause, unpause, changeTaskOption, editTask } = useDownloadMutations();
+  const { addUri, pause, unpause, changeTaskOption, editTask, selectFiles } =
+    useDownloadMutations();
 
   const [activeTab, setActiveTab] = useState<DetailTab>("segments");
   const [speedLimit, setSpeedLimit] = useState("");
@@ -70,17 +121,24 @@ export function DownloadDetailPage() {
   const [editLowestSpeed, setEditLowestSpeed] = useState("");
   const [editUserAgent, setEditUserAgent] = useState("");
   const [editReferer, setEditReferer] = useState("");
+  const [uploadLimit, setUploadLimit] = useState("");
+  const [selectedFileSet, setSelectedFileSet] = useState<Set<number> | null>(null);
   const [hydratedGid, setHydratedGid] = useState<string | null>(null);
 
   useEffect(() => {
     setActiveTab("segments");
     setSpeedLimit("");
+    setUploadLimit("");
+    setSelectedFileSet(null);
     setHydratedGid(null);
   }, [gid]);
 
   useEffect(() => {
     if (taskOpts?.["max-download-limit"]) {
       setSpeedLimit(taskOpts["max-download-limit"]);
+    }
+    if (taskOpts?.["max-upload-limit"]) {
+      setUploadLimit(taskOpts["max-upload-limit"]);
     }
   }, [taskOpts]);
 
@@ -123,14 +181,53 @@ export function DownloadDetailPage() {
     ? categories.find((c) => c.name === detail.category)?.color
     : undefined;
 
+  const isTorrent = Boolean(detail?.isTorrent || detail?.infoHash);
+  const shareRatio =
+    detail && detail.completedLength > 0
+      ? (detail.uploadLength ?? 0) / detail.completedLength
+      : 0;
+
   const handleSaveTaskOptions = () => {
     if (!gid) return;
-    changeTaskOption.mutate({
-      gid,
-      options: {
-        "max-download-limit": speedLimit.trim() || "0",
+    const options: Record<string, string> = {
+      "max-download-limit": speedLimit.trim() || "0",
+    };
+    if (isTorrent && uploadLimit.trim() !== "") {
+      options["max-upload-limit"] = uploadLimit.trim();
+    }
+    changeTaskOption.mutate({ gid, options });
+  };
+
+  const handleToggleTorrentFile = (idx: number) => {
+    if (!detail?.torrentFiles) return;
+    const current = new Set(
+      selectedFileSet ??
+        detail.torrentFiles.filter((f) => f.selected).map((f) => f.index),
+    );
+    if (current.has(idx)) {
+      current.delete(idx);
+    } else {
+      current.add(idx);
+    }
+    setSelectedFileSet(current);
+  };
+
+  const handleApplyFileSelection = () => {
+    if (!gid || !detail?.torrentFiles) return;
+    const current =
+      selectedFileSet ??
+      new Set(detail.torrentFiles.filter((f) => f.selected).map((f) => f.index));
+    if (current.size === 0) {
+      toast.error("Select at least one file to download");
+      return;
+    }
+    const spec = buildSelectSpec(Array.from(current));
+    selectFiles.mutate(
+      { gid, spec },
+      {
+        onSuccess: () => setSelectedFileSet(null),
       },
-    });
+    );
   };
 
   const handleSaveEdit = async (andResume = false) => {
@@ -196,12 +293,19 @@ export function DownloadDetailPage() {
     });
   };
 
-  const tabs: { id: DetailTab; label: string }[] = [
-    { id: "segments", label: "Segments & Mirrors" },
-    { id: "files", label: "Files & Checksum" },
-    { id: "http", label: "HTTP & Headers" },
-    { id: "options", label: isEditable ? "Edit & Options" : "Options" },
-  ];
+  const tabs: { id: DetailTab; label: string }[] = isTorrent
+    ? [
+        { id: "segments", label: `Pieces & Peers (${detail?.peers?.length ?? 0})` },
+        { id: "files", label: `Files (${detail?.torrentFiles?.length ?? 1})` },
+        { id: "http", label: `Trackers (${detail?.trackers?.length ?? 0})` },
+        { id: "options", label: isEditable ? "Edit & Options" : "Options" },
+      ]
+    : [
+        { id: "segments", label: "Segments & Mirrors" },
+        { id: "files", label: "Files & Checksum" },
+        { id: "http", label: "HTTP & Headers" },
+        { id: "options", label: isEditable ? "Edit & Options" : "Options" },
+      ];
 
   return (
     <div className="space-y-5">
@@ -248,8 +352,32 @@ export function DownloadDetailPage() {
                 {detail.category}
               </span>
             )}
+            {isTorrent && (
+              <Chip size="sm" variant="soft" color="accent" className="font-mono text-[10px]">
+                <span className="inline-flex items-center gap-1">
+                  <Magnet className="h-3 w-3" />
+                  {detail?.seeder ? "Seeding" : "BitTorrent"}
+                </span>
+              </Chip>
+            )}
           </div>
-          <p className="font-mono text-xs text-[var(--muted)]">GID {gid}</p>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-[var(--muted)]">
+            <span>GID {gid}</span>
+            {detail?.infoHash && (
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard.writeText(detail.infoHash!);
+                  toast.success("Copied InfoHash");
+                }}
+                className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline"
+                title="Copy InfoHash"
+              >
+                <span>InfoHash {detail.infoHash.slice(0, 12)}…</span>
+                <Copy className="h-3 w-3" />
+              </button>
+            )}
+          </div>
         </div>
 
         {detail && (
@@ -335,18 +463,20 @@ export function DownloadDetailPage() {
             </div>
             <div className="gdl-card p-4">
               <div className="text-[11px] uppercase tracking-wider text-[var(--muted)]">
-                Speed
+                {isTorrent ? "Down / Up Speed" : "Speed"}
               </div>
               <div className="mt-1 font-mono text-xl font-semibold text-[var(--accent)] tabular-nums">
                 {formatSpeed(detail.downloadSpeed)}
               </div>
-              <div className="mt-0.5 font-mono text-[11px] text-[var(--muted)]">
-                Live transfer rate
+              <div className="mt-0.5 font-mono text-[11px] text-[var(--muted)] tabular-nums">
+                {isTorrent
+                  ? `↑ ${formatSpeed(detail.uploadSpeed ?? 0)} · Ratio ${shareRatio.toFixed(2)}`
+                  : "Live transfer rate"}
               </div>
             </div>
             <div className="gdl-card p-4">
               <div className="text-[11px] uppercase tracking-wider text-[var(--muted)]">
-                ETA
+                {isTorrent ? "Uploaded / ETA" : "ETA"}
               </div>
               <div className="mt-1 font-mono text-xl font-semibold tabular-nums">
                 {detail.status === "active"
@@ -356,19 +486,25 @@ export function DownloadDetailPage() {
                     )
                   : "—"}
               </div>
-              <div className="mt-0.5 font-mono text-[11px] text-[var(--muted)]">
-                Estimated remaining
+              <div className="mt-0.5 font-mono text-[11px] text-[var(--muted)] tabular-nums">
+                {isTorrent
+                  ? `Uploaded ${formatBytes(detail.uploadLength ?? 0)}`
+                  : "Estimated remaining"}
               </div>
             </div>
             <div className="gdl-card p-4">
               <div className="text-[11px] uppercase tracking-wider text-[var(--muted)]">
-                Sockets / Split
+                {isTorrent ? "Swarm Peers" : "Sockets / Split"}
               </div>
               <div className="mt-1 font-mono text-xl font-semibold tabular-nums">
-                {detail.connections} / {detail.split}
+                {isTorrent
+                  ? `${detail.peers?.length ?? detail.connections}`
+                  : `${detail.connections} / ${detail.split}`}
               </div>
-              <div className="mt-0.5 font-mono text-[11px] text-[var(--muted)]">
-                -x {detail.maxConnPerServer} · -s {detail.split}
+              <div className="mt-0.5 font-mono text-[11px] text-[var(--muted)] tabular-nums">
+                {isTorrent
+                  ? `${detail.numSeeders ?? 0} seeders · ${detail.numPieces ?? 0} pcs`
+                  : `-x ${detail.maxConnPerServer} · -s ${detail.split}`}
               </div>
             </div>
           </div>
@@ -436,8 +572,124 @@ export function DownloadDetailPage() {
             </Tabs.ListContainer>
           </Tabs>
 
-          {/* TAB 1: Segments & Mirrors */}
-          {activeTab === "segments" && (
+          {/* TAB 1: Segments & Mirrors OR BitTorrent Pieces & Peers */}
+          {activeTab === "segments" && isTorrent && (
+            <div className="space-y-5">
+              <section className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
+                    Piece Availability Map ({detail.numPieces ?? 0} pieces
+                    {detail.pieceLength ? ` × ${formatBytes(detail.pieceLength)}` : ""})
+                  </h2>
+                  <span className="font-mono text-xs text-[var(--muted)] tabular-nums">
+                    {formatBytes(detail.completedLength)} /{" "}
+                    {detail.totalLength > 0 ? formatBytes(detail.totalLength) : "Fetching metadata..."}
+                  </span>
+                </div>
+                <div className="gdl-card p-4 space-y-3">
+                  {detail.numPieces && detail.numPieces > 0 ? (
+                    <>
+                      <div className="grid grid-cols-[repeat(auto-fill,minmax(8px,1fr))] gap-[2px]">
+                        {decodeBitfieldCells(detail.bitfield, detail.numPieces).map((state, idx) => (
+                          <div
+                            key={idx}
+                            className={`h-3 rounded-[2px] transition-colors ${
+                              state === "have"
+                                ? "bg-[var(--accent)]"
+                                : state === "partial"
+                                  ? "bg-[var(--accent)]/45"
+                                  : "bg-[var(--surface-secondary)]"
+                            }`}
+                            title={`Block ${idx + 1}: ${state}`}
+                          />
+                        ))}
+                      </div>
+                      <div className="flex items-center gap-4 text-[11px] text-[var(--muted)]">
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="h-2.5 w-2.5 rounded-[2px] bg-[var(--accent)]" />
+                          Verified
+                        </span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="h-2.5 w-2.5 rounded-[2px] bg-[var(--accent)]/45" />
+                          Partial
+                        </span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="h-2.5 w-2.5 rounded-[2px] bg-[var(--surface-secondary)] border border-[var(--border)]" />
+                          Missing
+                        </span>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="py-4 text-center text-xs text-[var(--muted)]">
+                      Waiting for torrent metadata from swarm...
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              <section className="space-y-2.5">
+                <div className="flex items-center gap-2">
+                  <Users className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
+                    Connected Swarm Peers ({detail.peers?.length ?? 0})
+                  </h2>
+                </div>
+                <div className="gdl-card overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-[var(--border)] bg-[var(--surface-secondary)] text-[var(--muted)]">
+                      <tr>
+                        <th className="px-3 py-2.5 font-medium">Peer Address</th>
+                        <th className="px-3 py-2.5 font-medium">Client</th>
+                        <th className="px-3 py-2.5 text-right font-medium">Down</th>
+                        <th className="px-3 py-2.5 text-right font-medium">Up</th>
+                        <th className="px-3 py-2.5 text-right font-medium">State</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--separator)] font-mono tabular-nums">
+                      {(detail.peers ?? []).length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="px-3 py-6 text-center text-[var(--muted)]">
+                            No active peers connected
+                          </td>
+                        </tr>
+                      ) : (
+                        (detail.peers ?? []).map((p, idx) => (
+                          <tr
+                            key={`${p.ip}:${p.port}-${idx}`}
+                            className="hover:bg-[var(--surface-secondary)]/50"
+                          >
+                            <td className="px-3 py-2 text-[var(--foreground)]">
+                              {p.ip}:{p.port}
+                            </td>
+                            <td className="max-w-[180px] truncate px-3 py-2 text-[var(--muted)]">
+                              {p.client || p.peerId?.slice(0, 8) || "Unknown"}
+                            </td>
+                            <td className="px-3 py-2 text-right text-[var(--accent)]">
+                              {formatSpeed(p.downloadSpeed)}
+                            </td>
+                            <td className="px-3 py-2 text-right text-[var(--success)]">
+                              {formatSpeed(p.uploadSpeed)}
+                            </td>
+                            <td className="px-3 py-2 text-right">
+                              {p.seeder ? (
+                                <span className="text-[var(--success)]">Seeder</span>
+                              ) : p.peerChoking ? (
+                                <span className="text-[var(--muted)]">Choked</span>
+                              ) : (
+                                <span className="text-[var(--accent)]">Active</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+          )}
+
+          {activeTab === "segments" && !isTorrent && (
             <div className="grid grid-cols-1 gap-5 xl:grid-cols-[1.2fr_1fr]">
               <section className="space-y-2.5">
                 <div className="flex items-center justify-between">
@@ -566,6 +818,81 @@ export function DownloadDetailPage() {
                   </span>
                 </div>
               </div>
+
+              {isTorrent && detail.torrentFiles && detail.torrentFiles.length > 0 && (
+                <div className="space-y-2.5 pt-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
+                      Torrent Contents ({detail.torrentFiles.length} file
+                      {detail.torrentFiles.length === 1 ? "" : "s"})
+                    </h3>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onPress={() =>
+                          setSelectedFileSet(
+                            new Set(detail.torrentFiles!.map((f) => f.index)),
+                          )
+                        }
+                      >
+                        Select All
+                      </Button>
+                      {selectedFileSet !== null && (
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          isPending={selectFiles.isPending}
+                          onPress={handleApplyFileSelection}
+                        >
+                          <Save className="h-3.5 w-3.5" />
+                          Apply Selection
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="gdl-card divide-y divide-[var(--separator)] text-xs">
+                    {detail.torrentFiles.map((f) => {
+                      const isChecked = selectedFileSet
+                        ? selectedFileSet.has(f.index)
+                        : f.selected;
+                      const filePct =
+                        f.length > 0
+                          ? Math.min(100, (f.completedLength / f.length) * 100)
+                          : 0;
+                      return (
+                        <label
+                          key={f.index}
+                          className="flex cursor-pointer items-center gap-3 px-4 py-2.5 hover:bg-[var(--surface-secondary)]/50"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => handleToggleTorrentFile(f.index)}
+                            className="h-3.5 w-3.5 rounded accent-[var(--accent)]"
+                          />
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate font-mono text-[var(--foreground)]">
+                                {f.index}. {f.path}
+                              </span>
+                              <span className="shrink-0 font-mono text-[11px] text-[var(--muted)] tabular-nums">
+                                {formatBytes(f.completedLength)} / {formatBytes(f.length)} ({filePct.toFixed(0)}%)
+                              </span>
+                            </div>
+                            <div className="h-1 w-full overflow-hidden rounded-full bg-[var(--surface-secondary)]">
+                              <div
+                                className="h-full rounded-full bg-[var(--accent)] transition-all"
+                                style={{ width: `${filePct}%` }}
+                              />
+                            </div>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </section>
           )}
 
@@ -578,6 +905,62 @@ export function DownloadDetailPage() {
                   Source URIs & Connection Limits
                 </h2>
               </div>
+
+              {isTorrent && (
+                <div className="space-y-2.5 pb-2">
+                  <div className="flex items-center gap-2">
+                    <Radio className="h-4 w-4 text-[var(--accent)]" />
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
+                      Trackers ({detail.trackers?.length ?? 0})
+                    </h3>
+                  </div>
+                  <div className="gdl-card overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-[var(--border)] bg-[var(--surface-secondary)] text-[var(--muted)]">
+                        <tr>
+                          <th className="px-3 py-2.5 font-medium">Tracker URL</th>
+                          <th className="px-3 py-2.5 font-medium">Status</th>
+                          <th className="px-3 py-2.5 text-right font-medium">Seeds</th>
+                          <th className="px-3 py-2.5 text-right font-medium">Peers</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--separator)] font-mono tabular-nums">
+                        {(detail.trackers ?? []).length === 0 ? (
+                          <tr>
+                            <td colSpan={4} className="px-3 py-5 text-center text-[var(--muted)]">
+                              DHT / PEX / LPD peer discovery active (no trackers)
+                            </td>
+                          </tr>
+                        ) : (
+                          (detail.trackers ?? []).map((t, idx) => (
+                            <tr key={`${t.url}-${idx}`}>
+                              <td className="max-w-[280px] truncate px-3 py-2 text-[var(--foreground)]">
+                                {t.url}
+                              </td>
+                              <td className="px-3 py-2">
+                                <span
+                                  className={
+                                    t.status === "working"
+                                      ? "text-[var(--success)]"
+                                      : t.status === "error"
+                                        ? "text-[var(--danger)]"
+                                        : "text-[var(--muted)]"
+                                  }
+                                  title={t.lastError}
+                                >
+                                  {t.lastError ? `${t.status}: ${t.lastError}` : t.status}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2 text-right">{t.seeders}</td>
+                              <td className="px-3 py-2 text-right">{t.peers}</td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
               <div className="space-y-2">
                 {(detail.uris ?? []).map((u, idx) => (
                   <div
@@ -927,6 +1310,23 @@ export function DownloadDetailPage() {
                           className="font-mono text-xs"
                         />
                       </TextField>
+                      {isTorrent && (
+                        <TextField
+                          fullWidth
+                          variant="secondary"
+                          value={uploadLimit}
+                          onChange={setUploadLimit}
+                        >
+                          <Label htmlFor="detail-upload-limit" className="text-xs font-medium">
+                            Max Upload Limit (e.g. 5M, 500K, 0 = unlimited)
+                          </Label>
+                          <Input
+                            id="detail-upload-limit"
+                            placeholder="0"
+                            className="font-mono text-xs"
+                          />
+                        </TextField>
+                      )}
                       <div className="flex justify-end">
                         <Button
                           size="sm"

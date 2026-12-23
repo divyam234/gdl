@@ -15,7 +15,6 @@ import (
 
 	"github.com/divyam234/gdl"
 	"github.com/divyam234/gdl/checksum"
-	"github.com/divyam234/gdl/engine"
 	"github.com/divyam234/gdl/protocol"
 )
 
@@ -51,6 +50,7 @@ type ParsedCLI struct {
 	Hooks               HookCommands
 	InputFile           string
 	MetalinkFile        string
+	TorrentFile         string
 	ConfPath            string
 	NoConf              bool
 	Quiet               bool
@@ -135,6 +135,8 @@ func ParseArgs(args []string) (*ParsedCLI, error) {
 	var cliRateLimit int64
 	var cliGID string
 	var cliPaused bool
+	var cliSelectFile string
+	var cliUploadLimit int64
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -175,16 +177,7 @@ func ParseArgs(args []string) (*ParsedCLI, error) {
 			}
 		}
 
-		// Reject torrent options explicitly.
-		if isTorrentOption(name) {
-			if p.IgnoreTorrentOpts {
-				if !hasVal && !isBoolOption(name) && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
-					i++
-				}
-				continue
-			}
-			return nil, fmt.Errorf("%w: option --%s is not supported", engine.ErrTorrentUnsupported, name)
-		}
+		// All BitTorrent options are natively supported; --ignore-torrent-options is kept as a no-op compatibility flag.
 
 		if name == "help" {
 			p.ShowHelp = true
@@ -207,7 +200,7 @@ func ParseArgs(args []string) (*ParsedCLI, error) {
 			val = args[i]
 		}
 
-		if err := p.applyOption(name, val, &cliOut, &cliChecksum, &cliDryRun, &cliRateLimit, &cliGID, &cliPaused); err != nil {
+		if err := p.applyOption(name, val, &cliOut, &cliChecksum, &cliDryRun, &cliRateLimit, &cliGID, &cliPaused, &cliSelectFile, &cliUploadLimit); err != nil {
 			return nil, err
 		}
 	}
@@ -218,34 +211,45 @@ func ParseArgs(args []string) (*ParsedCLI, error) {
 		if p.ParameterizedURI {
 			expanded = expandParameterizedList(positional)
 		}
-		for _, u := range expanded {
-			lu := strings.ToLower(strings.TrimSpace(u))
-			if strings.HasPrefix(lu, "magnet:") || strings.HasSuffix(lu, ".torrent") {
-				return nil, engine.ErrTorrentUnsupported
-			}
-		}
 		if p.ForceSequential {
 			for _, u := range expanded {
 				p.Requests = append(p.Requests, gdl.Request{
-					URIs:      []string{u},
-					Checksum:  cliChecksum,
-					DryRun:    cliDryRun,
-					RateLimit: cliRateLimit,
-					GID:       cliGID,
-					Paused:    cliPaused,
+					URIs:        []string{u},
+					Checksum:    cliChecksum,
+					DryRun:      cliDryRun,
+					RateLimit:   cliRateLimit,
+					UploadLimit: cliUploadLimit,
+					SelectFile:  cliSelectFile,
+					GID:         cliGID,
+					Paused:      cliPaused,
 				})
 			}
 		} else {
 			p.Requests = append(p.Requests, gdl.Request{
-				URIs:      expanded,
-				Out:       cliOut,
-				Checksum:  cliChecksum,
-				DryRun:    cliDryRun,
-				RateLimit: cliRateLimit,
-				GID:       cliGID,
-				Paused:    cliPaused,
+				URIs:        expanded,
+				Out:         cliOut,
+				Checksum:    cliChecksum,
+				DryRun:      cliDryRun,
+				RateLimit:   cliRateLimit,
+				UploadLimit: cliUploadLimit,
+				SelectFile:  cliSelectFile,
+				GID:         cliGID,
+				Paused:      cliPaused,
 			})
 		}
+	}
+
+	// Load -T / --torrent-file entry.
+	if p.TorrentFile != "" {
+		p.Requests = append(p.Requests, gdl.Request{
+			URIs:        []string{p.TorrentFile},
+			Out:         cliOut,
+			RateLimit:   cliRateLimit,
+			UploadLimit: cliUploadLimit,
+			SelectFile:  cliSelectFile,
+			GID:         cliGID,
+			Paused:      cliPaused,
+		})
 	}
 
 	// Load -i / --input-file entries.
@@ -306,17 +310,16 @@ func (p *ParsedCLI) loadConfFile(path string) error {
 			k = strings.TrimSpace(line[:eq])
 			v = strings.TrimSpace(line[eq+1:])
 		}
-		if isTorrentOption(k) {
-			continue // ignore torrent entries in shared ~/.aria2/aria2.conf
-		}
 		var dummyGID string
 		var dummyPaused bool
-		_ = p.applyOption(k, v, &dummyOut, &dummyCS, &dummyDry, &dummyRL, &dummyGID, &dummyPaused)
+		var dummySelectFile string
+		var dummyUL int64
+		_ = p.applyOption(k, v, &dummyOut, &dummyCS, &dummyDry, &dummyRL, &dummyGID, &dummyPaused, &dummySelectFile, &dummyUL)
 	}
 	return sc.Err()
 }
 
-func (p *ParsedCLI) applyOption(name, val string, cliOut *string, cliChecksum *checksum.Spec, cliDryRun *bool, cliRateLimit *int64, cliGID *string, cliPaused *bool) error {
+func (p *ParsedCLI) applyOption(name, val string, cliOut *string, cliChecksum *checksum.Spec, cliDryRun *bool, cliRateLimit *int64, cliGID *string, cliPaused *bool, cliSelectFile *string, cliUploadLimit *int64) error {
 	switch name {
 	case "dir":
 		p.Config.Dir = val
@@ -326,6 +329,69 @@ func (p *ParsedCLI) applyOption(name, val string, cliOut *string, cliChecksum *c
 		p.InputFile = val
 	case "metalink-file":
 		p.MetalinkFile = val
+	case "torrent-file":
+		p.TorrentFile = val
+	case "select-file":
+		*cliSelectFile = val
+	case "max-overall-upload-limit":
+		n, err := ParseSize(val)
+		if err != nil {
+			return fmt.Errorf("invalid max-overall-upload-limit: %q", val)
+		}
+		p.Config.GlobalUploadLimit = n
+	case "max-upload-limit":
+		n, err := ParseSize(val)
+		if err != nil {
+			return fmt.Errorf("invalid max-upload-limit: %q", val)
+		}
+		*cliUploadLimit = n
+	case "seed-ratio":
+		f, err := strconv.ParseFloat(val, 64)
+		if err != nil || f < 0 {
+			return fmt.Errorf("invalid seed-ratio: %q", val)
+		}
+		p.Config.SeedRatio = f
+	case "seed-time":
+		f, err := strconv.ParseFloat(val, 64)
+		if err != nil || f < 0 {
+			return fmt.Errorf("invalid seed-time: %q", val)
+		}
+		p.Config.SeedTime = time.Duration(f * float64(time.Minute))
+	case "bt-max-peers":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 0 {
+			return fmt.Errorf("invalid bt-max-peers: %q", val)
+		}
+		p.Config.BTMaxPeers = n
+	case "listen-port":
+		// Accept single port or aria2c range like "6881-6999" (use first port).
+		portStr := strings.SplitN(strings.SplitN(val, ",", 2)[0], "-", 2)[0]
+		n, err := strconv.Atoi(strings.TrimSpace(portStr))
+		if err != nil || n < 0 || n > 65535 {
+			return fmt.Errorf("invalid listen-port: %q", val)
+		}
+		p.Config.ListenPort = strings.TrimSpace(val)
+	case "enable-dht":
+		p.Config.EnableDHT = parseBool(val)
+	case "enable-peer-exchange":
+		p.Config.EnablePEX = parseBool(val)
+	case "bt-enable-lpd":
+		p.Config.EnableLPD = parseBool(val)
+	case "bt-sequential":
+		p.Config.BTSequential = parseBool(val)
+	case "follow-torrent":
+		p.Config.FollowTorrent = strings.ToLower(val) != "false" && strings.ToLower(val) != "0"
+	case "enable-dht6", "bt-detach-seed-only", "bt-enable-hook-after-hash-check",
+		"bt-force-encryption", "bt-hash-check-seed", "bt-load-saved-metadata",
+		"bt-max-open-files", "bt-metadata-only", "bt-min-crypto-level",
+		"bt-prioritize-piece", "bt-remove-unselected-file", "bt-request-peer-speed-limit",
+		"bt-require-crypto", "bt-save-metadata", "bt-seed-unverified", "bt-stop-timeout",
+		"bt-tracker", "bt-tracker-connect-timeout", "bt-tracker-interval", "bt-tracker-timeout",
+		"bt-exclude-tracker", "bt-external-ip", "bt-lpd-interface",
+		"dht-entry-point", "dht-entry-point6", "dht-file-path", "dht-file-path6",
+		"dht-listen-port", "dht-listen-addr6", "dht-message-timeout", "peer-id-prefix", "peer-agent",
+		"index-out", "on-bt-download-complete", "hash-check-only":
+		// Accepted for full aria2c BitTorrent configuration compatibility.
 	case "conf-path":
 		p.ConfPath = val
 	case "no-conf":
@@ -676,12 +742,6 @@ func ParseInputFile(path string, parameterized bool) ([]gdl.Request, error) {
 				uris = append(uris, u)
 			}
 		}
-		for _, u := range uris {
-			lu := strings.ToLower(u)
-			if strings.HasPrefix(lu, "magnet:") || strings.HasSuffix(lu, ".torrent") {
-				return nil, engine.ErrTorrentUnsupported
-			}
-		}
 		if len(uris) > 0 {
 			cur = &gdl.Request{URIs: uris}
 		}
@@ -742,6 +802,24 @@ func applyRequestOption(req *gdl.Request, k, v string) {
 		req.GID = v
 	case "pause":
 		req.Paused = parseBool(v)
+	case "select-file":
+		req.SelectFile = v
+	case "max-upload-limit":
+		req.UploadLimit, _ = ParseSize(v)
+	case "seed-ratio":
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 {
+			req.SeedRatio = &f
+		}
+	case "seed-time":
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 {
+			d := time.Duration(f * float64(time.Minute))
+			req.SeedTime = &d
+		}
+	case "bt-max-peers":
+		req.BTMaxPeers, _ = strconv.Atoi(v)
+	case "bt-sequential":
+		b := parseBool(v)
+		req.BTSequential = &b
 	}
 }
 
@@ -923,7 +1001,11 @@ func isBoolOption(name string) bool {
 		"optimize-concurrent-downloads", "follow-metalink", "pause", "pause-metadata",
 		"realtime-chunk-checksum", "retry-on-400", "retry-on-403", "retry-on-406",
 		"retry-on-unknown", "save-not-found", "show-files", "stderr", "truncate-console-readout", "use-head",
-		"no-persist", "in-memory":
+		"no-persist", "in-memory",
+		"enable-dht", "enable-dht6", "enable-peer-exchange", "bt-enable-lpd", "bt-sequential",
+		"bt-detach-seed-only", "bt-enable-hook-after-hash-check", "bt-force-encryption",
+		"bt-hash-check-seed", "bt-load-saved-metadata", "bt-metadata-only",
+		"bt-remove-unselected-file", "bt-require-crypto", "bt-save-metadata", "bt-seed-unverified", "hash-check-only":
 		return true
 	default:
 		return false

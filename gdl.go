@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/divyam234/gdl/engine"
+	"github.com/divyam234/gdl/bt"
 	"github.com/divyam234/gdl/protocol"
 	"github.com/divyam234/gdl/ratelimit"
 )
@@ -194,19 +196,17 @@ func (c *Client) UpdateConfig(fn func(*Config)) {
 
 // Do executes a single Request synchronously using the appropriate protocol handler.
 func (c *Client) Do(ctx context.Context, req Request) (*Result, error) {
+	if len(req.TorrentData) > 0 {
+		return c.doBitTorrent(ctx, req)
+	}
 	if len(req.URIs) == 0 {
 		return nil, errors.New("gdl: no URIs specified")
 	}
 
-	// Reject torrents / magnets explicitly.
-	for _, u := range req.URIs {
-		lu := strings.ToLower(strings.TrimSpace(u))
-		if strings.HasPrefix(lu, "magnet:") || strings.HasSuffix(lu, ".torrent") {
-			return nil, engine.ErrTorrentUnsupported
-		}
-	}
-
 	first := strings.ToLower(strings.TrimSpace(req.URIs[0]))
+	if bt.IsTorrentSource(req.URIs[0]) {
+		return c.doBitTorrent(ctx, req)
+	}
 	switch {
 	case strings.HasPrefix(first, "ftp://"):
 		return c.doFTP(ctx, req)
@@ -215,6 +215,154 @@ func (c *Client) Do(ctx context.Context, req Request) (*Result, error) {
 	default:
 		return c.doHTTP(ctx, req)
 	}
+}
+
+func (c *Client) doBitTorrent(ctx context.Context, req Request) (*Result, error) {
+	c.mu.RLock()
+	cfg := c.cfg
+	c.mu.RUnlock()
+
+	seedRatio := cfg.SeedRatio
+	if req.SeedRatio != nil {
+		seedRatio = *req.SeedRatio
+	}
+	seedTime := cfg.SeedTime
+	if req.SeedTime != nil {
+		seedTime = *req.SeedTime
+	}
+	maxUpload := req.UploadLimit
+	if maxUpload <= 0 {
+		maxUpload = cfg.GlobalUploadLimit
+	}
+	maxDownload := req.RateLimit
+	if maxDownload <= 0 {
+		maxDownload = cfg.GlobalRateLimit
+	}
+
+	start := time.Now()
+	btCfg := bt.Config{
+		Dir:              coalesceStr(req.Dir, cfg.Dir),
+		AllocMode:        coalesceStr(req.FileAllocation, cfg.FileAllocation),
+		SelectFile:       req.SelectFile,
+		SeedRatio:        seedRatio,
+		SeedTime:         seedTime,
+		MaxPeers:         coalesceInt(req.BTMaxPeers, cfg.BTMaxPeers),
+		ListenPort:       coalesceStr(req.ListenPort, cfg.ListenPort),
+		EnableDHT:        coalesceBool(req.EnableDHT, cfg.EnableDHT),
+		EnablePEX:        coalesceBool(req.EnablePEX, cfg.EnablePEX),
+		EnableLPD:        coalesceBool(req.EnableLPD, cfg.EnableLPD),
+		Sequential:       coalesceBool(req.BTSequential, cfg.BTSequential),
+		MaxDownloadSpeed: maxDownload,
+		MaxUploadSpeed:   maxUpload,
+		HTTPClient:       c.http1Client,
+	}
+	if req.OnProgress != nil {
+		btCfg.OnProgress = func(snap bt.Snapshot) {
+			var eta time.Duration
+			if snap.DownloadSpeed > 0 && snap.Total > snap.Completed {
+				eta = time.Duration(float64(snap.Total-snap.Completed)/float64(snap.DownloadSpeed)) * time.Second
+			}
+			fname := snap.PrimaryPath
+			if fname == "" {
+				fname = snap.Name
+			}
+			req.OnProgress(Progress{
+				CompletedBytes: snap.Completed,
+				TotalBytes:     snap.Total,
+				Speed:          float64(snap.DownloadSpeed),
+				ActiveConns:    snap.NumPeers,
+				Elapsed:        time.Since(start),
+				ETA:            eta,
+				Filename:       fname,
+				UploadBytes:    snap.Uploaded,
+				UploadSpeed:    float64(snap.UploadSpeed),
+				InfoHash:       snap.InfoHash,
+				NumSeeders:     snap.NumSeeders,
+				Seeder:         snap.Seeder,
+				Bitfield:       snap.Bitfield,
+				NumPieces:      snap.NumPieces,
+				PieceLength:    snap.PieceLength,
+			})
+		}
+	}
+
+	var (
+		sess *bt.Session
+		err  error
+	)
+	switch {
+	case len(req.TorrentData) > 0:
+		meta, perr := bt.ParseMetainfo(req.TorrentData)
+		if perr != nil {
+			return nil, perr
+		}
+		sess, err = bt.NewSessionFromMetainfo(meta, btCfg)
+	case len(req.URIs) > 0 && bt.IsMagnet(req.URIs[0]):
+		mag, perr := bt.ParseMagnet(req.URIs[0])
+		if perr != nil {
+			return nil, perr
+		}
+		sess, err = bt.NewSessionFromMagnet(mag, btCfg)
+	case len(req.URIs) > 0:
+		rawURI := strings.TrimSpace(req.URIs[0])
+		var torrentBytes []byte
+		if strings.HasPrefix(strings.ToLower(rawURI), "http://") || strings.HasPrefix(strings.ToLower(rawURI), "https://") {
+			hreq, rerr := http.NewRequestWithContext(ctx, http.MethodGet, rawURI, nil)
+			if rerr != nil {
+				return nil, rerr
+			}
+			if ua := coalesceStr(req.UserAgent, cfg.UserAgent); ua != "" {
+				hreq.Header.Set("User-Agent", ua)
+			}
+			resp, derr := c.http1Client.Do(hreq)
+			if derr != nil {
+				return nil, fmt.Errorf("gdl: fetch torrent %s: %w", rawURI, derr)
+			}
+			torrentBytes, derr = io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024))
+			resp.Body.Close()
+			if derr != nil {
+				return nil, derr
+			}
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return nil, fmt.Errorf("gdl: fetch torrent %s: HTTP %d", rawURI, resp.StatusCode)
+			}
+		} else {
+			torrentBytes, err = os.ReadFile(rawURI)
+			if err != nil {
+				return nil, fmt.Errorf("gdl: read torrent file %s: %w", rawURI, err)
+			}
+		}
+		meta, perr := bt.ParseMetainfo(torrentBytes)
+		if perr != nil {
+			return nil, perr
+		}
+		sess, err = bt.NewSessionFromMetainfo(meta, btCfg)
+	default:
+		return nil, errors.New("gdl: no torrent source specified")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if req.OnBTSession != nil {
+		req.OnBTSession(sess)
+	}
+	res, err := sess.Run(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var avg float64
+	if res.Duration > 0 {
+		avg = float64(res.Downloaded) / res.Duration.Seconds()
+	}
+	return &Result{
+		OutPath:      res.Path,
+		TotalBytes:   res.Total,
+		Downloaded:   res.Downloaded,
+		Duration:     res.Duration,
+		AverageSpeed: avg,
+		UploadBytes:  res.Uploaded,
+		InfoHash:     res.InfoHash,
+	}, nil
 }
 
 func (c *Client) doHTTP(ctx context.Context, req Request) (*Result, error) {

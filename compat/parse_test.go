@@ -36,9 +36,13 @@ func TestParseAria2cFlagsAndRejectTorrents(t *testing.T) {
 		t.Fatalf("unexpected requests: %+v", parsed.Requests)
 	}
 
-	// Torrent flag must be rejected.
-	if _, err := compat.ParseArgs([]string{"--no-conf", "--bt-max-peers=50", "https://example.com/a"}); err == nil {
-		t.Fatal("expected error for --bt-max-peers")
+	// Torrent flags are natively supported.
+	btParsed, err := compat.ParseArgs([]string{"--no-conf", "--bt-max-peers=50", "--seed-ratio=1.5", "--select-file=1,3-5", "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"})
+	if err != nil {
+		t.Fatalf("expected BT flags to parse, got %v", err)
+	}
+	if btParsed.Config.BTMaxPeers != 50 || btParsed.Config.SeedRatio != 1.5 || len(btParsed.Requests) != 1 || btParsed.Requests[0].SelectFile != "1,3-5" {
+		t.Fatalf("unexpected BT parsed state: cfg=%+v reqs=%+v", btParsed.Config, btParsed.Requests)
 	}
 }
 
@@ -108,8 +112,8 @@ func TestFullAria2cCompatAuditOptions(t *testing.T) {
 		t.Fatalf("unexpected parsed options: cfg=%+v rpc=%+v req=%+v", parsed.Config, parsed.RPC, parsed.Requests[0])
 	}
 
-	// Ensure --on-bt-download-complete is rejected as a BitTorrent option.
-	if _, err := compat.ParseArgs([]string{"--no-conf", "--on-bt-download-complete=/bin/true", "https://example.com/a"}); err == nil {
-		t.Fatal("expected error for --on-bt-download-complete")
+	// Ensure --on-bt-download-complete is accepted as a BitTorrent option.
+	if _, err := compat.ParseArgs([]string{"--no-conf", "--on-bt-download-complete=/bin/true", "https://example.com/a"}); err != nil {
+		t.Fatalf("expected --on-bt-download-complete to be accepted, got %v", err)
 	}
 }

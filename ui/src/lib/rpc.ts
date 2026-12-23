@@ -27,6 +27,19 @@ export interface Aria2TaskStatus {
   errorCode?: string;
   errorMessage?: string;
   fileMissing?: boolean;
+  isTorrent?: boolean;
+  infoHash?: string;
+  numSeeders?: string;
+  seeder?: string;
+  bitfield?: string;
+  numPieces?: string;
+  pieceLength?: string;
+  bittorrent?: {
+    info?: { name?: string };
+    comment?: string;
+    creationDate?: number;
+    announceList?: string[][];
+  };
 }
 
 export interface Aria2GlobalStat {
@@ -45,6 +58,7 @@ export interface Aria2Version {
 
 export interface GdlTelemetry {
   downloadSpeed: number;
+  uploadSpeed?: number;
   numActive: number;
   numWaiting: number;
   numStopped: number;
@@ -82,6 +96,37 @@ export interface MirrorStats {
   cooldown?: boolean;
 }
 
+export interface TorrentFileProgress {
+  index: number;
+  path: string;
+  length: number;
+  completedLength: number;
+  selected: boolean;
+}
+
+export interface TorrentPeerInfo {
+  peerId: string;
+  ip: string;
+  port: string;
+  bitfield?: string;
+  amChoking: boolean;
+  peerChoking: boolean;
+  downloadSpeed: number;
+  uploadSpeed: number;
+  seeder: boolean;
+  client?: string;
+}
+
+export interface TorrentTrackerStatus {
+  url: string;
+  status: string;
+  seeders: number;
+  leechers: number;
+  peers: number;
+  lastError?: string;
+  nextAnnounce?: number;
+}
+
 export interface GdlTaskDetail {
   gid: string;
   status: string;
@@ -107,6 +152,19 @@ export interface GdlTaskDetail {
   fileMissing?: boolean;
   segments: SegmentBlock[];
   mirrors: MirrorStats[];
+  isTorrent?: boolean;
+  infoHash?: string;
+  uploadLength?: number;
+  uploadSpeed?: number;
+  numSeeders?: number;
+  seeder?: boolean;
+  bitfield?: string;
+  numPieces?: number;
+  pieceLength?: number;
+  selectFile?: string;
+  torrentFiles?: TorrentFileProgress[];
+  peers?: TorrentPeerInfo[];
+  trackers?: TorrentTrackerStatus[];
 }
 
 export interface GdlCategory {
@@ -227,6 +285,19 @@ export const gdlRpc = {
     metalinkBase64: string,
     options: Record<string, string> = {},
   ) => rpcCall<string[]>(cfg, "aria2.addMetalink", [metalinkBase64, options]),
+
+  addTorrent: (
+    cfg: RpcConfig,
+    torrentBase64: string,
+    webseedUris: string[] = [],
+    options: Record<string, string> = {},
+  ) => rpcCall<string>(cfg, "aria2.addTorrent", [torrentBase64, webseedUris, options]),
+
+  getPeers: (cfg: RpcConfig, gid: string, signal?: AbortSignal) =>
+    rpcCall<TorrentPeerInfo[]>(cfg, "aria2.getPeers", [gid], signal),
+
+  selectFiles: (cfg: RpcConfig, gid: string, spec: string) =>
+    rpcCall<string>(cfg, "gdl.selectFiles", [gid, spec]),
 
   pause: (cfg: RpcConfig, gid: string) =>
     rpcCall<string>(cfg, "aria2.pause", [gid]),

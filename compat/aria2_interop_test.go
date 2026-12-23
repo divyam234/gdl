@@ -59,17 +59,10 @@ func TestAudit100PercentAria2cCLICompat(t *testing.T) {
 	}
 	btOpts["on-bt-download-complete"] = true
 
-	// Every BitTorrent/DHT/seed option must be rejected by default.
-	for opt := range btOpts {
-		if _, err := compat.ParseArgs([]string{"--no-conf", "--" + opt + "=1", "https://example.com/f"}); err == nil {
-			t.Errorf("expected BT option --%s to be rejected", opt)
-		}
-	}
-
-	// Every non-BT option must be recognized (never return "unknown option").
+	// Every aria2c option (both HTTP/FTP/Metalink AND BitTorrent/DHT/seed) must be recognized!
 	var missing []string
 	for opt := range allOpts {
-		if btOpts[opt] || opt == "help" || opt == "version" {
+		if opt == "help" || opt == "version" {
 			continue
 		}
 		// Pick a syntactically valid dummy value for options with validation.
@@ -77,7 +70,7 @@ func TestAudit100PercentAria2cCLICompat(t *testing.T) {
 		switch opt {
 		case "checksum":
 			val = "sha-256=" + strings.Repeat("a", 64)
-		case "input-file", "metalink-file", "conf-path":
+		case "input-file", "metalink-file", "conf-path", "torrent-file":
 			continue // file existence tested separately
 		}
 		_, err := compat.ParseArgs([]string{"--no-conf", "--" + opt + "=" + val, "https://example.com/f"})
@@ -86,7 +79,7 @@ func TestAudit100PercentAria2cCLICompat(t *testing.T) {
 		}
 	}
 	if len(missing) > 0 {
-		t.Fatalf("missing %d non-BT aria2c options: %v", len(missing), missing)
+		t.Fatalf("missing %d aria2c options: %v", len(missing), missing)
 	}
 }
 

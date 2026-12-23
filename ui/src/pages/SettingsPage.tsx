@@ -19,6 +19,7 @@ import {
   Gauge,
   Globe,
   HardDrive,
+  Magnet,
   Moon,
   Palette,
   Plus,
@@ -44,6 +45,7 @@ export type SettingsCategory =
   | "appearance"
   | "categories"
   | "engine"
+  | "bittorrent"
   | "bandwidth"
   | "network"
   | "rpc"
@@ -54,6 +56,7 @@ const VALID_CATEGORIES = new Set<SettingsCategory>([
   "appearance",
   "categories",
   "engine",
+  "bittorrent",
   "bandwidth",
   "network",
   "rpc",
@@ -113,6 +116,66 @@ const CATEGORY_FIELDS: Record<
       placeholder: "adaptive",
       hint: "Hedges away from slow mirrors automatically",
       choices: ["adaptive", "feedback", "inorder"],
+    },
+  ],
+  bittorrent: [
+    {
+      key: "listen-port",
+      label: "BitTorrent Listen Port (--listen-port)",
+      placeholder: "6881-6999",
+      hint: "TCP/UDP port or range for incoming peer & DHT connections",
+    },
+    {
+      key: "bt-max-peers",
+      label: "Max Peers per Torrent (--bt-max-peers)",
+      placeholder: "80",
+      hint: "Maximum simultaneous connected peers per torrent (0 = unlimited)",
+    },
+    {
+      key: "max-overall-upload-limit",
+      label: "Global Upload Speed Limit",
+      placeholder: "0",
+      hint: "0 = unlimited, or e.g. 20M, 500K",
+    },
+    {
+      key: "seed-ratio",
+      label: "Seed Ratio (--seed-ratio)",
+      placeholder: "1.0",
+      hint: "Stop seeding once ratio is reached (0.0 = stop immediately)",
+    },
+    {
+      key: "seed-time",
+      label: "Seed Time in Minutes (--seed-time)",
+      placeholder: "0",
+      hint: "Minimum seeding duration in minutes (0 = disable time limit)",
+    },
+    {
+      key: "enable-dht",
+      label: "Distributed Hash Table (DHT)",
+      placeholder: "true",
+      hint: "BEP 5 trackerless peer discovery over UDP",
+      choices: ["true", "false"],
+    },
+    {
+      key: "enable-peer-exchange",
+      label: "Peer Exchange (PEX)",
+      placeholder: "true",
+      hint: "BEP 11 swarm peer sharing between connected peers",
+      choices: ["true", "false"],
+    },
+    {
+      key: "bt-enable-lpd",
+      label: "Local Peer Discovery (LPD)",
+      placeholder: "true",
+      hint: "BEP 14 multicast LAN peer discovery",
+      choices: ["true", "false"],
+    },
+    {
+      key: "bt-sequential",
+      label: "Sequential Piece Download",
+      placeholder: "false",
+      hint: "Download pieces in order instead of rarest-first (streaming-friendly)",
+      choices: ["false", "true"],
     },
   ],
   bandwidth: [
@@ -232,6 +295,7 @@ const CATEGORIES: Array<{
   { id: "appearance", label: "Appearance & Themes", icon: Palette },
   { id: "categories", label: "Categories", icon: Tag },
   { id: "engine", label: "Engine & Conns", icon: Cpu },
+  { id: "bittorrent", label: "BitTorrent", icon: Magnet },
   { id: "bandwidth", label: "Bandwidth & Queue", icon: Gauge },
   { id: "network", label: "Network, TLS & Proxy", icon: Globe },
   { id: "rpc", label: "RPC & Auth", icon: Server },

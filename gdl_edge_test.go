@@ -114,8 +114,8 @@ func TestFunctionalOptionsAndClientEdgeCases(t *testing.T) {
 	if _, err := client.Do(context.Background(), Request{}); err == nil {
 		t.Fatal("expected error for empty URIs")
 	}
-	if _, err := client.Do(context.Background(), Request{URIs: []string{"magnet:?xt=urn:btih:123"}}); !errors.Is(err, engine.ErrTorrentUnsupported) {
-		t.Fatalf("expected ErrTorrentUnsupported, got %v", err)
+	if _, err := client.Do(context.Background(), Request{URIs: []string{"magnet:?xt=urn:btih:123"}}); err == nil || errors.Is(err, engine.ErrTorrentUnsupported) {
+		t.Fatalf("expected BT parse error for malformed magnet, got %v", err)
 	}
 
 	// OpenStream success & error

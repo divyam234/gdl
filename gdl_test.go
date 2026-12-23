@@ -152,14 +152,15 @@ func TestDownloadMirrorsAdaptiveWithSlowMirror(t *testing.T) {
 	}
 }
 
-func TestRejectTorrentAndMagnet(t *testing.T) {
+func TestInvalidMagnetAndTorrentErrors(t *testing.T) {
+	// BitTorrent is natively supported; invalid magnet URIs return a BT parse error rather than ErrTorrentUnsupported.
 	_, err := gdl.Download(context.Background(), "magnet:?xt=urn:btih:12345", filepath.Join(t.TempDir(), "x"))
-	if !errors.Is(err, engine.ErrTorrentUnsupported) {
-		t.Fatalf("expected ErrTorrentUnsupported, got %v", err)
+	if err == nil || errors.Is(err, engine.ErrTorrentUnsupported) {
+		t.Fatalf("expected BT parse error for malformed magnet, got %v", err)
 	}
-	_, err = gdl.Download(context.Background(), "https://example.com/file.torrent", filepath.Join(t.TempDir(), "x"))
-	if !errors.Is(err, engine.ErrTorrentUnsupported) {
-		t.Fatalf("expected ErrTorrentUnsupported for .torrent, got %v", err)
+	_, err = gdl.Download(context.Background(), filepath.Join(t.TempDir(), "missing.torrent"), filepath.Join(t.TempDir(), "x"))
+	if err == nil || errors.Is(err, engine.ErrTorrentUnsupported) {
+		t.Fatalf("expected file-not-found error for missing .torrent, got %v", err)
 	}
 }
 

@@ -30,8 +30,8 @@ func TestCLIBasicFlagsAndErrors(t *testing.T) {
 	if code := run([]string{"--no-such-option"}); code != compat.ExitOptionError {
 		t.Fatalf("unknown flag exit = %d", code)
 	}
-	if code := run([]string{"magnet:?xt=urn:btih:deadbeef"}); code != compat.ExitOptionError {
-		t.Fatalf("magnet exit = %d", code)
+	if code := run([]string{"magnet:?xt=urn:btih:deadbeef"}); code == compat.ExitOK {
+		t.Fatalf("malformed magnet exit = %d, want non-zero", code)
 	}
 }
 

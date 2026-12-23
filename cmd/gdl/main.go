@@ -24,14 +24,14 @@ import (
 var Version = "dev"
 
 func versionText() string {
-	return fmt.Sprintf(`gdl %s (aria2c-compatible high-performance downloader, no BitTorrent)
-Enabled Features: Work-Stealing Segmented HTTP/1.1, HTTP/2 Batching, Async DNS, GZip, HTTPS, Message Digest, Metalink (HTTP/FTP), FTP, SFTP, JSON-RPC 2.0 (HTTP+WebSocket)
+	return fmt.Sprintf(`gdl %s (aria2c-compatible high-performance HTTP/FTP/SFTP/BitTorrent downloader)
+Enabled Features: Work-Stealing Segmented HTTP/1.1, HTTP/2 Batching, BitTorrent (BEP 3/5/6/9/10/11/14/15/19/23), Async DNS, GZip, HTTPS, Message Digest, Metalink, FTP, SFTP, JSON-RPC 2.0 (HTTP+WebSocket)
 Hash Algorithms: md5, sha-1, sha-224, sha-256, sha-384, sha-512, adler32`, Version)
 }
 
-const helpText = `Usage: gdl [OPTIONS] [URI | METALINK]...
+const helpText = `Usage: gdl [OPTIONS] [URI | MAGNET | TORRENT | METALINK]...
 
-High-performance CLI downloader & Go library with full non-torrent aria2c compatibility.
+High-performance CLI downloader & Go library with full aria2c & BitTorrent compatibility.
 
 Common Options:
   -d, --dir=DIR                      Output directory
@@ -46,6 +46,14 @@ Common Options:
   --checksum=TYPE=DIGEST             Verify digest (md5, sha-1, sha-256, sha-512, adler32)
   --max-overall-download-limit=SPEED Global speed limit (e.g. 10M)
   --max-download-limit=SPEED         Per-download speed limit
+  -T, --torrent-file=FILE            Download from local .torrent file
+  --select-file=INDEXES              Select files in multi-file torrent (e.g. 1,3-5)
+  --seed-ratio=RATIO                 Share ratio before stopping seed (default: 0.0)
+  --seed-time=MINUTES                Minimum seeding time in minutes (default: 0)
+  --bt-max-peers=N                   Max peers per torrent (default: 80)
+  --listen-port=PORT                 BitTorrent incoming TCP port (default: 6881)
+  --bt-sequential[=true|false]       Download torrent pieces sequentially
+  --max-overall-upload-limit=SPEED   Global upload speed limit (e.g. 2M)
   --uri-selector=MODE                inorder, feedback, adaptive (default: adaptive)
   --enable-rpc[=true|false]          Start aria2c-compatible JSON-RPC 2.0 server
   --rpc-listen-port=PORT             RPC port (default: 6800)
