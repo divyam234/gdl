@@ -7,6 +7,7 @@ import {
   Label,
   ListBox,
   Select,
+  Spinner,
   Switch,
   Tabs,
   TextArea,
@@ -15,10 +16,14 @@ import {
 import {
   Download,
   FileUp,
+  FolderTree,
+  Info,
   Layers,
   Link2,
+  Lock,
   Magnet,
   Pause,
+  RefreshCw,
   Tag,
   X,
 } from "lucide-react";
@@ -29,6 +34,9 @@ import {
   useGlobalOptions,
 } from "../hooks/useGdl";
 import { uiActions } from "../store/uiStore";
+import { formatBytes } from "../lib/format";
+import type { TorrentInspectResult } from "../lib/rpc";
+import { buildSelectFileSpec, TorrentFileTree } from "./TorrentFileTree";
 
 interface AddDownloadModalProps {
   open: boolean;
@@ -39,7 +47,7 @@ type ComposerMode = "urls" | "mirrors" | "file";
 export function AddDownloadModal({ open }: AddDownloadModalProps) {
   const { data: globalOpts } = useGlobalOptions();
   const { data: categories = [] } = useCategories();
-  const { addUri, addMetalink, addTorrent, pause } = useDownloadMutations();
+  const { addUri, addMetalink, addTorrent, inspectTorrent, pause } = useDownloadMutations();
 
   const [mode, setMode] = useState<ComposerMode>("urls");
   const [urisText, setUrisText] = useState("");
@@ -48,6 +56,10 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
     size: number;
     base64: string;
   } | null>(null);
+  const [inspectedTorrent, setInspectedTorrent] = useState<TorrentInspectResult | null>(null);
+  const [inspectedSource, setInspectedSource] = useState<string | null>(null);
+  const [selectedFileIndices, setSelectedFileIndices] = useState<Set<number>>(() => new Set());
+  const [inspectError, setInspectError] = useState<string | null>(null);
   const [dir, setDir] = useState("");
   const [out, setOut] = useState("");
   const [category, setCategory] = useState("");
@@ -99,14 +111,57 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
 
   if (!open) return null;
 
+  const parsedLines = urisText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#"));
+
+  const singleTorrentUrl =
+    !pendingTorrent &&
+    parsedLines.length === 1 &&
+    /^https?:\/\/.+\.torrent(\?.*)?$/i.test(parsedLines[0])
+      ? parsedLines[0]
+      : null;
+
+  const isMagnetInput =
+    !pendingTorrent &&
+    parsedLines.some((l) => l.toLowerCase().startsWith("magnet:"));
+
   const isTorrentInput =
     Boolean(pendingTorrent) ||
-    urisText
-      .split(/\r?\n/)
-      .some((l) => {
-        const s = l.trim().toLowerCase();
-        return s.startsWith("magnet:") || s.endsWith(".torrent");
-      });
+    isMagnetInput ||
+    parsedLines.some((l) => l.toLowerCase().endsWith(".torrent"));
+
+  const activeInspection =
+    inspectedTorrent &&
+    ((pendingTorrent && inspectedSource === pendingTorrent.base64) ||
+      (singleTorrentUrl && inspectedSource === singleTorrentUrl))
+      ? inspectedTorrent
+      : null;
+
+  const runInspect = async (source: string) => {
+    setInspectError(null);
+    try {
+      const meta = await inspectTorrent.mutateAsync(source);
+      setInspectedTorrent(meta);
+      setInspectedSource(source);
+      setSelectedFileIndices(new Set(meta.files.map((f) => f.index)));
+      setSelectFile("");
+    } catch (err) {
+      setInspectedTorrent(null);
+      setInspectedSource(null);
+      setSelectedFileIndices(new Set());
+      setInspectError(err instanceof Error ? err.message : "Failed to inspect torrent");
+    }
+  };
+
+  const clearPendingTorrent = () => {
+    setPendingTorrent(null);
+    setInspectedTorrent(null);
+    setInspectedSource(null);
+    setSelectedFileIndices(new Set());
+    setInspectError(null);
+  };
 
   const buildOptions = (): Record<string, string> => {
     const opts: Record<string, string> = {};
@@ -118,7 +173,13 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
     if (checksum.trim()) opts["checksum"] = checksum.trim();
     if (maxSpeed.trim()) opts["max-download-limit"] = maxSpeed.trim();
     if (maxUpload.trim()) opts["max-upload-limit"] = maxUpload.trim();
-    if (selectFile.trim()) opts["select-file"] = selectFile.trim();
+    if (activeInspection && activeInspection.files.length > 0) {
+      if (selectedFileIndices.size > 0 && selectedFileIndices.size < activeInspection.files.length) {
+        opts["select-file"] = buildSelectFileSpec(selectedFileIndices);
+      }
+    } else if (selectFile.trim()) {
+      opts["select-file"] = selectFile.trim();
+    }
     if (seedRatio.trim()) opts["seed-ratio"] = seedRatio.trim();
     if (btSequential) opts["bt-sequential"] = "true";
     if (proxy.trim()) opts["all-proxy"] = proxy.trim();
@@ -133,6 +194,10 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
     if (startPaused) {
       opts["pause"] = "true";
     }
+    if (activeInspection && activeInspection.files.length > 0 && selectedFileIndices.size === 0) {
+      toast.error("Select at least one file from the torrent before starting");
+      return;
+    }
 
     if (pendingTorrent) {
       try {
@@ -143,7 +208,7 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
         if (startPaused) {
           await pause.mutateAsync(gid).catch(() => {});
         }
-        setPendingTorrent(null);
+        clearPendingTorrent();
         setOut("");
         setSelectFile("");
         setCategory("");
@@ -184,6 +249,10 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
       setChecksum("");
       setSelectFile("");
       setCategory("");
+      setInspectedTorrent(null);
+      setInspectedSource(null);
+      setSelectedFileIndices(new Set());
+      setInspectError(null);
       uiActions.setAddModalOpen(false);
     } catch {
       // toast handled by mutation
@@ -208,7 +277,7 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
       const b64 = await readFileAsBase64(file);
       setPendingTorrent({ name: file.name, size: file.size, base64: b64 });
       setMode("file");
-      toast.success(`Loaded torrent: ${file.name}`);
+      void runInspect(b64);
       return;
     }
     if (lower.endsWith(".metalink") || lower.endsWith(".meta4")) {
@@ -235,7 +304,7 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px]">
       <div
-        className="w-full max-w-2xl overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--overlay)] shadow-2xl"
+        className={`w-full ${activeInspection ? "max-w-3xl" : "max-w-2xl"} overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--overlay)] shadow-2xl transition-[max-width] duration-200`}
         role="dialog"
         aria-modal="true"
         aria-label="Add Download"
@@ -295,58 +364,135 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
         <div className="max-h-[74vh] space-y-4 overflow-y-auto px-6 py-5">
           {/* File Dropzone mode or URI Textarea */}
           {mode === "file" ? (
-            <div
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDragActive(true);
-              }}
-              onDragLeave={() => setDragActive(false)}
-              onDrop={handleDrop}
-              onClick={() => fileInputRef.current?.click()}
-              role="button"
-              tabIndex={0}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
+            pendingTorrent ? (
+              <div className="space-y-3">
+                {/* Compact loaded torrent header bar */}
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--accent)]/35 bg-[var(--accent)]/6 px-4 py-3">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)]/15 text-[var(--accent)]">
+                      <FolderTree className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate text-sm font-semibold text-[var(--foreground)]">
+                          {activeInspection?.name || pendingTorrent.name}
+                        </span>
+                        {activeInspection?.private && (
+                          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--warning)]/15 px-2 py-0.5 text-[10px] font-medium text-[var(--warning)]">
+                            <Lock className="h-2.5 w-2.5" />
+                            Private
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[11px] text-[var(--muted)]">
+                        {activeInspection ? (
+                          <>
+                            <span>{formatBytes(activeInspection.totalLength)}</span>
+                            <span>·</span>
+                            <span>
+                              {activeInspection.files.length} file
+                              {activeInspection.files.length === 1 ? "" : "s"}
+                            </span>
+                            <span>·</span>
+                            <span>
+                              {activeInspection.numPieces.toLocaleString()} ×{" "}
+                              {formatBytes(activeInspection.pieceLength)}
+                            </span>
+                            <span>·</span>
+                            <span title={activeInspection.infoHash}>
+                              {activeInspection.infoHash.slice(0, 10)}…
+                            </span>
+                          </>
+                        ) : (
+                          <span>
+                            {(pendingTorrent.size / 1024).toFixed(1)} KiB .torrent metadata
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onPress={() => fileInputRef.current?.click()}
+                    >
+                      <FileUp className="h-3.5 w-3.5" />
+                      Replace
+                    </Button>
+                    <Button
+                      isIconOnly
+                      size="sm"
+                      variant="ghost"
+                      aria-label="Clear torrent file"
+                      onPress={clearPendingTorrent}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                </div>
+
+                {/* Inspection loading, error, or interactive React Aria Tree */}
+                {inspectTorrent.isPending ? (
+                  <div className="flex items-center justify-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] py-10 text-xs text-[var(--muted)]">
+                    <Spinner size="sm" />
+                    <span>Parsing torrent file hierarchy…</span>
+                  </div>
+                ) : inspectError ? (
+                  <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-4 py-3 text-xs text-[var(--danger)]">
+                    <span className="truncate">{inspectError}</span>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onPress={() => void runInspect(pendingTorrent.base64)}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      Retry
+                    </Button>
+                  </div>
+                ) : activeInspection && activeInspection.files.length > 0 ? (
+                  <TorrentFileTree
+                    files={activeInspection.files}
+                    selectedIndices={selectedFileIndices}
+                    onSelectionChange={setSelectedFileIndices}
+                    mode="prestart"
+                    maxHeightClass="max-h-[300px]"
+                    ariaLabel={`Files in ${activeInspection.name}`}
+                  />
+                ) : null}
+              </div>
+            ) : (
+              <div
+                onDragOver={(e) => {
                   e.preventDefault();
-                  fileInputRef.current?.click();
-                }
-              }}
-              className={`flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed px-6 py-10 text-center transition-colors ${
-                dragActive
-                  ? "border-[var(--accent)] bg-[var(--accent)]/10"
-                  : "border-[var(--border)] bg-[var(--surface-secondary)]/50 hover:border-[var(--accent)]/60"
-              }`}
-            >
-              {pendingTorrent ? (
-                <>
-                  <Magnet className="h-7 w-7 text-[var(--accent)]" />
-                  <div className="text-sm font-semibold text-[var(--foreground)]">
-                    {pendingTorrent.name}
-                  </div>
-                  <div className="font-mono text-xs text-[var(--muted)]">
-                    {(pendingTorrent.size / 1024).toFixed(1)} KiB · Ready to start
-                  </div>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onPress={() => setPendingTorrent(null)}
-                  >
-                    <X className="h-3.5 w-3.5" />
-                    Choose another file
-                  </Button>
-                </>
-              ) : (
-                <>
-                  <FileUp className="h-7 w-7 text-[var(--accent)]" />
-                  <div className="text-sm font-medium text-[var(--foreground)]">
-                    Drop a .torrent, .metalink, .meta4, or aria2c -i URL list here
-                  </div>
-                  <div className="text-xs text-[var(--muted)]">
-                    Or click to browse from your filesystem
-                  </div>
-                </>
-              )}
-            </div>
+                  setDragActive(true);
+                }}
+                onDragLeave={() => setDragActive(false)}
+                onDrop={handleDrop}
+                onClick={() => fileInputRef.current?.click()}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    fileInputRef.current?.click();
+                  }
+                }}
+                className={`flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed px-6 py-10 text-center transition-colors ${
+                  dragActive
+                    ? "border-[var(--accent)] bg-[var(--accent)]/10"
+                    : "border-[var(--border)] bg-[var(--surface-secondary)]/50 hover:border-[var(--accent)]/60"
+                }`}
+              >
+                <FileUp className="h-7 w-7 text-[var(--accent)]" />
+                <div className="text-sm font-medium text-[var(--foreground)]">
+                  Drop a .torrent, .metalink, .meta4, or aria2c -i URL list here
+                </div>
+                <div className="text-xs text-[var(--muted)]">
+                  .torrent files automatically open the interactive file tree before starting
+                </div>
+              </div>
+            )
           ) : (
             <div className="space-y-2">
               <div className="flex items-center justify-between">
@@ -364,14 +510,27 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
                     : "Download URIs (one per line, or tab-separated mirrors)"}
                 </Label>
 
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onPress={() => fileInputRef.current?.click()}
-                >
-                  <FileUp className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  Load file
-                </Button>
+                <div className="flex items-center gap-1.5">
+                  {singleTorrentUrl && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      isPending={inspectTorrent.isPending}
+                      onPress={() => void runInspect(singleTorrentUrl)}
+                    >
+                      <FolderTree className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      {activeInspection ? "Re-inspect Files" : "Inspect Files"}
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onPress={() => fileInputRef.current?.click()}
+                  >
+                    <FileUp className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    Load file
+                  </Button>
+                </div>
               </div>
 
               <TextArea
@@ -389,6 +548,35 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
                 className="resize-y font-mono text-xs leading-relaxed"
                 autoFocus
               />
+              {singleTorrentUrl && activeInspection && activeInspection.files.length > 0 && (
+                <div className="space-y-2 pt-1">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--foreground)]">
+                      <FolderTree className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      {activeInspection.name}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInspectedTorrent(null);
+                        setInspectedSource(null);
+                        setSelectedFileIndices(new Set());
+                      }}
+                      className="text-[11px] text-[var(--muted)] hover:text-[var(--foreground)]"
+                    >
+                      Hide tree
+                    </button>
+                  </div>
+                  <TorrentFileTree
+                    files={activeInspection.files}
+                    selectedIndices={selectedFileIndices}
+                    onSelectionChange={setSelectedFileIndices}
+                    mode="prestart"
+                    maxHeightClass="max-h-[280px]"
+                    ariaLabel={`Files in ${activeInspection.name}`}
+                  />
+                </div>
+              )}
             </div>
           )}
 
@@ -548,13 +736,29 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
                 <Magnet className="h-3.5 w-3.5 text-[var(--accent)]" />
                 BitTorrent Options
               </div>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <TextField fullWidth variant="secondary" value={selectFile} onChange={setSelectFile}>
-                  <Label className="text-xs font-medium text-[var(--muted)]">
-                    Select Files (<code className="font-mono">--select-file</code>)
-                  </Label>
-                  <Input placeholder="e.g. 1,3-5 (all)" className="font-mono text-xs" />
-                </TextField>
+              {isMagnetInput && !activeInspection && (
+                <div className="flex items-start gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)]/70 px-3 py-2 text-[11px] text-[var(--muted)]">
+                  <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                  <span>
+                    Magnet links fetch their file list from peers after starting. You can pass{" "}
+                    <code className="font-mono text-[var(--foreground)]">--select-file</code> below
+                    or use the interactive folder tree on the Download Detail page once metadata resolves.
+                  </span>
+                </div>
+              )}
+              <div
+                className={`grid grid-cols-1 gap-3 ${
+                  activeInspection ? "sm:grid-cols-2" : "sm:grid-cols-3"
+                }`}
+              >
+                {!activeInspection && (
+                  <TextField fullWidth variant="secondary" value={selectFile} onChange={setSelectFile}>
+                    <Label className="text-xs font-medium text-[var(--muted)]">
+                      Select Files (<code className="font-mono">--select-file</code>)
+                    </Label>
+                    <Input placeholder="e.g. 1,3-5 (all)" className="font-mono text-xs" />
+                  </TextField>
+                )}
                 <TextField fullWidth variant="secondary" value={seedRatio} onChange={setSeedRatio}>
                   <Label className="text-xs font-medium text-[var(--muted)]">
                     Seed Ratio (<code className="font-mono">--seed-ratio</code>)

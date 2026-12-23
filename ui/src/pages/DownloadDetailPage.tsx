@@ -49,6 +49,7 @@ import {
   formatSpeed,
 } from "../lib/format";
 import { SegmentHeatmap } from "../components/SegmentBar";
+import { TorrentFileTree } from "../components/TorrentFileTree";
 import { uiActions } from "../store/uiStore";
 
 type DetailTab = "segments" | "files" | "http" | "options";
@@ -198,19 +199,6 @@ export function DownloadDetailPage() {
     changeTaskOption.mutate({ gid, options });
   };
 
-  const handleToggleTorrentFile = (idx: number) => {
-    if (!detail?.torrentFiles) return;
-    const current = new Set(
-      selectedFileSet ??
-        detail.torrentFiles.filter((f) => f.selected).map((f) => f.index),
-    );
-    if (current.has(idx)) {
-      current.delete(idx);
-    } else {
-      current.add(idx);
-    }
-    setSelectedFileSet(current);
-  };
 
   const handleApplyFileSelection = () => {
     if (!gid || !detail?.torrentFiles) return;
@@ -819,80 +807,49 @@ export function DownloadDetailPage() {
                 </div>
               </div>
 
-              {isTorrent && detail.torrentFiles && detail.torrentFiles.length > 0 && (
-                <div className="space-y-2.5 pt-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
-                      Torrent Contents ({detail.torrentFiles.length} file
-                      {detail.torrentFiles.length === 1 ? "" : "s"})
-                    </h3>
-                    <div className="flex items-center gap-2">
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onPress={() =>
-                          setSelectedFileSet(
-                            new Set(detail.torrentFiles!.map((f) => f.index)),
-                          )
-                        }
-                      >
-                        Select All
-                      </Button>
+              {isTorrent && detail.torrentFiles && detail.torrentFiles.length > 0 && (() => {
+                const effectiveSelected =
+                  selectedFileSet ??
+                  new Set(detail.torrentFiles.filter((f) => f.selected).map((f) => f.index));
+                return (
+                  <div className="space-y-2.5 pt-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
+                        Torrent Contents ({detail.torrentFiles.length} file
+                        {detail.torrentFiles.length === 1 ? "" : "s"})
+                      </h3>
                       {selectedFileSet !== null && (
-                        <Button
-                          size="sm"
-                          variant="primary"
-                          isPending={selectFiles.isPending}
-                          onPress={handleApplyFileSelection}
-                        >
-                          <Save className="h-3.5 w-3.5" />
-                          Apply Selection
-                        </Button>
+                        <div className="flex items-center gap-2">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onPress={() => setSelectedFileSet(null)}
+                          >
+                            Reset
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            isPending={selectFiles.isPending}
+                            onPress={handleApplyFileSelection}
+                          >
+                            <Save className="h-3.5 w-3.5" />
+                            Apply Selection
+                          </Button>
+                        </div>
                       )}
                     </div>
+                    <TorrentFileTree
+                      files={detail.torrentFiles}
+                      selectedIndices={effectiveSelected}
+                      onSelectionChange={setSelectedFileSet}
+                      mode="live"
+                      maxHeightClass="max-h-[460px]"
+                      ariaLabel="Torrent files"
+                    />
                   </div>
-                  <div className="gdl-card divide-y divide-[var(--separator)] text-xs">
-                    {detail.torrentFiles.map((f) => {
-                      const isChecked = selectedFileSet
-                        ? selectedFileSet.has(f.index)
-                        : f.selected;
-                      const filePct =
-                        f.length > 0
-                          ? Math.min(100, (f.completedLength / f.length) * 100)
-                          : 0;
-                      return (
-                        <label
-                          key={f.index}
-                          className="flex cursor-pointer items-center gap-3 px-4 py-2.5 hover:bg-[var(--surface-secondary)]/50"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={isChecked}
-                            onChange={() => handleToggleTorrentFile(f.index)}
-                            className="h-3.5 w-3.5 rounded accent-[var(--accent)]"
-                          />
-                          <div className="min-w-0 flex-1 space-y-1">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="truncate font-mono text-[var(--foreground)]">
-                                {f.index}. {f.path}
-                              </span>
-                              <span className="shrink-0 font-mono text-[11px] text-[var(--muted)] tabular-nums">
-                                {formatBytes(f.completedLength)} / {formatBytes(f.length)} ({filePct.toFixed(0)}%)
-                              </span>
-                            </div>
-                            <div className="h-1 w-full overflow-hidden rounded-full bg-[var(--surface-secondary)]">
-                              <div
-                                className="h-full rounded-full bg-[var(--accent)] transition-all"
-                                style={{ width: `${filePct}%` }}
-                              />
-                            </div>
-                          </div>
-                        </label>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
+                );
+              })()}
             </section>
           )}
 

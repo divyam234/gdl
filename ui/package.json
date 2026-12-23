@@ -20,6 +20,7 @@
     "@tanstack/react-store": "^0.8.0",
     "lucide-react": "^0.555.0",
     "react": "^19.2.0",
+    "react-aria-components": "^1.23.0",
     "react-dom": "^19.2.0",
     "sonner": "^2.0.7"
   },

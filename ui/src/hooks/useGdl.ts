@@ -206,6 +206,11 @@ export function useDownloadMutations() {
     onError: (err: Error) => toast.error(err.message),
   });
 
+  const inspectTorrent = useMutation({
+    mutationFn: (source: string) => gdlRpc.inspectTorrent(cfg, source),
+    onError: (err: Error) => toast.error(err.message),
+  });
+
   const pause = useMutation({
     mutationFn: (gid: string) => gdlRpc.pause(cfg, gid),
     onSuccess: (_res, gid) => {
@@ -374,6 +379,7 @@ export function useDownloadMutations() {
     addMetalink,
     addTorrent,
     selectFiles,
+    inspectTorrent,
     pause,
     unpause,
     remove,

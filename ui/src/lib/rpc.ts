@@ -104,6 +104,27 @@ export interface TorrentFileProgress {
   selected: boolean;
 }
 
+export interface TorrentInspectFile {
+  index: number;
+  path: string;
+  length: number;
+}
+
+export interface TorrentInspectResult {
+  name: string;
+  infoHash: string;
+  totalLength: number;
+  pieceLength: number;
+  numPieces: number;
+  isMultiFile: boolean;
+  private: boolean;
+  comment?: string;
+  createdBy?: string;
+  creationDate?: number;
+  trackers?: string[];
+  files: TorrentInspectFile[];
+}
+
 export interface TorrentPeerInfo {
   peerId: string;
   ip: string;
@@ -298,6 +319,9 @@ export const gdlRpc = {
 
   selectFiles: (cfg: RpcConfig, gid: string, spec: string) =>
     rpcCall<string>(cfg, "gdl.selectFiles", [gid, spec]),
+
+  inspectTorrent: (cfg: RpcConfig, source: string, signal?: AbortSignal) =>
+    rpcCall<TorrentInspectResult>(cfg, "gdl.inspectTorrent", [source], signal),
 
   pause: (cfg: RpcConfig, gid: string) =>
     rpcCall<string>(cfg, "aria2.pause", [gid]),

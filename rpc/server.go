@@ -287,7 +287,7 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 			"aria2.shutdown", "aria2.forceShutdown",
 			"system.multicall", "system.listMethods", "system.listNotifications",
 			"gdl.getTelemetry", "gdl.tellTaskDetail", "gdl.exportConfig",
-			"gdl.listCategories", "gdl.saveCategory", "gdl.deleteCategory", "gdl.editTask", "gdl.deleteTask", "gdl.pruneMissing", "gdl.selectFiles",
+			"gdl.listCategories", "gdl.saveCategory", "gdl.deleteCategory", "gdl.editTask", "gdl.deleteTask", "gdl.pruneMissing", "gdl.selectFiles", "gdl.inspectTorrent",
 		}
 	case "system.listNotifications":
 		result = []string{
@@ -316,6 +316,8 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 		result = map[string]any{"removed": s.mgr.PruneMissing()}
 	case "gdl.selectFiles":
 		result, err = s.methodSelectFiles(params)
+	case "gdl.inspectTorrent":
+		result, err = s.methodInspectTorrent(params)
 	default:
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "Method not found: " + req.Method}}
 	}
@@ -927,6 +929,106 @@ func (s *Server) methodSelectFiles(params []json.RawMessage) (string, error) {
 		return "", err
 	}
 	return "OK", nil
+}
+
+type torrentInspectFile struct {
+	Index  int    `json:"index"`
+	Path   string `json:"path"`
+	Length int64  `json:"length"`
+}
+
+type torrentInspectResult struct {
+	Name         string               `json:"name"`
+	InfoHash     string               `json:"infoHash"`
+	TotalLength  int64                `json:"totalLength"`
+	PieceLength  int64                `json:"pieceLength"`
+	NumPieces    int                  `json:"numPieces"`
+	IsMultiFile  bool                 `json:"isMultiFile"`
+	Private      bool                 `json:"private"`
+	Comment      string               `json:"comment,omitempty"`
+	CreatedBy    string               `json:"createdBy,omitempty"`
+	CreationDate int64                `json:"creationDate,omitempty"`
+	Trackers     []string             `json:"trackers,omitempty"`
+	Files        []torrentInspectFile `json:"files"`
+}
+
+func (s *Server) methodInspectTorrent(params []json.RawMessage) (*torrentInspectResult, error) {
+	if len(params) == 0 {
+		return nil, fmt.Errorf("missing torrent parameter")
+	}
+	var src string
+	if err := json.Unmarshal(params[0], &src); err != nil {
+		return nil, fmt.Errorf("invalid torrent parameter: %w", err)
+	}
+	src = strings.TrimSpace(src)
+	if src == "" {
+		return nil, fmt.Errorf("empty torrent parameter")
+	}
+
+	var torrentBytes []byte
+	var err error
+	if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
+		if rerr != nil {
+			return nil, fmt.Errorf("invalid torrent URL: %w", rerr)
+		}
+		resp, herr := http.DefaultClient.Do(req)
+		if herr != nil {
+			return nil, fmt.Errorf("fetch torrent URL: %w", herr)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("fetch torrent URL: HTTP %d", resp.StatusCode)
+		}
+		const maxTorrentSize = 32 << 20
+		torrentBytes, err = io.ReadAll(io.LimitReader(resp.Body, maxTorrentSize+1))
+		if err != nil {
+			return nil, fmt.Errorf("read torrent response: %w", err)
+		}
+		if int64(len(torrentBytes)) > maxTorrentSize {
+			return nil, fmt.Errorf("torrent file exceeds %d bytes limit", maxTorrentSize)
+		}
+	} else {
+		torrentBytes, err = base64.StdEncoding.DecodeString(src)
+		if err != nil {
+			return nil, fmt.Errorf("decode torrent base64: %w", err)
+		}
+	}
+
+	meta, err := bt.ParseMetainfo(torrentBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	files := make([]torrentInspectFile, 0, len(meta.Files))
+	for _, f := range meta.Files {
+		p := strings.Join(f.Path, "/")
+		if p == "" {
+			p = meta.Name
+		}
+		files = append(files, torrentInspectFile{
+			Index:  f.Index,
+			Path:   p,
+			Length: f.Length,
+		})
+	}
+
+	return &torrentInspectResult{
+		Name:         meta.Name,
+		InfoHash:     meta.InfoHash.Hex(),
+		TotalLength:  meta.TotalLength,
+		PieceLength:  meta.PieceLength,
+		NumPieces:    meta.NumPieces(),
+		IsMultiFile:  meta.IsMultiFile,
+		Private:      meta.Private,
+		Comment:      meta.Comment,
+		CreatedBy:    meta.CreatedBy,
+		CreationDate: meta.CreationDate,
+		Trackers:     meta.Trackers(),
+		Files:        files,
+	}, nil
 }
 
 func (s *Server) methodGetOption(params []json.RawMessage) (map[string]string, error) {

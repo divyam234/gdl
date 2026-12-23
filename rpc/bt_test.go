@@ -202,3 +202,87 @@ func TestRPCBitTorrentAddTorrentAndStatus(t *testing.T) {
 		t.Fatalf("SHA-256 mismatch on RPC torrent download")
 	}
 }
+
+func TestRPCInspectTorrentMultiFileAndURL(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "Season1")
+	if err := os.MkdirAll(filepath.Join(root, "Subs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "ep01.mkv"), bytes.Repeat([]byte("a"), 2048), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "Subs", "ep01.srt"), bytes.Repeat([]byte("b"), 512), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	torrentBytes, meta, err := bt.BuildTorrent(root, 16<<10, []string{"http://tracker.example/announce"}, "test-comment")
+	if err != nil {
+		t.Fatalf("BuildTorrent: %v", err)
+	}
+
+	torrentSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-bittorrent")
+		_, _ = w.Write(torrentBytes)
+	}))
+	defer torrentSrv.Close()
+
+	cfg := gdl.DefaultConfig()
+	cfg.Dir = t.TempDir()
+	client, err := gdl.NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	mgr := gdl.NewManager(client)
+	defer mgr.Shutdown()
+	srv := httptest.NewServer(rpc.NewServer(mgr, rpc.Options{AllowOriginAll: true, Version: "test"}))
+	defer srv.Close()
+
+	callInspect := func(src string) map[string]any {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      "1",
+			"method":  "gdl.inspectTorrent",
+			"params":  []any{src},
+		})
+		resp, err := http.Post(srv.URL+"/jsonrpc", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("inspectTorrent HTTP: %v", err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if out["error"] != nil {
+			t.Fatalf("inspectTorrent error: %v", out["error"])
+		}
+		return out["result"].(map[string]any)
+	}
+
+	// 1. Base64 inspection
+	resB64 := callInspect(base64.StdEncoding.EncodeToString(torrentBytes))
+	if resB64["name"] != "Season1" {
+		t.Fatalf("name = %v, want Season1", resB64["name"])
+	}
+	if resB64["infoHash"] != meta.InfoHash.Hex() {
+		t.Fatalf("infoHash = %v, want %s", resB64["infoHash"], meta.InfoHash.Hex())
+	}
+	if resB64["isMultiFile"] != true {
+		t.Fatalf("isMultiFile = %v, want true", resB64["isMultiFile"])
+	}
+	files := resB64["files"].([]any)
+	if len(files) != 2 {
+		t.Fatalf("files len = %d, want 2", len(files))
+	}
+
+	// 2. Remote .torrent URL inspection
+	resURL := callInspect(torrentSrv.URL + "/Season1.torrent")
+	if resURL["infoHash"] != meta.InfoHash.Hex() {
+		t.Fatalf("URL inspect infoHash = %v, want %s", resURL["infoHash"], meta.InfoHash.Hex())
+	}
+	if len(resURL["files"].([]any)) != 2 {
+		t.Fatalf("URL inspect files len = %d, want 2", len(resURL["files"].([]any)))
+	}
+}
