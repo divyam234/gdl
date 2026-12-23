@@ -129,6 +129,31 @@ CREATE TABLE IF NOT EXISTS categories (
 			return nil
 		},
 	},
+	{
+		version: 5,
+		name:    "add_per_task_extended_options",
+		up: func(tx *sql.Tx) error {
+			cols := []struct {
+				name string
+				def  string
+			}{
+				{"upload_limit", "INTEGER NOT NULL DEFAULT 0"},
+				{"seed_ratio", "REAL"},
+				{"seed_time_ns", "INTEGER"},
+				{"bt_sequential", "INTEGER"},
+				{"bt_max_peers", "INTEGER NOT NULL DEFAULT 0"},
+				{"checksum", "TEXT NOT NULL DEFAULT ''"},
+				{"headers_json", "TEXT NOT NULL DEFAULT ''"},
+				{"all_proxy", "TEXT NOT NULL DEFAULT ''"},
+			}
+			for _, c := range cols {
+				if err := addColumnIfMissing(tx, "downloads", c.name, c.def); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	},
 }
 
 func runMigrations(db *sql.DB) error {

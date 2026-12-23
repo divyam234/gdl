@@ -79,27 +79,43 @@ func NewClient(cfg Config) (*Client, error) {
 		netrc, _ = engine.LoadNetrc(cfg.NetrcPath)
 	}
 
-	trCfg := engine.TransportConfig{
-		ConnectTimeout:   cfg.ConnectTimeout,
-		Timeout:          cfg.Timeout,
-		DisableIPv6:      cfg.DisableIPv6,
-		Interface:        cfg.Interface,
-		CheckCertificate: cfg.CheckCertificate,
-		CACertPath:       cfg.CACertPath,
-		ClientCertPath:   cfg.ClientCertPath,
-		ClientKeyPath:    cfg.ClientKeyPath,
-		AllProxy:         cfg.AllProxy,
-		AllProxyUser:     cfg.AllProxyUser,
-		AllProxyPasswd:   cfg.AllProxyPasswd,
-		HTTPProxy:        cfg.HTTPProxy,
-		HTTPProxyUser:    cfg.HTTPProxyUser,
-		HTTPProxyPasswd:  cfg.HTTPProxyPasswd,
-		HTTPSProxy:       cfg.HTTPSProxy,
-		HTTPSProxyUser:   cfg.HTTPSProxyUser,
-		HTTPSProxyPasswd: cfg.HTTPSProxyPasswd,
-		NoProxy:          cfg.NoProxy,
-		MinTLSVersion:    cfg.MinTLSVersion,
-		DisableKeepAlive: cfg.DisableKeepAlive,
+	http1Client, http2Client, err := buildHTTPClients(cfg, jar)
+	if err != nil {
+		return nil, err
+	}
+
+	return &Client{
+		cfg:           cfg,
+		globalLimiter: ratelimit.New(cfg.GlobalRateLimit),
+		http1Client:   http1Client,
+		http2Client:   http2Client,
+		cookieJar:     jar,
+		netrc:         netrc,
+	}, nil
+}
+
+func makeTransportConfig(cfg Config) engine.TransportConfig {
+	return engine.TransportConfig{
+		ConnectTimeout:       cfg.ConnectTimeout,
+		Timeout:              cfg.Timeout,
+		DisableIPv6:          cfg.DisableIPv6,
+		Interface:            cfg.Interface,
+		CheckCertificate:     cfg.CheckCertificate,
+		CACertPath:           cfg.CACertPath,
+		ClientCertPath:       cfg.ClientCertPath,
+		ClientKeyPath:        cfg.ClientKeyPath,
+		AllProxy:             cfg.AllProxy,
+		AllProxyUser:         cfg.AllProxyUser,
+		AllProxyPasswd:       cfg.AllProxyPasswd,
+		HTTPProxy:            cfg.HTTPProxy,
+		HTTPProxyUser:        cfg.HTTPProxyUser,
+		HTTPProxyPasswd:      cfg.HTTPProxyPasswd,
+		HTTPSProxy:           cfg.HTTPSProxy,
+		HTTPSProxyUser:       cfg.HTTPSProxyUser,
+		HTTPSProxyPasswd:     cfg.HTTPSProxyPasswd,
+		NoProxy:              cfg.NoProxy,
+		MinTLSVersion:        cfg.MinTLSVersion,
+		DisableKeepAlive:     cfg.DisableKeepAlive,
 		MaxConnsPerHost:      max(cfg.MaxConnPerServer*cfg.MaxConcurrent, 64),
 		RecvBufSize:          cfg.SocketRecvBufSize,
 		DSCP:                 cfg.DSCP,
@@ -110,33 +126,29 @@ func NewClient(cfg Config) (*Client, error) {
 		ProxyMethod:          cfg.ProxyMethod,
 		EnableHTTPPipelining: cfg.EnableHTTPPipelining,
 	}
+}
 
+func buildHTTPClients(cfg Config, jar http.CookieJar) (http1Client, http2Client *http.Client, err error) {
+	trCfg := makeTransportConfig(cfg)
 	tr1Cfg := trCfg
 	tr1Cfg.ForceHTTP1 = true
 	tr1, err := engine.BuildTransport(tr1Cfg)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	http1Client = &http.Client{Transport: tr1, Jar: jar}
 
-	var http2Client *http.Client
 	if cfg.UseHTTP2Batch {
 		tr2Cfg := trCfg
 		tr2Cfg.ForceHTTP1 = false
 		tr2, err := engine.BuildTransport(tr2Cfg)
 		if err != nil {
-			return nil, err
+			tr1.CloseIdleConnections()
+			return nil, nil, err
 		}
 		http2Client = &http.Client{Transport: tr2, Jar: jar}
 	}
-
-	return &Client{
-		cfg:           cfg,
-		globalLimiter: ratelimit.New(cfg.GlobalRateLimit),
-		http1Client:   &http.Client{Transport: tr1, Jar: jar},
-		http2Client:   http2Client,
-		cookieJar:     jar,
-		netrc:         netrc,
-	}, nil
+	return http1Client, http2Client, nil
 }
 
 // Download is a convenience one-liner that downloads rawURL to destPath (or directory if destPath is empty).
@@ -192,13 +204,42 @@ func (c *Client) ConfigSnapshot() Config {
 	return c.cfg
 }
 
-// UpdateConfig atomically updates the client's Config under the write lock.
+// UpdateConfig atomically updates the client's Config under the write lock,
+// rebuilding pooled HTTP transports if proxy, timeout, or concurrency settings changed.
 func (c *Client) UpdateConfig(fn func(*Config)) {
 	c.mu.Lock()
+	before := c.cfg
 	fn(&c.cfg)
-	limit := c.cfg.GlobalRateLimit
+	after := c.cfg
+	limit := after.GlobalRateLimit
+	jar := c.cookieJar
+	needRebuild := before.AllProxy != after.AllProxy ||
+		before.HTTPProxy != after.HTTPProxy ||
+		before.HTTPSProxy != after.HTTPSProxy ||
+		before.NoProxy != after.NoProxy ||
+		before.ConnectTimeout != after.ConnectTimeout ||
+		before.Timeout != after.Timeout ||
+		before.MaxConnPerServer != after.MaxConnPerServer ||
+		before.MaxConcurrent != after.MaxConcurrent
+	var old1, old2 *http.Client
+	if needRebuild {
+		if h1, h2, err := buildHTTPClients(after, jar); err == nil {
+			old1, old2 = c.http1Client, c.http2Client
+			c.http1Client, c.http2Client = h1, h2
+		}
+	}
 	c.mu.Unlock()
 	c.globalLimiter.SetLimit(limit)
+	if old1 != nil {
+		if tr, ok := old1.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
+	if old2 != nil {
+		if tr, ok := old2.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
 }
 
 // Do executes a single Request synchronously using the appropriate protocol handler.
@@ -299,6 +340,7 @@ func (c *Client) doRemoteMetalink(ctx context.Context, req Request) (*Result, er
 func (c *Client) doBitTorrent(ctx context.Context, req Request) (*Result, error) {
 	c.mu.RLock()
 	cfg := c.cfg
+	http1 := c.http1Client
 	c.mu.RUnlock()
 
 	seedRatio := cfg.SeedRatio
@@ -313,7 +355,7 @@ func (c *Client) doBitTorrent(ctx context.Context, req Request) (*Result, error)
 	if maxUpload <= 0 {
 		maxUpload = cfg.GlobalUploadLimit
 	}
-	maxDownload := req.RateLimit
+	maxDownload := coalesceInt64(req.RateLimit, cfg.DefaultRateLimit)
 	if maxDownload <= 0 {
 		maxDownload = cfg.GlobalRateLimit
 	}
@@ -343,7 +385,7 @@ func (c *Client) doBitTorrent(ctx context.Context, req Request) (*Result, error)
 		MaxDownloadSpeed:         maxDownload,
 		MaxUploadSpeed:           maxUpload,
 		InitialUploaded:          req.InitialUploaded,
-		HTTPClient:               c.http1Client,
+		HTTPClient:               http1,
 		ExtraTrackers:            extraTrackers,
 		ExcludeTrackers:          excludeTrackers,
 		TrackerConnectTimeout:    cfg.BTTrackerConnectTimeout,
@@ -507,7 +549,28 @@ func (c *Client) doBitTorrent(ctx context.Context, req Request) (*Result, error)
 func (c *Client) doHTTP(ctx context.Context, req Request) (*Result, error) {
 	c.mu.RLock()
 	cfg := c.cfg
+	http1 := c.http1Client
+	http2 := c.http2Client
 	c.mu.RUnlock()
+
+	if req.AllProxy != "" && req.AllProxy != cfg.AllProxy {
+		trCfg := makeTransportConfig(cfg)
+		trCfg.AllProxy = req.AllProxy
+		tr1Cfg := trCfg
+		tr1Cfg.ForceHTTP1 = true
+		if tr1, err := engine.BuildTransport(tr1Cfg); err == nil {
+			defer tr1.CloseIdleConnections()
+			http1 = &http.Client{Transport: tr1, Jar: c.cookieJar}
+		}
+		if http2 != nil {
+			tr2Cfg := trCfg
+			tr2Cfg.ForceHTTP1 = false
+			if tr2, err := engine.BuildTransport(tr2Cfg); err == nil {
+				defer tr2.CloseIdleConnections()
+				http2 = &http.Client{Transport: tr2, Jar: c.cookieJar}
+			}
+		}
+	}
 
 	jcfg := engine.JobConfig{
 		URIs:            req.URIs,
@@ -564,14 +627,14 @@ func (c *Client) doHTTP(ctx context.Context, req Request) (*Result, error) {
 		GlobalLimiter:          c.globalLimiter,
 		CookieJar:              c.cookieJar,
 		Netrc:                  c.netrc,
-		HTTP1Client:            c.http1Client,
-		HTTP2Client:            c.http2Client,
+		HTTP1Client:            http1,
+		HTTP2Client:            http2,
 		UseHTTP2:               req.UseHTTP2 || cfg.UseHTTP2Batch,
 		OnProgress:             req.OnProgress,
 		ProgressTick:           req.ProgressTick,
 	}
-	if req.RateLimit > 0 {
-		jcfg.JobLimiter = ratelimit.New(req.RateLimit)
+	if effLimit := coalesceInt64(req.RateLimit, cfg.DefaultRateLimit); effLimit > 0 {
+		jcfg.JobLimiter = ratelimit.New(effLimit)
 	}
 	res, err := engine.Execute(ctx, jcfg)
 	if err == nil && cfg.SaveCookiesPath != "" {

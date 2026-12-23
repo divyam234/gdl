@@ -59,9 +59,16 @@ func ParseSelectFile(spec string, numFiles int) ([]bool, error) {
 type FileProgress struct {
 	Index           int    `json:"index"`
 	Path            string `json:"path"`
+	RelPath         string `json:"relPath,omitempty"`
 	Length          int64  `json:"length"`
 	CompletedLength int64  `json:"completedLength"`
 	Selected        bool   `json:"selected"`
+}
+
+type openFile struct {
+	f       *os.File
+	inUse   int32
+	evicted bool
 }
 
 // Storage manages multi-file disk I/O, piece verification, selective downloads, and fast-resume state.
@@ -73,7 +80,7 @@ type Storage struct {
 	resumePath string
 
 	mu              sync.RWMutex
-	files           []*os.File
+	files           []*openFile
 	filePaths       []string
 	primaryPath     string
 	selected        []bool // per file
@@ -191,7 +198,7 @@ func OpenStorageWithOptions(meta *Metainfo, baseDir string, opts StorageOptions)
 		outName:       engine.ExpandPath(strings.TrimSpace(opts.Out)),
 		allocMode:     opts.AllocMode,
 		resumePath:    ResumePath(baseDir, meta.InfoHash.Hex()),
-		files:         make([]*os.File, len(meta.Files)),
+		files:         make([]*openFile, len(meta.Files)),
 		filePaths:     filePaths,
 		primaryPath:   primaryPath,
 		selected:      sel,
@@ -274,12 +281,16 @@ func (s *Storage) Close() error {
 		_ = s.saveResumeLocked(s.resumeUploaded)
 	}
 	var firstErr error
-	for i, f := range s.files {
-		if f != nil {
-			if err := f.Close(); err != nil && firstErr == nil {
-				firstErr = err
-			}
+	for i, of := range s.files {
+		if of != nil {
 			s.files[i] = nil
+			if of.inUse == 0 {
+				if err := of.f.Close(); err != nil && firstErr == nil {
+					firstErr = err
+				}
+			} else {
+				of.evicted = true
+			}
 		}
 	}
 	return firstErr
@@ -297,7 +308,7 @@ func (s *Storage) PrimaryPath() string {
 	return s.primaryPath
 }
 
-func (s *Storage) ensureFileOpenLocked(idx int) (*os.File, error) {
+func (s *Storage) ensureFileOpenLocked(idx int) (*openFile, error) {
 	if s.files[idx] != nil {
 		return s.files[idx], nil
 	}
@@ -305,8 +316,12 @@ func (s *Storage) ensureFileOpenLocked(idx int) (*os.File, error) {
 		evict := s.openOrder[0]
 		s.openOrder = s.openOrder[1:]
 		if old := s.files[evict]; old != nil {
-			_ = old.Close()
 			s.files[evict] = nil
+			if old.inUse == 0 {
+				_ = old.f.Close()
+			} else {
+				old.evicted = true
+			}
 		}
 	}
 	p := s.filePaths[idx]
@@ -329,11 +344,12 @@ func (s *Storage) ensureFileOpenLocked(idx int) (*os.File, error) {
 			}
 		}
 	}
-	s.files[idx] = f
+	of := &openFile{f: f}
+	s.files[idx] = of
 	if s.maxOpenFiles > 0 {
 		s.openOrder = append(s.openOrder, idx)
 	}
-	return f, nil
+	return of, nil
 }
 
 func (s *Storage) ensureSelectedFilesOpenLocked() error {
@@ -435,9 +451,10 @@ func (s *Storage) WritePiece(index int, data []byte) error {
 	pieceStart := int64(index) * s.meta.PieceLength
 	pieceEnd := pieceStart + expectedLen
 
-	// Resolve open file handles under lock, then perform pwrite64 (WriteAt) lock-free in parallel!
+	// Acquire ref-counted file handles under lock, then perform pwrite64 (WriteAt) lock-free in parallel!
+	// Ref-counting ensures maxOpenFiles eviction or Close never closes a handle mid-WriteAt.
 	type writeOp struct {
-		f       *os.File
+		of      *openFile
 		path    string
 		slice   []byte
 		fileOff int64
@@ -445,12 +462,11 @@ func (s *Storage) WritePiece(index int, data []byte) error {
 	var opsBuf [4]writeOp
 	ops := opsBuf[:0]
 
-	s.mu.RLock()
+	s.mu.Lock()
 	if s.closed {
-		s.mu.RUnlock()
+		s.mu.Unlock()
 		return errors.New("bt: storage closed")
 	}
-	needOpen := false
 	for fi, fs := range s.meta.Files {
 		fStart := fs.Offset
 		fEnd := fStart + fs.Length
@@ -465,60 +481,42 @@ func (s *Storage) WritePiece(index int, data []byte) error {
 		if ovEnd <= ovStart || !s.selected[fi] {
 			continue
 		}
-		f := s.files[fi]
-		if f == nil {
-			needOpen = true
-			break
+		of, err := s.ensureFileOpenLocked(fi)
+		if err != nil {
+			for _, prev := range ops {
+				prev.of.inUse--
+				if prev.of.evicted && prev.of.inUse == 0 {
+					_ = prev.of.f.Close()
+				}
+			}
+			s.mu.Unlock()
+			return err
 		}
+		of.inUse++
 		bufOff := ovStart - pieceStart
 		ops = append(ops, writeOp{
-			f:       f,
+			of:      of,
 			path:    s.filePaths[fi],
 			slice:   data[bufOff : bufOff+(ovEnd-ovStart)],
 			fileOff: ovStart - fStart,
 		})
 	}
-	s.mu.RUnlock()
+	s.mu.Unlock()
 
-	if needOpen {
-		ops = ops[:0]
+	releaseOps := func() {
 		s.mu.Lock()
-		if s.closed {
-			s.mu.Unlock()
-			return errors.New("bt: storage closed")
-		}
-		for fi, fs := range s.meta.Files {
-			fStart := fs.Offset
-			fEnd := fStart + fs.Length
-			if fEnd <= pieceStart {
-				continue
+		for _, op := range ops {
+			op.of.inUse--
+			if op.of.evicted && op.of.inUse == 0 {
+				_ = op.of.f.Close()
 			}
-			if fStart >= pieceEnd {
-				break
-			}
-			ovStart := max(pieceStart, fStart)
-			ovEnd := min(pieceEnd, fEnd)
-			if ovEnd <= ovStart || !s.selected[fi] {
-				continue
-			}
-			f, err := s.ensureFileOpenLocked(fi)
-			if err != nil {
-				s.mu.Unlock()
-				return err
-			}
-			bufOff := ovStart - pieceStart
-			ops = append(ops, writeOp{
-				f:       f,
-				path:    s.filePaths[fi],
-				slice:   data[bufOff : bufOff+(ovEnd-ovStart)],
-				fileOff: ovStart - fStart,
-			})
 		}
 		s.mu.Unlock()
 	}
+	defer releaseOps()
 
 	for _, op := range ops {
-		if _, err := op.f.WriteAt(op.slice, op.fileOff); err != nil {
+		if _, err := op.of.f.WriteAt(op.slice, op.fileOff); err != nil {
 			return fmt.Errorf("bt: write piece %d to %s: %w", index, op.path, err)
 		}
 	}
@@ -593,13 +591,13 @@ func (s *Storage) ReadBlock(index, begin, length int) ([]byte, error) {
 		if ovEnd <= ovStart {
 			continue
 		}
-		f, err := s.ensureFileOpenLocked(fi)
+		of, err := s.ensureFileOpenLocked(fi)
 		if err != nil {
 			return nil, err
 		}
 		bufOff := ovStart - absStart
 		fileOff := ovStart - fStart
-		n, err := f.ReadAt(out[bufOff:bufOff+(ovEnd-ovStart)], fileOff)
+		n, err := of.f.ReadAt(out[bufOff:bufOff+(ovEnd-ovStart)], fileOff)
 		if err != nil && err != io.EOF {
 			return nil, err
 		}
@@ -765,9 +763,14 @@ func (s *Storage) FilesProgress() []FileProgress {
 		if comp > fs.Length {
 			comp = fs.Length
 		}
+		relPath := strings.Join(fs.Path, "/")
+		if relPath == "" {
+			relPath = s.meta.Name
+		}
 		out[i] = FileProgress{
 			Index:           fs.Index,
 			Path:            s.filePaths[i],
+			RelPath:         relPath,
 			Length:          fs.Length,
 			CompletedLength: comp,
 			Selected:        s.selected[i],
@@ -1074,9 +1077,14 @@ func InspectOfflineSnapshot(
 		if comp > fs.Length {
 			comp = fs.Length
 		}
+		relPath := strings.Join(fs.Path, "/")
+		if relPath == "" {
+			relPath = meta.Name
+		}
 		files[i] = FileProgress{
 			Index:           fs.Index,
 			Path:            filePaths[i],
+			RelPath:         relPath,
 			Length:          fs.Length,
 			CompletedLength: comp,
 			Selected:        selected[i],
@@ -1124,9 +1132,13 @@ func (s *Storage) RemoveUnselectedFiles() {
 		if sel {
 			continue
 		}
-		if f := s.files[i]; f != nil {
-			_ = f.Close()
+		if of := s.files[i]; of != nil {
 			s.files[i] = nil
+			if of.inUse == 0 {
+				_ = of.f.Close()
+			} else {
+				of.evicted = true
+			}
 		}
 		if p := s.filePaths[i]; p != "" {
 			_ = os.Remove(p)

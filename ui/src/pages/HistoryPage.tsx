@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Copy,
   History,
+  Magnet,
   RotateCcw,
   Trash2,
 } from "lucide-react";
@@ -24,7 +25,7 @@ type FilterMode = "all" | "complete" | "error";
 export function HistoryPage() {
   const navigate = useNavigate();
   const { data: stopped = [] } = useStoppedDownloads();
-  const { addUri, purgeStopped, pruneMissing } = useDownloadMutations();
+  const { retryTask, purgeStopped, pruneMissing } = useDownloadMutations();
   const searchQuery = useStore(uiStore, (s) => s.searchQuery);
   const [filter, setFilter] = useState<FilterMode>("all");
   const { data: categories = [] } = useCategories();
@@ -46,7 +47,10 @@ export function HistoryPage() {
       }
       if (!q) return true;
       const f = t.files?.[0];
-      const name = extractFilename(f?.path || f?.uris?.[0]?.uri, t.gid).toLowerCase();
+      const name = (
+        t.bittorrent?.info?.name ||
+        extractFilename(f?.path || f?.uris?.[0]?.uri, t.gid)
+      ).toLowerCase();
       const host = extractHost(f?.uris?.[0]?.uri).toLowerCase();
       return (
         name.includes(q) ||
@@ -164,7 +168,14 @@ export function HistoryPage() {
                 {filtered.map((task) => {
                   const f = task.files?.[0];
                   const uri = f?.uris?.[0]?.uri;
-                  const name = extractFilename(f?.path || uri, task.gid);
+                  const isTorrent = Boolean(
+                    task.isTorrent ||
+                      task.infoHash ||
+                      task.bittorrent ||
+                      uri?.startsWith("magnet:"),
+                  );
+                  const name =
+                    task.bittorrent?.info?.name || extractFilename(f?.path || uri, task.gid);
                   const total = Number(task.totalLength) || Number(task.completedLength) || 0;
                   const isOk = task.status === "complete";
                   const isMissing = Boolean(task.fileMissing);
@@ -234,6 +245,11 @@ export function HistoryPage() {
                           <span className="line-clamp-2 font-mono text-[11px] text-[var(--danger)]">
                             {task.errorMessage}
                           </span>
+                        ) : isTorrent ? (
+                          <span className="inline-flex items-center gap-1 font-mono text-[var(--muted)]">
+                            <Magnet className="h-3.5 w-3.5 text-[var(--accent)] opacity-85" />
+                            BitTorrent
+                          </span>
                         ) : (
                           <span className="font-mono text-[var(--muted)]">
                             {extractHost(uri)}
@@ -246,55 +262,38 @@ export function HistoryPage() {
                       >
                         <div className="inline-flex items-center gap-1">
                           {uri && (
-                            <>
-                              <Button
-                                isIconOnly
-                                size="sm"
-                                variant="ghost"
-                                aria-label="Copy URL"
-                                onPress={() => {
-                                  void navigator.clipboard.writeText(uri);
-                                  toast.success("Copied URL");
-                                }}
-                              >
-                                <Copy className="h-3.5 w-3.5" />
-                              </Button>
-                              <Button
-                                isIconOnly
-                                size="sm"
-                                variant="ghost"
-                                aria-label="Retry download"
-                                onPress={() => {
-                                  const allUris =
-                                    f?.uris?.map((u) => u.uri).filter(Boolean) ?? [uri];
-                                  addUri.mutate({
-                                    uris: allUris,
-                                    options: {
-                                      ...(task.dir ? { dir: task.dir } : {}),
-                                      ...(task.category ? { category: task.category } : {}),
-                                    },
-                                  });
-                                }}
-                              >
-                                <RotateCcw className="h-3.5 w-3.5 text-[var(--accent)]" />
-                              </Button>
-                            </>
+                            <Button
+                              isIconOnly
+                              size="sm"
+                              variant="ghost"
+                              aria-label="Copy URL"
+                              onPress={() => {
+                                void navigator.clipboard.writeText(uri);
+                                toast.success("Copied URL");
+                              }}
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                            </Button>
                           )}
+                          <Button
+                            isIconOnly
+                            size="sm"
+                            variant="ghost"
+                            aria-label="Retry download"
+                            isPending={retryTask.isPending}
+                            onPress={() => retryTask.mutate(task.gid)}
+                          >
+                            <RotateCcw className="h-3.5 w-3.5 text-[var(--accent)]" />
+                          </Button>
                           <Button
                             isIconOnly
                             size="sm"
                             variant="ghost"
                             aria-label="Delete entry"
                             onPress={() => {
-                              const isTorrent = Boolean(
-                                task.isTorrent ||
-                                  task.infoHash ||
-                                  task.bittorrent ||
-                                  uri?.startsWith("magnet:"),
-                              );
                               uiActions.openDeleteModal({
                                 gid: task.gid,
-                                filename: task.bittorrent?.info?.name || name,
+                                filename: name,
                                 status: task.status,
                                 path: f?.path,
                                 fileMissing: task.fileMissing,

@@ -1,10 +1,15 @@
 package rpc_test
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -685,4 +690,388 @@ func TestAddURIContinueAndOptionOverrides(t *testing.T) {
 	if !bytes.Equal(renamedBytes, payload) {
 		t.Fatalf("renamed file content mismatch: got %d bytes, want %d", len(renamedBytes), len(payload))
 	}
+}
+
+func TestPaginationAndGlobalStatStoppedTotal(t *testing.T) {
+	payload := bytes.Repeat([]byte("page-"), 128)
+	fileSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "item.bin", time.Now(), bytes.NewReader(payload))
+	}))
+	defer fileSrv.Close()
+
+	cfg := gdl.DefaultConfig()
+	cfg.Dir = t.TempDir()
+	client, err := gdl.NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	mgr := gdl.NewManager(client)
+	defer mgr.Shutdown()
+
+	rpcSrv := httptest.NewServer(rpc.NewServer(mgr, rpc.Options{AllowOriginAll: true}))
+	defer rpcSrv.Close()
+
+	call := func(method string, params ...any) map[string]any {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "1", "method": method, "params": params})
+		resp, err := http.Post(rpcSrv.URL+"/jsonrpc", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		if out["error"] != nil {
+			t.Fatalf("%s error: %v", method, out["error"])
+		}
+		return out
+	}
+
+	// Add 4 paused tasks and 4 completed tasks.
+	for i := 0; i < 4; i++ {
+		call("aria2.addUri", []string{fileSrv.URL + "/p.bin"}, map[string]any{"out": "p" + string(rune('0'+i)) + ".bin", "pause": "true"})
+		call("aria2.addUri", []string{fileSrv.URL + "/c.bin"}, map[string]any{"out": "c" + string(rune('0'+i)) + ".bin"})
+	}
+	mgr.WaitAll()
+
+	allWaiting := call("aria2.tellWaiting", 0, 10)["result"].([]any)
+	allStopped := call("aria2.tellStopped", 0, 10)["result"].([]any)
+	if len(allWaiting) != 4 || len(allStopped) != 4 {
+		t.Fatalf("expected 4 waiting and 4 stopped, got waiting=%d stopped=%d", len(allWaiting), len(allStopped))
+	}
+
+	gidsOf := func(items []any) []string {
+		out := make([]string, len(items))
+		for i, raw := range items {
+			out[i] = raw.(map[string]any)["gid"].(string)
+		}
+		return out
+	}
+	wantWait := gidsOf(allWaiting)
+	wantStop := gidsOf(allStopped)
+
+	checkSlice := func(method string, want []string, offset, num int, expected []string) {
+		t.Helper()
+		got := gidsOf(call(method, offset, num)["result"].([]any))
+		if len(got) != len(expected) {
+			t.Fatalf("%s(%d,%d) len=%d (%v), want %d (%v) [full=%v]", method, offset, num, len(got), got, len(expected), expected, want)
+		}
+		for i := range got {
+			if got[i] != expected[i] {
+				t.Fatalf("%s(%d,%d)[%d]=%s, want %s", method, offset, num, i, got[i], expected[i])
+			}
+		}
+	}
+
+	checkSlice("aria2.tellWaiting", wantWait, 0, 2, wantWait[0:2])
+	checkSlice("aria2.tellWaiting", wantWait, 1, 2, wantWait[1:3])
+	checkSlice("aria2.tellWaiting", wantWait, -2, 2, wantWait[2:4])
+	checkSlice("aria2.tellWaiting", wantWait, 10, 5, nil)
+	checkSlice("aria2.tellWaiting", wantWait, 0, 0, nil)
+
+	checkSlice("aria2.tellStopped", wantStop, 0, 2, wantStop[0:2])
+	checkSlice("aria2.tellStopped", wantStop, 1, 2, wantStop[1:3])
+	checkSlice("aria2.tellStopped", wantStop, -2, 2, wantStop[2:4])
+	checkSlice("aria2.tellStopped", wantStop, 10, 5, nil)
+	checkSlice("aria2.tellStopped", wantStop, 0, 0, nil)
+
+	gs := call("aria2.getGlobalStat")["result"].(map[string]any)
+	if gs["numStopped"] != "4" || gs["numStoppedTotal"] != "4" || gs["numWaiting"] != "4" {
+		t.Fatalf("unexpected getGlobalStat: %+v", gs)
+	}
+}
+
+func dialTestWS(t *testing.T, serverURL string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	u, err := url.Parse(serverURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.DialTimeout("tcp", u.Host, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := "GET /jsonrpc HTTP/1.1\r\n" +
+		"Host: " + u.Host + "\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+		"Sec-WebSocket-Version: 13\r\n\r\n"
+	if _, err := conn.Write([]byte(req)); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		_ = conn.Close()
+		t.Fatalf("expected 101 Switching Protocols, got %d", resp.StatusCode)
+	}
+	return conn, br
+}
+
+func readTestWSFrame(br *bufio.Reader) ([]byte, error) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(br, hdr[:]); err != nil {
+		return nil, err
+	}
+	length := uint64(hdr[1] & 0x7F)
+	switch length {
+	case 126:
+		var ext uint16
+		if err := binary.Read(br, binary.BigEndian, &ext); err != nil {
+			return nil, err
+		}
+		length = uint64(ext)
+	case 127:
+		if err := binary.Read(br, binary.BigEndian, &length); err != nil {
+			return nil, err
+		}
+	}
+	buf := make([]byte, length)
+	if _, err := io.ReadFull(br, buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+func TestWebSocketNotificationsAndOversizedFrame(t *testing.T) {
+	payload := bytes.Repeat([]byte("ws-notify-"), 128)
+	fileSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "ws.bin", time.Now(), bytes.NewReader(payload))
+	}))
+	defer fileSrv.Close()
+
+	cfg := gdl.DefaultConfig()
+	cfg.Dir = t.TempDir()
+	client, err := gdl.NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	mgr := gdl.NewManager(client)
+	defer mgr.Shutdown()
+
+	rpcSrv := httptest.NewServer(rpc.NewServer(mgr, rpc.Options{AllowOriginAll: true}))
+	defer rpcSrv.Close()
+
+	// 1. Live WebSocket notifications for start & complete.
+	wsConn, wsReader := dialTestWS(t, rpcSrv.URL)
+	defer wsConn.Close()
+	_ = wsConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+
+	body, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      "1",
+		"method":  "aria2.addUri",
+		"params":  []any{[]string{fileSrv.URL + "/ws.bin"}, map[string]any{"out": "ws.bin"}},
+	})
+	resp, err := http.Post(rpcSrv.URL+"/jsonrpc", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var addOut struct {
+		Result string `json:"result"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&addOut); err != nil {
+		resp.Body.Close()
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	gid := addOut.Result
+
+	var sawStart, sawComplete bool
+	for !(sawStart && sawComplete) {
+		frame, rerr := readTestWSFrame(wsReader)
+		if rerr != nil {
+			t.Fatalf("read ws notification failed (start=%v complete=%v): %v", sawStart, sawComplete, rerr)
+		}
+		var notif struct {
+			Method string              `json:"method"`
+			Params []map[string]string `json:"params"`
+		}
+		if err := json.Unmarshal(frame, &notif); err != nil {
+			t.Fatalf("decode ws frame %q: %v", string(frame), err)
+		}
+		if len(notif.Params) == 1 && notif.Params[0]["gid"] == gid {
+			if notif.Method == "aria2.onDownloadStart" {
+				sawStart = true
+			}
+			if notif.Method == "aria2.onDownloadComplete" {
+				sawComplete = true
+			}
+		}
+	}
+
+	// 2. Oversized WebSocket frame header (> maxReqSize) must be rejected cleanly without OOM/panic.
+	badConn, badReader := dialTestWS(t, rpcSrv.URL)
+	defer badConn.Close()
+	_ = badConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var hugeHdr [10]byte
+	hugeHdr[0] = 0x81 // FIN + text opcode
+	hugeHdr[1] = 0xFF // masked + 64-bit length
+	binary.BigEndian.PutUint64(hugeHdr[2:], uint64(1)<<40)
+	if _, err := badConn.Write(hugeHdr[:]); err != nil {
+		t.Fatal(err)
+	}
+	var one [1]byte
+	if _, err := badReader.Read(one[:]); err == nil {
+		t.Fatal("expected server to close connection on oversized WebSocket frame header")
+	}
+
+	// Server must stay healthy for subsequent HTTP RPC calls.
+	statBody, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "2", "method": "aria2.getGlobalStat"})
+	statResp, err := http.Post(rpcSrv.URL+"/jsonrpc", "application/json", bytes.NewReader(statBody))
+	if err != nil {
+		t.Fatalf("RPC unhealthy after oversized WS frame: %v", err)
+	}
+	statResp.Body.Close()
+	if statResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK after oversized WS frame, got %d", statResp.StatusCode)
+	}
+}
+
+func TestGlobalOptionsRoundTripAndLiveMaxConcurrent(t *testing.T) {
+	firstStarted := make(chan struct{}, 1)
+	secondStarted := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/first.bin":
+			select {
+			case firstStarted <- struct{}{}:
+			default:
+			}
+			w.Header().Set("Content-Length", "1024")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat([]byte("1"), 512))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			<-release
+			_, _ = w.Write(bytes.Repeat([]byte("1"), 512))
+		case "/second.bin":
+			select {
+			case secondStarted <- struct{}{}:
+			default:
+			}
+			w.Header().Set("Content-Length", "1024")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat([]byte("2"), 512))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			<-release
+			_, _ = w.Write(bytes.Repeat([]byte("2"), 512))
+		}
+	}))
+	defer srv.Close()
+
+	cfg := gdl.DefaultConfig()
+	cfg.Dir = t.TempDir()
+	cfg.MaxConcurrent = 1
+	cfg.Split = 1
+	cfg.MaxConnPerServer = 1
+	client, err := gdl.NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	mgr := gdl.NewManager(client)
+	defer mgr.Shutdown()
+
+	rpcSrv := httptest.NewServer(rpc.NewServer(mgr, rpc.Options{AllowOriginAll: true}))
+	defer rpcSrv.Close()
+
+	call := func(method string, params ...any) map[string]any {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "1", "method": method, "params": params})
+		resp, err := http.Post(rpcSrv.URL+"/jsonrpc", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		if out["error"] != nil {
+			t.Fatalf("%s error: %v", method, out["error"])
+		}
+		return out
+	}
+
+	// 1. Round-trip newly wired global options.
+	wantOpts := map[string]string{
+		"uri-selector":            "adaptive",
+		"max-download-limit":      "2M",
+		"lowest-speed-limit":      "10K",
+		"all-proxy":               "http://127.0.0.1:9090",
+		"connect-timeout":         "17",
+		"max-tries":               "9",
+		"on-download-start":       "/bin/start.sh",
+		"on-download-complete":    "/bin/complete.sh",
+		"on-download-error":       "/bin/error.sh",
+		"on-download-pause":       "/bin/pause.sh",
+		"on-download-stop":        "/bin/stop.sh",
+		"on-bt-download-complete": "/bin/bt.sh",
+	}
+	call("aria2.changeGlobalOption", wantOpts)
+	gotOpts := call("aria2.getGlobalOption")["result"].(map[string]any)
+	expect := map[string]string{
+		"uri-selector":            "adaptive",
+		"max-download-limit":      "2097152",
+		"lowest-speed-limit":      "10240",
+		"all-proxy":               "http://127.0.0.1:9090",
+		"connect-timeout":         "17",
+		"max-tries":               "9",
+		"on-download-start":       "/bin/start.sh",
+		"on-download-complete":    "/bin/complete.sh",
+		"on-download-error":       "/bin/error.sh",
+		"on-download-pause":       "/bin/pause.sh",
+		"on-download-stop":        "/bin/stop.sh",
+		"on-bt-download-complete": "/bin/bt.sh",
+	}
+	for k, want := range expect {
+		if got, _ := gotOpts[k].(string); got != want {
+			t.Fatalf("getGlobalOption[%q] = %q, want %q", k, got, want)
+		}
+	}
+
+	// Clear proxy so local httptest downloads connect directly.
+	call("aria2.changeGlobalOption", map[string]string{"all-proxy": ""})
+
+	// 2. Live max-concurrent-downloads increase wakes waiting task immediately.
+	call("aria2.addUri", []string{srv.URL + "/first.bin"}, map[string]any{"out": "first.bin", "split": "1"})
+	select {
+	case <-firstStarted:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("first download never started")
+	}
+
+	call("aria2.addUri", []string{srv.URL + "/second.bin"}, map[string]any{"out": "second.bin", "split": "1"})
+	select {
+	case <-secondStarted:
+		close(release)
+		t.Fatal("second download should be waiting while max-concurrent-downloads=1")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	call("aria2.changeGlobalOption", map[string]string{"max-concurrent-downloads": "2"})
+	select {
+	case <-secondStarted:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("second download did not wake after increasing max-concurrent-downloads to 2")
+	}
+	close(release)
+	mgr.WaitAll()
 }

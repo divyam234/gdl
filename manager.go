@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -11,8 +12,10 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/divyam234/gdl/bt"
+	"github.com/divyam234/gdl/checksum"
 	"github.com/divyam234/gdl/engine"
 	"github.com/divyam234/gdl/state"
 )
@@ -60,6 +63,25 @@ func (t *Task) Snapshot() TaskSnapshot {
 	if infoHash == "" && t.Result != nil {
 		infoHash = t.Result.InfoHash
 	}
+	var cs string
+	if t.Request.Checksum.Algorithm != "" {
+		cs = t.Request.Checksum.Algorithm + "=" + t.Request.Checksum.Digest
+	}
+	var seedRatio *float64
+	if t.Request.SeedRatio != nil {
+		v := *t.Request.SeedRatio
+		seedRatio = &v
+	}
+	var seedTime *time.Duration
+	if t.Request.SeedTime != nil {
+		v := *t.Request.SeedTime
+		seedTime = &v
+	}
+	var btSeq *bool
+	if t.Request.BTSequential != nil {
+		v := *t.Request.BTSequential
+		btSeq = &v
+	}
 	return TaskSnapshot{
 		GID:              t.GID,
 		URIs:             append([]string(nil), t.Request.URIs...),
@@ -74,6 +96,8 @@ func (t *Task) Snapshot() TaskSnapshot {
 		LowestSpeedLimit: t.Request.LowestSpeedLimit,
 		UserAgent:        t.Request.UserAgent,
 		Referer:          t.Request.Referer,
+		Checksum:         cs,
+		AllProxy:         t.Request.AllProxy,
 		Status:           t.Status,
 		Progress:         t.Progress,
 		Result:           t.Result,
@@ -81,6 +105,10 @@ func (t *Task) Snapshot() TaskSnapshot {
 		IsTorrent:        isTorrent,
 		InfoHash:         infoHash,
 		SelectFile:       t.Request.SelectFile,
+		SeedRatio:        seedRatio,
+		SeedTime:         seedTime,
+		BTSequential:     btSeq,
+		BTMaxPeers:       t.Request.BTMaxPeers,
 		BTSnapshot:       btSnap,
 	}
 }
@@ -112,6 +140,8 @@ type TaskSnapshot struct {
 	LowestSpeedLimit int64
 	UserAgent        string
 	Referer          string
+	Checksum         string
+	AllProxy         string
 	Status           Status
 	Progress         Progress
 	Result           *Result
@@ -120,6 +150,10 @@ type TaskSnapshot struct {
 	IsTorrent        bool
 	InfoHash         string
 	SelectFile       string
+	SeedRatio        *float64
+	SeedTime         *time.Duration
+	BTSequential     *bool
+	BTMaxPeers       int
 	BTSnapshot       *bt.Snapshot
 }
 
@@ -201,6 +235,9 @@ type TaskEdit struct {
 	LowestSpeedLimit *int64
 	UserAgent        *string
 	Referer          *string
+	SeedRatio        *float64
+	SeedTime         *time.Duration
+	BTSequential     *bool
 }
 
 // GlobalStat aggregates live statistics across all tasks in a Manager.
@@ -236,6 +273,14 @@ type TaskRecord struct {
 	TorrentData      []byte
 	SelectFile       string
 	UploadBytes      int64
+	UploadLimit      int64
+	SeedRatio        *float64
+	SeedTime         *time.Duration
+	BTSequential     *bool
+	BTMaxPeers       int
+	Checksum         string
+	Headers          http.Header
+	AllProxy         string
 }
 
 // Store is an optional persistence backend for Manager tasks and global options.
@@ -257,13 +302,20 @@ type Store interface {
 // Manager orchestrates a concurrent queue of downloads with pause/unpause/remove/session support.
 type Manager struct {
 	client *Client
-	sem    chan struct{}
 
-	mu      sync.RWMutex
-	tasks   map[string]*Task
-	order   []string
-	baseCtx context.Context
-	cancel  context.CancelFunc
+	semMu     sync.Mutex
+	semMax    int
+	semActive int
+	semWaitCh chan struct{}
+
+	eventMu        sync.RWMutex
+	eventListeners []func(event, gid string)
+
+	mu           sync.RWMutex
+	tasks        map[string]*Task
+	order        []string
+	baseCtx      context.Context
+	cancel       context.CancelFunc
 	wg           sync.WaitGroup
 	shutdownOnce sync.Once
 	store        Store
@@ -283,11 +335,72 @@ func NewManager(client *Client) *Manager {
 	}
 	return &Manager{
 		client:     client,
-		sem:        make(chan struct{}, maxConc),
+		semMax:     maxConc,
+		semWaitCh:  make(chan struct{}),
 		tasks:      make(map[string]*Task),
 		categories: cats,
 		baseCtx:    ctx,
 		cancel:     cancel,
+	}
+}
+
+// SetMaxConcurrent dynamically updates the maximum number of simultaneous active downloads.
+func (m *Manager) SetMaxConcurrent(n int) {
+	if n <= 0 {
+		return
+	}
+	m.semMu.Lock()
+	m.semMax = n
+	close(m.semWaitCh)
+	m.semWaitCh = make(chan struct{})
+	m.semMu.Unlock()
+}
+
+func (m *Manager) acquireSlot(ctx context.Context) bool {
+	for {
+		m.semMu.Lock()
+		if m.semActive < m.semMax {
+			m.semActive++
+			m.semMu.Unlock()
+			return true
+		}
+		waitCh := m.semWaitCh
+		m.semMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-waitCh:
+		}
+	}
+}
+
+func (m *Manager) releaseSlot() {
+	m.semMu.Lock()
+	if m.semActive > 0 {
+		m.semActive--
+	}
+	close(m.semWaitCh)
+	m.semWaitCh = make(chan struct{})
+	m.semMu.Unlock()
+}
+
+// AddEventListener registers a callback invoked on task lifecycle events (e.g. aria2.onDownloadStart).
+func (m *Manager) AddEventListener(fn func(event, gid string)) {
+	if fn == nil {
+		return
+	}
+	m.eventMu.Lock()
+	m.eventListeners = append(m.eventListeners, fn)
+	m.eventMu.Unlock()
+}
+
+func (m *Manager) emitEvent(event, gid string) {
+	m.eventMu.RLock()
+	listeners := make([]func(event, gid string), len(m.eventListeners))
+	copy(listeners, m.eventListeners)
+	m.eventMu.RUnlock()
+	for _, fn := range listeners {
+		fn(event, gid)
 	}
 }
 
@@ -352,11 +465,32 @@ func (m *Manager) RestoreFromStore() error {
 			MaxConnPerServer: rec.MaxConnPerServer,
 			MinSplitSize:     rec.MinSplitSize,
 			RateLimit:        rec.RateLimit,
+			UploadLimit:      rec.UploadLimit,
 			LowestSpeedLimit: rec.LowestSpeedLimit,
 			UserAgent:        rec.UserAgent,
 			Referer:          rec.Referer,
+			Headers:          cloneHeaders(rec.Headers),
+			AllProxy:         rec.AllProxy,
 			TorrentData:      append([]byte(nil), rec.TorrentData...),
 			SelectFile:       rec.SelectFile,
+			BTMaxPeers:       rec.BTMaxPeers,
+		}
+		if rec.Checksum != "" {
+			if cs, err := checksum.Parse(rec.Checksum); err == nil {
+				req.Checksum = cs
+			}
+		}
+		if rec.SeedRatio != nil {
+			v := *rec.SeedRatio
+			req.SeedRatio = &v
+		}
+		if rec.SeedTime != nil {
+			v := *rec.SeedTime
+			req.SeedTime = &v
+		}
+		if rec.BTSequential != nil {
+			v := *rec.BTSequential
+			req.BTSequential = &v
 		}
 		st := rec.Status
 		isTerminal := st == StatusComplete || st == StatusError || st == StatusRemoved
@@ -584,6 +718,7 @@ func taskToRecord(t *Task, defaultDir string) TaskRecord {
 
 	t.mu.RLock()
 	torrentData := append([]byte(nil), t.Request.TorrentData...)
+	headers := cloneHeaders(t.Request.Headers)
 	t.mu.RUnlock()
 
 	return TaskRecord{
@@ -601,6 +736,7 @@ func taskToRecord(t *Task, defaultDir string) TaskRecord {
 		MaxConnPerServer: snap.MaxConnPerServer,
 		MinSplitSize:     snap.MinSplitSize,
 		RateLimit:        snap.RateLimit,
+		UploadLimit:      snap.UploadLimit,
 		LowestSpeedLimit: snap.LowestSpeedLimit,
 		UserAgent:        snap.UserAgent,
 		Referer:          snap.Referer,
@@ -609,6 +745,13 @@ func taskToRecord(t *Task, defaultDir string) TaskRecord {
 		TorrentData:      torrentData,
 		SelectFile:       snap.SelectFile,
 		UploadBytes:      upload,
+		SeedRatio:        snap.SeedRatio,
+		SeedTime:         snap.SeedTime,
+		BTSequential:     snap.BTSequential,
+		BTMaxPeers:       snap.BTMaxPeers,
+		Checksum:         snap.Checksum,
+		Headers:          headers,
+		AllProxy:         snap.AllProxy,
 	}
 }
 
@@ -864,8 +1007,7 @@ func (m *Manager) startTask(task *Task) {
 		task.mu.Unlock()
 
 		// Acquire concurrency slot (aborting promptly if paused/removed/shut down while waiting).
-		select {
-		case <-tctx.Done():
+		if !m.acquireSlot(tctx) {
 			task.mu.Lock()
 			if task.runGen == gen && m.baseCtx.Err() != nil && task.Status == StatusWaiting {
 				task.Status = StatusPaused
@@ -877,11 +1019,10 @@ func (m *Manager) startTask(task *Task) {
 				m.persistTask(task)
 			}
 			return
-		case m.sem <- struct{}{}:
 		}
 		var semOnce sync.Once
 		releaseSem := func() {
-			semOnce.Do(func() { <-m.sem })
+			semOnce.Do(func() { m.releaseSlot() })
 		}
 		defer releaseSem()
 
@@ -958,6 +1099,7 @@ func (m *Manager) startTask(task *Task) {
 		if m.client.cfg.Hooks.OnStart != nil {
 			m.client.cfg.Hooks.OnStart(task.GID, &req)
 		}
+		m.emitEvent("aria2.onDownloadStart", task.GID)
 
 		req.OnBTSession = func(sess *bt.Session) {
 			task.mu.Lock()
@@ -1019,6 +1161,7 @@ func (m *Manager) startTask(task *Task) {
 			if m.client.cfg.Hooks.OnPause != nil {
 				m.client.cfg.Hooks.OnPause(task.GID)
 			}
+			m.emitEvent("aria2.onDownloadPause", task.GID)
 			return
 		}
 		if task.Status == StatusRemoved {
@@ -1030,6 +1173,7 @@ func (m *Manager) startTask(task *Task) {
 			if m.client.cfg.Hooks.OnStop != nil {
 				m.client.cfg.Hooks.OnStop(task.GID)
 			}
+			m.emitEvent("aria2.onDownloadStop", task.GID)
 			return
 		}
 		if err != nil {
@@ -1051,6 +1195,7 @@ func (m *Manager) startTask(task *Task) {
 			if m.client.cfg.Hooks.OnError != nil {
 				m.client.cfg.Hooks.OnError(task.GID, err)
 			}
+			m.emitEvent("aria2.onDownloadError", task.GID)
 			return
 		}
 		var completedCat string
@@ -1081,7 +1226,92 @@ func (m *Manager) startTask(task *Task) {
 		if m.client.cfg.Hooks.OnComplete != nil {
 			m.client.cfg.Hooks.OnComplete(task.GID, res)
 		}
+		m.emitEvent("aria2.onDownloadComplete", task.GID)
 	}()
+}
+
+func cloneHeaders(h http.Header) http.Header {
+	if len(h) == 0 {
+		return nil
+	}
+	out := make(http.Header, len(h))
+	for k, vals := range h {
+		out[k] = append([]string(nil), vals...)
+	}
+	return out
+}
+
+// RetryTask clones an existing task's request (including TorrentData and options)
+// and enqueues it as a fresh active/waiting download with a new GID.
+func (m *Manager) RetryTask(gid string) (*Task, error) {
+	m.mu.RLock()
+	orig, ok := m.tasks[gid]
+	m.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("GID %s not found", gid)
+	}
+	orig.mu.RLock()
+	req := orig.Request
+	req.GID = ""
+	req.Paused = false
+	req.URIs = append([]string(nil), req.URIs...)
+	req.TorrentData = append([]byte(nil), req.TorrentData...)
+	req.Headers = cloneHeaders(req.Headers)
+	req.BTTracker = append([]string(nil), req.BTTracker...)
+	req.BTExcludeTracker = append([]string(nil), req.BTExcludeTracker...)
+	if len(req.IndexOut) > 0 {
+		cp := make(map[int]string, len(req.IndexOut))
+		for k, v := range req.IndexOut {
+			cp[k] = v
+		}
+		req.IndexOut = cp
+	}
+	if req.Continue != nil {
+		v := *req.Continue
+		req.Continue = &v
+	}
+	if req.AllowOverwrite != nil {
+		v := *req.AllowOverwrite
+		req.AllowOverwrite = &v
+	}
+	if req.AutoFileRename != nil {
+		v := *req.AutoFileRename
+		req.AutoFileRename = &v
+	}
+	if req.RemoveControl != nil {
+		v := *req.RemoveControl
+		req.RemoveControl = &v
+	}
+	if req.SeedRatio != nil {
+		v := *req.SeedRatio
+		req.SeedRatio = &v
+	}
+	if req.SeedTime != nil {
+		v := *req.SeedTime
+		req.SeedTime = &v
+	}
+	if req.BTSequential != nil {
+		v := *req.BTSequential
+		req.BTSequential = &v
+	}
+	if req.EnableDHT != nil {
+		v := *req.EnableDHT
+		req.EnableDHT = &v
+	}
+	if req.EnablePEX != nil {
+		v := *req.EnablePEX
+		req.EnablePEX = &v
+	}
+	if req.EnableLPD != nil {
+		v := *req.EnableLPD
+		req.EnableLPD = &v
+	}
+	req.OnProgress = nil
+	req.OnBTSession = nil
+	req.OnBTComplete = nil
+	req.OnBTMetadata = nil
+	orig.mu.RUnlock()
+	return m.Add(req)
 }
 
 // Pause pauses an active or waiting task (checkpointing progress for resume).
@@ -1675,9 +1905,14 @@ func (m *Manager) UpdateTaskOption(gid string, fn func(*Request)) error {
 	sess := task.btSession
 	dl := task.Request.RateLimit
 	ul := task.Request.UploadLimit
+	seq := task.Request.BTSequential
+	pri := task.Request.BTPrioritizePiece
 	task.mu.Unlock()
 	if sess != nil {
 		cfg := m.client.ConfigSnapshot()
+		if dl <= 0 {
+			dl = cfg.DefaultRateLimit
+		}
 		if dl <= 0 {
 			dl = cfg.GlobalRateLimit
 		}
@@ -1686,6 +1921,14 @@ func (m *Manager) UpdateTaskOption(gid string, fn func(*Request)) error {
 		}
 		sess.SetMaxDownloadSpeed(dl)
 		sess.SetMaxUploadSpeed(ul)
+		if seq != nil {
+			sess.SetSequential(*seq)
+		} else {
+			sess.SetSequential(cfg.BTSequential)
+		}
+		if pri != "" {
+			sess.SetPrioritizePiece(pri)
+		}
 	}
 	m.persistTask(task)
 	return nil
@@ -1782,6 +2025,18 @@ func (m *Manager) EditTask(gid string, edit TaskEdit) error {
 	}
 	if edit.Referer != nil {
 		task.Request.Referer = *edit.Referer
+	}
+	if edit.SeedRatio != nil {
+		v := *edit.SeedRatio
+		task.Request.SeedRatio = &v
+	}
+	if edit.SeedTime != nil {
+		v := *edit.SeedTime
+		task.Request.SeedTime = &v
+	}
+	if edit.BTSequential != nil {
+		v := *edit.BTSequential
+		task.Request.BTSequential = &v
 	}
 	task.mu.Unlock()
 	m.persistTask(task)

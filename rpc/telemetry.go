@@ -48,6 +48,7 @@ type taskDetailResponse struct {
 	Status           string            `json:"status"`
 	URIs             []string          `json:"uris"`
 	Dir              string            `json:"dir"`
+	EffectiveDir     string            `json:"effectiveDir,omitempty"`
 	Out              string            `json:"out"`
 	OutPath          string            `json:"outPath"`
 	Category         string            `json:"category,omitempty"`
@@ -79,6 +80,9 @@ type taskDetailResponse struct {
 	NumPieces        int                `json:"numPieces,omitempty"`
 	PieceLength      int64              `json:"pieceLength,omitempty"`
 	SelectFile       string             `json:"selectFile,omitempty"`
+	SeedRatio        *float64           `json:"seedRatio,omitempty"`
+	SeedTime         *float64           `json:"seedTime,omitempty"`
+	BTSequential     *bool              `json:"btSequential,omitempty"`
 	TorrentFiles     []bt.FileProgress  `json:"torrentFiles,omitempty"`
 	Peers            []bt.PeerInfo      `json:"peers,omitempty"`
 	Trackers         []bt.TrackerStatus `json:"trackers,omitempty"`
@@ -193,11 +197,22 @@ func (s *Server) methodTellTaskDetail(params []json.RawMessage) (*taskDetailResp
 		}
 	}
 
+	effectiveDir := snap.Dir
+	if effectiveDir == "" {
+		effectiveDir = gOpts["dir"]
+	}
+	var seedTimeMin *float64
+	if snap.SeedTime != nil {
+		v := snap.SeedTime.Minutes()
+		seedTimeMin = &v
+	}
+
 	resp := &taskDetailResponse{
 		GID:              snap.GID,
 		Status:           string(snap.Status),
 		URIs:             snap.URIs,
 		Dir:              snap.Dir,
+		EffectiveDir:     effectiveDir,
 		Out:              snap.Out,
 		OutPath:          outPath,
 		Category:         snap.Category,
@@ -215,6 +230,7 @@ func (s *Server) methodTellTaskDetail(params []json.RawMessage) (*taskDetailResp
 		LowestSpeedLimit: snap.LowestSpeedLimit,
 		UserAgent:        snap.UserAgent,
 		Referer:          snap.Referer,
+		Checksum:         snap.Checksum,
 		ErrorMessage:     errMsg,
 		Resumed:          snap.Result != nil && snap.Result.Resumed,
 		FileMissing:      snap.FileMissing,
@@ -223,6 +239,9 @@ func (s *Server) methodTellTaskDetail(params []json.RawMessage) (*taskDetailResp
 		IsTorrent:        snap.IsTorrent,
 		InfoHash:         snap.InfoHash,
 		SelectFile:       snap.SelectFile,
+		SeedRatio:        snap.SeedRatio,
+		SeedTime:         seedTimeMin,
+		BTSequential:     snap.BTSequential,
 		NumSeeders:       snap.Progress.NumSeeders,
 		Seeder:           snap.Progress.Seeder,
 		Bitfield:         snap.Progress.Bitfield,

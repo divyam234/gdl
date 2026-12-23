@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -80,6 +81,28 @@ func (s *sqliteStore) SaveTask(rec gdl.TaskRecord) error {
 	if rec.Resumed {
 		resumedInt = 1
 	}
+	var seedRatio sql.NullFloat64
+	if rec.SeedRatio != nil {
+		seedRatio = sql.NullFloat64{Float64: *rec.SeedRatio, Valid: true}
+	}
+	var seedTimeNS sql.NullInt64
+	if rec.SeedTime != nil {
+		seedTimeNS = sql.NullInt64{Int64: int64(*rec.SeedTime), Valid: true}
+	}
+	var btSeq sql.NullInt64
+	if rec.BTSequential != nil {
+		if *rec.BTSequential {
+			btSeq = sql.NullInt64{Int64: 1, Valid: true}
+		} else {
+			btSeq = sql.NullInt64{Int64: 0, Valid: true}
+		}
+	}
+	headersJSON := ""
+	if len(rec.Headers) > 0 {
+		if b, merr := json.Marshal(rec.Headers); merr == nil {
+			headersJSON = string(b)
+		}
+	}
 
 	_, err = s.db.Exec(`
 INSERT INTO downloads (
@@ -88,8 +111,10 @@ INSERT INTO downloads (
 	split, max_conn_per_server, min_split_size,
 	rate_limit, lowest_speed_limit, user_agent, referer,
 	resumed, info_hash, torrent_data, select_file, upload_bytes,
+	upload_limit, seed_ratio, seed_time_ns, bt_sequential, bt_max_peers,
+	checksum, headers_json, all_proxy,
 	created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(gid) DO UPDATE SET
 	uris_json           = excluded.uris_json,
 	dir                 = excluded.dir,
@@ -112,6 +137,14 @@ ON CONFLICT(gid) DO UPDATE SET
 	torrent_data        = excluded.torrent_data,
 	select_file         = excluded.select_file,
 	upload_bytes        = excluded.upload_bytes,
+	upload_limit        = excluded.upload_limit,
+	seed_ratio          = excluded.seed_ratio,
+	seed_time_ns        = excluded.seed_time_ns,
+	bt_sequential       = excluded.bt_sequential,
+	bt_max_peers        = excluded.bt_max_peers,
+	checksum            = excluded.checksum,
+	headers_json        = excluded.headers_json,
+	all_proxy           = excluded.all_proxy,
 	updated_at          = excluded.updated_at
 `,
 		rec.GID, string(urisJSON), rec.Dir, rec.Out, rec.OutPath, rec.Category, string(rec.Status),
@@ -119,6 +152,8 @@ ON CONFLICT(gid) DO UPDATE SET
 		rec.Split, rec.MaxConnPerServer, rec.MinSplitSize,
 		rec.RateLimit, rec.LowestSpeedLimit, rec.UserAgent, rec.Referer,
 		resumedInt, rec.InfoHash, rec.TorrentData, rec.SelectFile, rec.UploadBytes,
+		rec.UploadLimit, seedRatio, seedTimeNS, btSeq, rec.BTMaxPeers,
+		rec.Checksum, headersJSON, rec.AllProxy,
 		now, now,
 	)
 	return err
@@ -150,7 +185,9 @@ SELECT gid, uris_json, dir, out, out_path, category, status,
        total_bytes, completed_bytes, error_message,
        split, max_conn_per_server, min_split_size,
        rate_limit, lowest_speed_limit, user_agent, referer, resumed,
-       info_hash, torrent_data, select_file, upload_bytes
+       info_hash, torrent_data, select_file, upload_bytes,
+       upload_limit, seed_ratio, seed_time_ns, bt_sequential, bt_max_peers,
+       checksum, headers_json, all_proxy
 FROM downloads
 ORDER BY created_at ASC
 `)
@@ -162,18 +199,40 @@ ORDER BY created_at ASC
 	var out []gdl.TaskRecord
 	for rows.Next() {
 		var rec gdl.TaskRecord
-		var urisJSON, statusStr string
+		var urisJSON, statusStr, headersJSON string
 		var resumedInt int
+		var seedRatio sql.NullFloat64
+		var seedTimeNS, btSeq sql.NullInt64
 		if err := rows.Scan(
 			&rec.GID, &urisJSON, &rec.Dir, &rec.Out, &rec.OutPath, &rec.Category, &statusStr,
 			&rec.TotalBytes, &rec.CompletedBytes, &rec.ErrorMessage,
 			&rec.Split, &rec.MaxConnPerServer, &rec.MinSplitSize,
 			&rec.RateLimit, &rec.LowestSpeedLimit, &rec.UserAgent, &rec.Referer,
 			&resumedInt, &rec.InfoHash, &rec.TorrentData, &rec.SelectFile, &rec.UploadBytes,
+			&rec.UploadLimit, &seedRatio, &seedTimeNS, &btSeq, &rec.BTMaxPeers,
+			&rec.Checksum, &headersJSON, &rec.AllProxy,
 		); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(urisJSON), &rec.URIs)
+		if headersJSON != "" {
+			var h http.Header
+			if uerr := json.Unmarshal([]byte(headersJSON), &h); uerr == nil {
+				rec.Headers = h
+			}
+		}
+		if seedRatio.Valid {
+			v := seedRatio.Float64
+			rec.SeedRatio = &v
+		}
+		if seedTimeNS.Valid {
+			v := time.Duration(seedTimeNS.Int64)
+			rec.SeedTime = &v
+		}
+		if btSeq.Valid {
+			v := btSeq.Int64 != 0
+			rec.BTSequential = &v
+		}
 		rec.Status = gdl.Status(statusStr)
 		rec.Resumed = resumedInt != 0
 		out = append(out, rec)

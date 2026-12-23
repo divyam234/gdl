@@ -31,6 +31,7 @@ import { formatBytes } from "../lib/format";
 export interface TorrentTreeFileItem {
   index: number;
   path: string;
+  relPath?: string;
   length: number;
   completedLength?: number;
   selected?: boolean;
@@ -59,6 +60,8 @@ export interface TorrentFileTreeProps {
   maxHeightClass?: string;
   /** Optional label for accessibility. */
   ariaLabel?: string;
+  /** Optional download base directory stripped from full disk paths when relPath is absent. */
+  baseDir?: string;
 }
 
 /** Converts a set or array of 1-based file indices into compact aria2c --select-file range syntax (e.g. "1-3,5,8-10"). */
@@ -185,7 +188,29 @@ function FileTypeIcon({ name, dimmed }: { name: string; dimmed?: boolean }) {
 const naturalCompare = (a: string, b: string) =>
   a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
 
-function buildFileTree(files: TorrentTreeFileItem[]): {
+function resolveDisplayPath(file: TorrentTreeFileItem, baseDir?: string): string {
+  if (file.relPath && file.relPath.trim()) {
+    return file.relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  }
+  const normalized = file.path.replace(/\\/g, "/");
+  if (baseDir && baseDir.trim()) {
+    const cleanBase = baseDir.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (cleanBase && cleanBase !== ".") {
+      const prefix = `${cleanBase}/`;
+      if (normalized.startsWith(prefix)) {
+        return normalized.slice(prefix.length);
+      }
+      const normNoSlash = normalized.replace(/^\/+/, "");
+      const baseNoSlash = cleanBase.replace(/^\/+/, "");
+      if (baseNoSlash && normNoSlash.startsWith(`${baseNoSlash}/`)) {
+        return normNoSlash.slice(baseNoSlash.length + 1);
+      }
+    }
+  }
+  return normalized.replace(/^\/+/, "");
+}
+
+function buildFileTree(files: TorrentTreeFileItem[], baseDir?: string): {
   roots: TreeNode[];
   allFolderIds: string[];
 } {
@@ -221,7 +246,7 @@ function buildFileTree(files: TorrentTreeFileItem[]): {
   const childMaps = new Map<string, Map<string, TreeNode>>();
 
   for (const file of files) {
-    const normalized = file.path.replace(/\\/g, "/").replace(/^\/+/, "");
+    const normalized = resolveDisplayPath(file, baseDir);
     const parts = normalized.split("/").filter(Boolean);
     if (parts.length === 0) {
       parts.push(`file-${file.index}`);
@@ -366,9 +391,13 @@ export function TorrentFileTree({
   mode = "prestart",
   maxHeightClass = "max-h-[340px]",
   ariaLabel = "Torrent files",
+  baseDir,
 }: TorrentFileTreeProps) {
   const [search, setSearch] = useState("");
-  const { roots, allFolderIds } = useMemo(() => buildFileTree(files), [files]);
+  const { roots, allFolderIds } = useMemo(
+    () => buildFileTree(files, baseDir),
+    [files, baseDir],
+  );
 
   // Expand all folders by default on small/medium trees (<= 80 folders), or top-level folders on huge trees.
   const initialExpanded = useMemo(() => {
@@ -418,7 +447,8 @@ export function TorrentFileTree({
         selectedBytes += f.length;
         selectedCount++;
       }
-      const name = f.path.split(/[\\/]/).pop() ?? f.path;
+      const displayPath = f.relPath || f.path;
+      const name = displayPath.split(/[\\/]/).pop() ?? displayPath;
       byCat[getFileCategory(name)].push(f.index);
     }
     return { totalBytes, selectedBytes, selectedCount, byCat };

@@ -150,22 +150,41 @@ func run(args []string) int {
 	}
 
 	// Wire lifecycle shell hooks (--on-download-* and --on-bt-download-complete).
+	// Read commands dynamically from client.ConfigSnapshot() so Web UI Settings updates apply live.
+	parsed.Config.HookOnStart = parsed.Hooks.OnStart
+	parsed.Config.HookOnPause = parsed.Hooks.OnPause
+	parsed.Config.HookOnStop = parsed.Hooks.OnStop
+	parsed.Config.HookOnComplete = parsed.Hooks.OnComplete
+	parsed.Config.HookOnBTComplete = parsed.Hooks.OnBTComplete
+	parsed.Config.HookOnError = parsed.Hooks.OnError
+
+	var client *gdl.Client
+	hookCmd := func(fallback string, pick func(gdl.Config) string) string {
+		if client != nil {
+			if cmd := pick(client.ConfigSnapshot()); cmd != "" {
+				return cmd
+			}
+			return ""
+		}
+		return fallback
+	}
+
 	parsed.Config.Hooks = gdl.Hooks{
 		OnStart: func(gid string, req *gdl.Request) {
 			logLine("INFO", fmt.Sprintf("download started gid=%s out=%s", gid, req.Out))
-			runHook(parsed.Hooks.OnStart, gid, req.Out)
+			runHook(hookCmd(parsed.Hooks.OnStart, func(c gdl.Config) string { return c.HookOnStart }), gid, req.Out)
 		},
 		OnPause: func(gid string) {
 			logLine("INFO", fmt.Sprintf("download paused gid=%s", gid))
-			runHook(parsed.Hooks.OnPause, gid, "")
+			runHook(hookCmd(parsed.Hooks.OnPause, func(c gdl.Config) string { return c.HookOnPause }), gid, "")
 		},
 		OnStop: func(gid string) {
 			logLine("INFO", fmt.Sprintf("download stopped gid=%s", gid))
-			runHook(parsed.Hooks.OnStop, gid, "")
+			runHook(hookCmd(parsed.Hooks.OnStop, func(c gdl.Config) string { return c.HookOnStop }), gid, "")
 		},
 		OnComplete: func(gid string, res *gdl.Result) {
 			logLine("NOTICE", fmt.Sprintf("download complete gid=%s path=%s", gid, res.OutPath))
-			runHook(parsed.Hooks.OnComplete, gid, res.OutPath)
+			runHook(hookCmd(parsed.Hooks.OnComplete, func(c gdl.Config) string { return c.HookOnComplete }), gid, res.OutPath)
 		},
 		OnBTComplete: func(gid string, res *gdl.Result) {
 			path := ""
@@ -173,15 +192,15 @@ func run(args []string) int {
 				path = res.OutPath
 			}
 			logLine("NOTICE", fmt.Sprintf("bt download complete gid=%s path=%s", gid, path))
-			runHook(parsed.Hooks.OnBTComplete, gid, path)
+			runHook(hookCmd(parsed.Hooks.OnBTComplete, func(c gdl.Config) string { return c.HookOnBTComplete }), gid, path)
 		},
 		OnError: func(gid string, err error) {
 			logLine("ERROR", fmt.Sprintf("download error gid=%s err=%v", gid, err))
-			runHook(parsed.Hooks.OnError, gid, "")
+			runHook(hookCmd(parsed.Hooks.OnError, func(c gdl.Config) string { return c.HookOnError }), gid, "")
 		},
 	}
 
-	client, err := gdl.NewClient(parsed.Config)
+	client, err = gdl.NewClient(parsed.Config)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gdl: %v\n", err)
 		return compat.ExitCode(err)

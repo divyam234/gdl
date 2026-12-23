@@ -99,6 +99,7 @@ export interface MirrorStats {
 export interface TorrentFileProgress {
   index: number;
   path: string;
+  relPath?: string;
   length: number;
   completedLength: number;
   selected: boolean;
@@ -153,6 +154,7 @@ export interface GdlTaskDetail {
   status: string;
   uris: string[];
   dir: string;
+  effectiveDir?: string;
   out: string;
   outPath: string;
   totalLength: number;
@@ -184,6 +186,9 @@ export interface GdlTaskDetail {
   numPieces?: number;
   pieceLength?: number;
   selectFile?: string;
+  seedRatio?: number;
+  seedTime?: number;
+  btSequential?: boolean;
   torrentFiles?: TorrentFileProgress[];
   peers?: TorrentPeerInfo[];
   trackers?: TorrentTrackerStatus[];
@@ -207,6 +212,9 @@ export interface GdlTaskEditPayload {
   lowestSpeedLimit?: string;
   userAgent?: string;
   referer?: string;
+  seedRatio?: string;
+  seedTime?: string;
+  btSequential?: boolean;
 }
 
 export interface RpcConfig {
@@ -364,4 +372,7 @@ export const gdlRpc = {
 
   pruneMissing: (cfg: RpcConfig) =>
     rpcCall<{ removed: number }>(cfg, "gdl.pruneMissing", []),
+
+  retryTask: (cfg: RpcConfig, gid: string) =>
+    rpcCall<string>(cfg, "gdl.retryTask", [gid]),
 };

@@ -494,7 +494,7 @@ VALUES ('legacy0000000001', '["http://example.invalid/old.zip"]', 'old.zip', 'co
 		t.Fatalf("expected deleted default category to stay deleted, got %d categories", len(cats2))
 	}
 
-	// Verify schema_migrations table recorded all 3 migrations.
+	// Verify schema_migrations table recorded all 5 migrations.
 	checkDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatalf("check sql.Open: %v", err)
@@ -504,8 +504,149 @@ VALUES ('legacy0000000001', '["http://example.invalid/old.zip"]', 'old.zip', 'co
 	if err := checkDB.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if count != 4 {
-		t.Fatalf("expected 4 recorded migrations, got %d", count)
+	if count != 5 {
+		t.Fatalf("expected 5 recorded migrations, got %d", count)
+	}
+}
+
+func TestSQLitePerTaskExtendedOptionsRoundTrip(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "ext.db")
+	st1, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+
+	ratio := 1.5
+	zeroRatio := 0.0
+	seedDur := 45 * time.Minute
+	zeroDur := time.Duration(0)
+	seqTrue := true
+	seqFalse := false
+
+	headers := http.Header{
+		"Authorization": {"Bearer secret-token"},
+		"X-Multi":       {"alpha", "beta"},
+	}
+
+	allSet := gdl.TaskRecord{
+		GID:          "ext-all-set",
+		URIs:         []string{"http://example.invalid/all.bin"},
+		Dir:          t.TempDir(),
+		Out:          "all.bin",
+		Status:       gdl.StatusPaused,
+		UploadLimit:  512000,
+		SeedRatio:    &ratio,
+		SeedTime:     &seedDur,
+		BTSequential: &seqTrue,
+		BTMaxPeers:   80,
+		Checksum:     "sha-256=deadbeef",
+		Headers:      headers,
+		AllProxy:     "http://127.0.0.1:8888",
+	}
+	zeroAndFalse := gdl.TaskRecord{
+		GID:          "ext-zero-false",
+		URIs:         []string{"http://example.invalid/zero.bin"},
+		Dir:          t.TempDir(),
+		Out:          "zero.bin",
+		Status:       gdl.StatusPaused,
+		SeedRatio:    &zeroRatio,
+		SeedTime:     &zeroDur,
+		BTSequential: &seqFalse,
+	}
+	nilDefaults := gdl.TaskRecord{
+		GID:    "ext-nil-defaults",
+		URIs:   []string{"http://example.invalid/nil.bin"},
+		Dir:    t.TempDir(),
+		Out:    "nil.bin",
+		Status: gdl.StatusPaused,
+	}
+
+	for _, rec := range []gdl.TaskRecord{allSet, zeroAndFalse, nilDefaults} {
+		if err := st1.SaveTask(rec); err != nil {
+			t.Fatalf("SaveTask(%s): %v", rec.GID, err)
+		}
+	}
+	if err := st1.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	defer st2.Close()
+
+	cfg := gdl.DefaultConfig()
+	cfg.Dir = t.TempDir()
+	client, err := gdl.NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	mgr := gdl.NewManager(client)
+	defer mgr.Shutdown()
+	mgr.SetStore(st2)
+	if err := mgr.RestoreFromStore(); err != nil {
+		t.Fatalf("RestoreFromStore: %v", err)
+	}
+
+	// Verify all-set task restored into Manager snapshot.
+	sAll, ok := mgr.Get("ext-all-set")
+	if !ok {
+		t.Fatal("missing ext-all-set")
+	}
+	if sAll.UploadLimit != 512000 || sAll.BTMaxPeers != 80 || sAll.Checksum != "sha-256=deadbeef" || sAll.AllProxy != "http://127.0.0.1:8888" {
+		t.Fatalf("all-set scalar fields mismatch: %+v", sAll)
+	}
+	if sAll.SeedRatio == nil || *sAll.SeedRatio != 1.5 {
+		t.Fatalf("all-set SeedRatio = %v, want 1.5", sAll.SeedRatio)
+	}
+	if sAll.SeedTime == nil || *sAll.SeedTime != 45*time.Minute {
+		t.Fatalf("all-set SeedTime = %v, want 45m", sAll.SeedTime)
+	}
+	if sAll.BTSequential == nil || !*sAll.BTSequential {
+		t.Fatalf("all-set BTSequential = %v, want true", sAll.BTSequential)
+	}
+
+	// Verify Headers persisted in SQLite ListTasks.
+	recs, err := st2.ListTasks()
+	if err != nil {
+		t.Fatalf("ListTasks: %v", err)
+	}
+	byGID := make(map[string]gdl.TaskRecord, len(recs))
+	for _, r := range recs {
+		byGID[r.GID] = r
+	}
+	gotHeaders := byGID["ext-all-set"].Headers
+	if gotHeaders.Get("Authorization") != "Bearer secret-token" || len(gotHeaders["X-Multi"]) != 2 || gotHeaders["X-Multi"][0] != "alpha" || gotHeaders["X-Multi"][1] != "beta" {
+		t.Fatalf("Headers round-trip mismatch: %+v", gotHeaders)
+	}
+
+	// Verify explicit 0/false are preserved and NOT treated as NULL/nil.
+	sZero, ok := mgr.Get("ext-zero-false")
+	if !ok {
+		t.Fatal("missing ext-zero-false")
+	}
+	if sZero.SeedRatio == nil || *sZero.SeedRatio != 0 {
+		t.Fatalf("zero-false SeedRatio = %v, want non-nil 0", sZero.SeedRatio)
+	}
+	if sZero.SeedTime == nil || *sZero.SeedTime != 0 {
+		t.Fatalf("zero-false SeedTime = %v, want non-nil 0", sZero.SeedTime)
+	}
+	if sZero.BTSequential == nil || *sZero.BTSequential {
+		t.Fatalf("zero-false BTSequential = %v, want non-nil false", sZero.BTSequential)
+	}
+
+	// Verify omitted pointer fields stay nil (SQL NULL).
+	sNil, ok := mgr.Get("ext-nil-defaults")
+	if !ok {
+		t.Fatal("missing ext-nil-defaults")
+	}
+	if sNil.SeedRatio != nil || sNil.SeedTime != nil || sNil.BTSequential != nil {
+		t.Fatalf("nil-defaults expected nil pointers, got ratio=%v time=%v seq=%v", sNil.SeedRatio, sNil.SeedTime, sNil.BTSequential)
+	}
+	if len(byGID["ext-nil-defaults"].Headers) != 0 {
+		t.Fatalf("expected empty headers for nil-defaults, got %+v", byGID["ext-nil-defaults"].Headers)
 	}
 }
 

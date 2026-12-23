@@ -144,7 +144,7 @@ type Session struct {
 	// Peer pool.
 	peersMu    sync.RWMutex
 	peers      map[string]*peerConn
-	knownPeers map[string]PeerAddr
+	knownPeers map[string]time.Time
 	dialing    map[string]struct{}
 	peerCh     chan PeerAddr
 
@@ -326,7 +326,7 @@ func newBaseSession(ih InfoHash, name string, cfg Config) *Session {
 		trackerStates: make(map[string]*TrackerStatus),
 		metaReadyCh:   make(chan struct{}),
 		peers:         make(map[string]*peerConn),
-		knownPeers:    make(map[string]PeerAddr),
+		knownPeers:    make(map[string]time.Time),
 		dialing:       make(map[string]struct{}),
 		peerCh:        make(chan PeerAddr, 1024),
 		writeCh:       make(chan pieceWriteJob, 256),
@@ -351,6 +351,28 @@ func (s *Session) SetMaxDownloadSpeed(bytesPerSec int64) {
 func (s *Session) SetMaxUploadSpeed(bytesPerSec int64) {
 	if s.ulLimiter != nil {
 		s.ulLimiter.setRate(bytesPerSec)
+	}
+}
+
+// SetSequential dynamically updates sequential piece selection on a running session.
+func (s *Session) SetSequential(seq bool) {
+	s.mu.Lock()
+	s.cfg.Sequential = seq
+	sched := s.scheduler
+	s.mu.Unlock()
+	if sched != nil {
+		sched.SetSequential(seq)
+	}
+}
+
+// SetPrioritizePiece dynamically updates piece head/tail prioritization on a running session.
+func (s *Session) SetPrioritizePiece(spec string) {
+	s.mu.Lock()
+	s.cfg.PrioritizePiece = spec
+	sched := s.scheduler
+	s.mu.Unlock()
+	if sched != nil {
+		sched.SetPrioritizePiece(spec)
 	}
 }
 
@@ -714,6 +736,10 @@ func (s *Session) shutdown(cancel context.CancelFunc, writeWG *sync.WaitGroup, m
 		<-metricsDone
 	}
 
+	if !completed {
+		s.announceStopped()
+	}
+
 	if st := s.getStorage(); st != nil {
 		if completed {
 			st.RemoveResume()
@@ -722,6 +748,50 @@ func (s *Session) shutdown(cancel context.CancelFunc, writeWG *sync.WaitGroup, m
 		}
 		_ = st.Close()
 	}
+}
+
+func (s *Session) announceStopped() {
+	s.mu.RLock()
+	var working []string
+	for _, tr := range s.trackers {
+		if ts, ok := s.trackerStates[tr]; ok && ts.Status == "working" {
+			working = append(working, tr)
+		}
+	}
+	s.mu.RUnlock()
+	if len(working) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+	defer cancel()
+	var downloaded, left int64
+	if st := s.getStorage(); st != nil {
+		comp, total, _, _ := st.Progress()
+		downloaded = comp
+		left = max(0, total-comp)
+	}
+	uploaded := s.uploadedBytes.Load()
+	port := s.ListenPort()
+	var wg sync.WaitGroup
+	for _, tr := range working {
+		wg.Add(1)
+		go func(trURL string) {
+			defer wg.Done()
+			_, _ = Announce(ctx, s.cfg.HTTPClient, trURL, AnnounceRequest{
+				InfoHash:   s.infoHash,
+				PeerID:     s.peerID,
+				Port:       port,
+				Uploaded:   uploaded,
+				Downloaded: downloaded,
+				Left:       left,
+				Event:      "stopped",
+				UserAgent:  s.cfg.PeerAgent,
+				ExternalIP: s.cfg.ExternalIP,
+				Timeout:    1 * time.Second,
+			})
+		}(tr)
+	}
+	wg.Wait()
 }
 
 func (s *Session) startListener() error {
@@ -804,7 +874,13 @@ func (s *Session) handleIncomingPeer(ctx context.Context, conn net.Conn) {
 	p.run(ctx)
 }
 
+const (
+	maxKnownPeers     = 4096
+	peerRetryCooldown = 5 * time.Minute
+)
+
 func (s *Session) addPeers(addrs []PeerAddr) {
+	now := time.Now()
 	s.peersMu.Lock()
 	var toQueue []PeerAddr
 	for _, a := range addrs {
@@ -818,10 +894,24 @@ func (s *Session) addPeers(addrs []PeerAddr) {
 		if _, ok := s.dialing[key]; ok {
 			continue
 		}
-		if _, ok := s.knownPeers[key]; !ok {
-			s.knownPeers[key] = a
-			toQueue = append(toQueue, a)
+		if lastSeen, ok := s.knownPeers[key]; ok && now.Sub(lastSeen) < peerRetryCooldown {
+			continue
 		}
+		if len(s.knownPeers) >= maxKnownPeers {
+			for k, ts := range s.knownPeers {
+				if now.Sub(ts) >= peerRetryCooldown {
+					delete(s.knownPeers, k)
+				}
+			}
+			for k := range s.knownPeers {
+				if len(s.knownPeers) < maxKnownPeers {
+					break
+				}
+				delete(s.knownPeers, k)
+			}
+		}
+		s.knownPeers[key] = now
+		toQueue = append(toQueue, a)
 	}
 	s.peersMu.Unlock()
 
@@ -1017,6 +1107,7 @@ func (s *Session) trackerLoop(ctx context.Context, trURL string) {
 			Event:          event,
 			NumWant:        200,
 			ExternalIP:     s.cfg.ExternalIP,
+			UserAgent:      s.cfg.PeerAgent,
 			ConnectTimeout: s.cfg.TrackerConnectTimeout,
 			Timeout:        s.cfg.TrackerTimeout,
 		}
@@ -1061,6 +1152,7 @@ func (s *Session) announceAllOnce(event string) {
 			Downloaded: downloaded,
 			Left:       0,
 			Event:      event,
+			UserAgent:  s.cfg.PeerAgent,
 		})
 	}
 }

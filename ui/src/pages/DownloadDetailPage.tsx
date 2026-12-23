@@ -8,6 +8,7 @@ import {
   ListBox,
   Select,
   Spinner,
+  Switch,
   Tabs,
   TextArea,
   TextField,
@@ -109,7 +110,7 @@ export function DownloadDetailPage() {
   const { data: detail, isLoading, isError } = useTaskDetail(gid);
   const { data: taskOpts } = useTaskOption(gid);
   const { data: categories = [] } = useCategories();
-  const { addUri, pause, unpause, changeTaskOption, editTask, selectFiles } =
+  const { retryTask, pause, unpause, changeTaskOption, editTask, selectFiles } =
     useDownloadMutations();
 
   const [activeTab, setActiveTab] = useState<DetailTab>("segments");
@@ -123,6 +124,9 @@ export function DownloadDetailPage() {
   const [editUserAgent, setEditUserAgent] = useState("");
   const [editReferer, setEditReferer] = useState("");
   const [uploadLimit, setUploadLimit] = useState("");
+  const [seedRatio, setSeedRatio] = useState("");
+  const [seedTime, setSeedTime] = useState("");
+  const [btSequential, setBtSequential] = useState(false);
   const [selectedFileSet, setSelectedFileSet] = useState<Set<number> | null>(null);
   const [hydratedGid, setHydratedGid] = useState<string | null>(null);
 
@@ -130,6 +134,9 @@ export function DownloadDetailPage() {
     setActiveTab("segments");
     setSpeedLimit("");
     setUploadLimit("");
+    setSeedRatio("");
+    setSeedTime("");
+    setBtSequential(false);
     setSelectedFileSet(null);
     setHydratedGid(null);
   }, [gid]);
@@ -140,6 +147,15 @@ export function DownloadDetailPage() {
     }
     if (taskOpts?.["max-upload-limit"]) {
       setUploadLimit(taskOpts["max-upload-limit"]);
+    }
+    if (taskOpts?.["seed-ratio"] !== undefined) {
+      setSeedRatio(taskOpts["seed-ratio"]);
+    }
+    if (taskOpts?.["seed-time"] !== undefined) {
+      setSeedTime(taskOpts["seed-time"]);
+    }
+    if (taskOpts?.["bt-sequential"] !== undefined) {
+      setBtSequential(taskOpts["bt-sequential"] === "true");
     }
   }, [taskOpts]);
 
@@ -160,6 +176,19 @@ export function DownloadDetailPage() {
     setUploadLimit(
       taskOpts?.["max-upload-limit"] ??
         (detail.uploadLimit ? String(detail.uploadLimit) : ""),
+    );
+    setSeedRatio(
+      taskOpts?.["seed-ratio"] ??
+        (detail.seedRatio !== undefined ? String(detail.seedRatio) : ""),
+    );
+    setSeedTime(
+      taskOpts?.["seed-time"] ??
+        (detail.seedTime !== undefined ? String(detail.seedTime) : ""),
+    );
+    setBtSequential(
+      taskOpts?.["bt-sequential"] !== undefined
+        ? taskOpts["bt-sequential"] === "true"
+        : Boolean(detail.btSequential),
     );
     setEditLowestSpeed(
       taskOpts?.["lowest-speed-limit"] ??
@@ -197,8 +226,17 @@ export function DownloadDetailPage() {
     const options: Record<string, string> = {
       "max-download-limit": speedLimit.trim() || "0",
     };
-    if (isTorrent && uploadLimit.trim() !== "") {
-      options["max-upload-limit"] = uploadLimit.trim();
+    if (isTorrent) {
+      if (uploadLimit.trim() !== "") {
+        options["max-upload-limit"] = uploadLimit.trim();
+      }
+      if (seedRatio.trim() !== "") {
+        options["seed-ratio"] = seedRatio.trim();
+      }
+      if (seedTime.trim() !== "") {
+        options["seed-time"] = seedTime.trim();
+      }
+      options["bt-sequential"] = btSequential ? "true" : "false";
     }
     changeTaskOption.mutate({ gid, options });
   };
@@ -247,7 +285,12 @@ export function DownloadDetailPage() {
           category: editCategory.trim(),
           maxDownloadLimit: speedLimit.trim() || "0",
           ...(isTorrent
-            ? { maxUploadLimit: uploadLimit.trim() || "0" }
+            ? {
+                maxUploadLimit: uploadLimit.trim() || "0",
+                ...(seedRatio.trim() !== "" ? { seedRatio: seedRatio.trim() } : {}),
+                ...(seedTime.trim() !== "" ? { seedTime: seedTime.trim() } : {}),
+                btSequential,
+              }
             : {
                 ...(splitNum && splitNum > 0 ? { split: splitNum } : {}),
                 ...(maxConnNum && maxConnNum > 0
@@ -533,21 +576,12 @@ export function DownloadDetailPage() {
                   </div>
                 </div>
               </div>
-              {detail.status === "complete" && detail.uris && detail.uris.length > 0 && (
+              {detail.status === "complete" && (
                 <Button
                   size="sm"
                   variant="secondary"
-                  isPending={addUri.isPending}
-                  onPress={() =>
-                    addUri.mutate({
-                      uris: detail.uris,
-                      options: {
-                        ...(detail.dir ? { dir: detail.dir } : {}),
-                        ...(detail.out ? { out: detail.out } : {}),
-                        ...(detail.category ? { category: detail.category } : {}),
-                      },
-                    })
-                  }
+                  isPending={retryTask.isPending}
+                  onPress={() => retryTask.mutate(detail.gid)}
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
                   Re-download
@@ -781,7 +815,11 @@ export function DownloadDetailPage() {
                     Directory
                   </span>
                   <span className="truncate font-mono text-[var(--foreground)]">
-                    {detail.dir || "."}
+                    {detail.dir ||
+                      detail.effectiveDir ||
+                      (detail.outPath
+                        ? detail.outPath.replace(/[\\/][^\\/]+$/, "")
+                        : ".")}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-3 px-4 py-3">
@@ -860,6 +898,12 @@ export function DownloadDetailPage() {
                       mode="live"
                       maxHeightClass="max-h-[460px]"
                       ariaLabel="Torrent files"
+                      baseDir={
+                        detail.dir ||
+                        (detail.outPath
+                          ? detail.outPath.replace(/[\\/][^\\/]+$/, "")
+                          : undefined)
+                      }
                     />
                   </div>
                 );
@@ -1192,21 +1236,70 @@ export function DownloadDetailPage() {
                     </TextField>
 
                     {isTorrent && (
-                      <TextField
-                        fullWidth
-                        variant="secondary"
-                        value={uploadLimit}
-                        onChange={setUploadLimit}
-                      >
-                        <Label htmlFor="edit-upload-limit" className="text-xs font-medium text-[var(--muted)]">
-                          Max Upload Limit (0 = unlimited)
-                        </Label>
-                        <Input
-                          id="edit-upload-limit"
-                          placeholder="0"
-                          className="font-mono text-xs"
-                        />
-                      </TextField>
+                      <>
+                        <TextField
+                          fullWidth
+                          variant="secondary"
+                          value={uploadLimit}
+                          onChange={setUploadLimit}
+                        >
+                          <Label htmlFor="edit-upload-limit" className="text-xs font-medium text-[var(--muted)]">
+                            Max Upload Limit (0 = unlimited)
+                          </Label>
+                          <Input
+                            id="edit-upload-limit"
+                            placeholder="0"
+                            className="font-mono text-xs"
+                          />
+                        </TextField>
+
+                        <TextField
+                          fullWidth
+                          variant="secondary"
+                          value={seedRatio}
+                          onChange={setSeedRatio}
+                        >
+                          <Label htmlFor="edit-seed-ratio" className="text-xs font-medium text-[var(--muted)]">
+                            Seed Ratio (0 = stop immediately)
+                          </Label>
+                          <Input
+                            id="edit-seed-ratio"
+                            placeholder="inherit global"
+                            className="font-mono text-xs"
+                          />
+                        </TextField>
+
+                        <TextField
+                          fullWidth
+                          variant="secondary"
+                          value={seedTime}
+                          onChange={setSeedTime}
+                        >
+                          <Label htmlFor="edit-seed-time" className="text-xs font-medium text-[var(--muted)]">
+                            Seed Time (minutes)
+                          </Label>
+                          <Input
+                            id="edit-seed-time"
+                            placeholder="inherit global"
+                            className="font-mono text-xs"
+                          />
+                        </TextField>
+
+                        <div className="flex items-center justify-between sm:col-span-2">
+                          <span className="text-xs text-[var(--foreground)]">
+                            Sequential piece download (<code className="font-mono">--bt-sequential</code>)
+                          </span>
+                          <Switch
+                            isSelected={btSequential}
+                            onChange={setBtSequential}
+                            aria-label="Sequential download"
+                          >
+                            <Switch.Control>
+                              <Switch.Thumb />
+                            </Switch.Control>
+                          </Switch>
+                        </div>
+                      </>
                     )}
 
                     {!isTorrent && (
@@ -1310,21 +1403,69 @@ export function DownloadDetailPage() {
                         />
                       </TextField>
                       {isTorrent && (
-                        <TextField
-                          fullWidth
-                          variant="secondary"
-                          value={uploadLimit}
-                          onChange={setUploadLimit}
-                        >
-                          <Label htmlFor="detail-upload-limit" className="text-xs font-medium">
-                            Max Upload Limit (e.g. 5M, 500K, 0 = unlimited)
-                          </Label>
-                          <Input
-                            id="detail-upload-limit"
-                            placeholder="0"
-                            className="font-mono text-xs"
-                          />
-                        </TextField>
+                        <>
+                          <TextField
+                            fullWidth
+                            variant="secondary"
+                            value={uploadLimit}
+                            onChange={setUploadLimit}
+                          >
+                            <Label htmlFor="detail-upload-limit" className="text-xs font-medium">
+                              Max Upload Limit (e.g. 5M, 500K, 0 = unlimited)
+                            </Label>
+                            <Input
+                              id="detail-upload-limit"
+                              placeholder="0"
+                              className="font-mono text-xs"
+                            />
+                          </TextField>
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <TextField
+                              fullWidth
+                              variant="secondary"
+                              value={seedRatio}
+                              onChange={setSeedRatio}
+                            >
+                              <Label htmlFor="detail-seed-ratio" className="text-xs font-medium">
+                                Seed Ratio
+                              </Label>
+                              <Input
+                                id="detail-seed-ratio"
+                                placeholder="inherit global"
+                                className="font-mono text-xs"
+                              />
+                            </TextField>
+                            <TextField
+                              fullWidth
+                              variant="secondary"
+                              value={seedTime}
+                              onChange={setSeedTime}
+                            >
+                              <Label htmlFor="detail-seed-time" className="text-xs font-medium">
+                                Seed Time (minutes)
+                              </Label>
+                              <Input
+                                id="detail-seed-time"
+                                placeholder="inherit global"
+                                className="font-mono text-xs"
+                              />
+                            </TextField>
+                          </div>
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs text-[var(--foreground)]">
+                              Sequential piece download (<code className="font-mono">--bt-sequential</code>)
+                            </span>
+                            <Switch
+                              isSelected={btSequential}
+                              onChange={setBtSequential}
+                              aria-label="Sequential download"
+                            >
+                              <Switch.Control>
+                                <Switch.Thumb />
+                              </Switch.Control>
+                            </Switch>
+                          </div>
+                        </>
                       )}
                       <div className="flex justify-end">
                         <Button

@@ -374,6 +374,19 @@ export function useDownloadMutations() {
     onError: (err: Error) => toast.error(err.message),
   });
 
+  const retryTask = useMutation({
+    mutationFn: (gid: string) => gdlRpc.retryTask(cfg, gid),
+    onSuccess: (newGid, oldGid) => {
+      uiActions.pushEngineEvent(
+        "QUEUE",
+        `Retried #${oldGid.slice(0, 8)} as #${newGid.slice(0, 8)}`,
+      );
+      toast.success("Download re-queued");
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
   return {
     addUri,
     addMetalink,
@@ -395,5 +408,6 @@ export function useDownloadMutations() {
     editTask,
     deleteTask,
     pruneMissing,
+    retryTask,
   };
 }

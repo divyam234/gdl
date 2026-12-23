@@ -41,8 +41,14 @@ type Server struct {
 	uiHandler       http.Handler
 	version         string
 
-	wsMu    sync.Mutex
-	wsConns map[net.Conn]struct{}
+	wsMu      sync.Mutex
+	wsClients map[*wsClient]struct{}
+}
+
+type wsClient struct {
+	conn net.Conn
+	w    *bufio.Writer
+	mu   sync.Mutex
 }
 
 // Options configures the RPC Server.
@@ -68,7 +74,7 @@ func NewServer(mgr *gdl.Manager, opts Options) *Server {
 	if ver == "" {
 		ver = "dev"
 	}
-	return &Server{
+	s := &Server{
 		mgr:             mgr,
 		secret:          opts.Secret,
 		user:            opts.User,
@@ -80,8 +86,10 @@ func NewServer(mgr *gdl.Manager, opts Options) *Server {
 		onShutdown:      opts.OnShutdown,
 		uiHandler:       opts.UIHandler,
 		version:         ver,
-		wsConns:         make(map[net.Conn]struct{}),
+		wsClients:       make(map[*wsClient]struct{}),
 	}
+	mgr.AddEventListener(s.BroadcastNotification)
+	return s
 }
 
 type rpcRequest struct {
@@ -216,17 +224,18 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 	case "aria2.tellActive":
 		result = s.formatTasks(s.mgr.ListByStatus(gdl.StatusActive))
 	case "aria2.tellWaiting":
-		result = s.formatTasks(s.mgr.ListByStatus(gdl.StatusWaiting, gdl.StatusPaused))
+		result = s.formatTasks(sliceTasks(s.mgr.ListByStatus(gdl.StatusWaiting, gdl.StatusPaused), params))
 	case "aria2.tellStopped":
-		result = s.formatTasks(s.mgr.ListByStatus(gdl.StatusComplete, gdl.StatusError, gdl.StatusRemoved))
+		result = s.formatTasks(sliceTasks(s.mgr.ListByStatus(gdl.StatusComplete, gdl.StatusError, gdl.StatusRemoved), params))
 	case "aria2.getGlobalStat":
 		gs := s.mgr.GlobalStat()
 		result = map[string]string{
-			"downloadSpeed": strconv.FormatInt(int64(gs.DownloadSpeed), 10),
-			"uploadSpeed":   strconv.FormatInt(int64(gs.UploadSpeed), 10),
-			"numActive":     strconv.Itoa(gs.NumActive),
-			"numWaiting":    strconv.Itoa(gs.NumWaiting),
-			"numStopped":    strconv.Itoa(gs.NumStopped),
+			"downloadSpeed":   strconv.FormatInt(int64(gs.DownloadSpeed), 10),
+			"uploadSpeed":     strconv.FormatInt(int64(gs.UploadSpeed), 10),
+			"numActive":       strconv.Itoa(gs.NumActive),
+			"numWaiting":      strconv.Itoa(gs.NumWaiting),
+			"numStopped":      strconv.Itoa(gs.NumStopped),
+			"numStoppedTotal": strconv.Itoa(gs.NumStopped),
 		}
 	case "aria2.changeGlobalOption":
 		result, err = s.methodChangeGlobalOption(params)
@@ -288,7 +297,7 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 			"aria2.shutdown", "aria2.forceShutdown",
 			"system.multicall", "system.listMethods", "system.listNotifications",
 			"gdl.getTelemetry", "gdl.tellTaskDetail", "gdl.exportConfig",
-			"gdl.listCategories", "gdl.saveCategory", "gdl.deleteCategory", "gdl.editTask", "gdl.deleteTask", "gdl.pruneMissing", "gdl.selectFiles", "gdl.inspectTorrent",
+			"gdl.listCategories", "gdl.saveCategory", "gdl.deleteCategory", "gdl.editTask", "gdl.deleteTask", "gdl.pruneMissing", "gdl.selectFiles", "gdl.inspectTorrent", "gdl.retryTask",
 		}
 	case "system.listNotifications":
 		result = []string{
@@ -319,6 +328,8 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 		result, err = s.methodSelectFiles(params)
 	case "gdl.inspectTorrent":
 		result, err = s.methodInspectTorrent(params)
+	case "gdl.retryTask":
+		result, err = s.methodRetryTask(params)
 	default:
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "Method not found: " + req.Method}}
 	}
@@ -452,6 +463,8 @@ func applyRPCOptions(req *gdl.Request, raw json.RawMessage) {
 			}
 		case "header":
 			addRPCHeaders(req, rawVal)
+		case "all-proxy":
+			req.AllProxy = strings.TrimSpace(v)
 		case "select-file":
 			req.SelectFile = strings.TrimSpace(v)
 		case "seed-ratio":
@@ -776,6 +789,40 @@ func ApplyGlobalOptions(cfg *gdl.Config, opts map[string]string) {
 			if b, err := strconv.ParseBool(v); err == nil {
 				cfg.EnableMmap = b
 			}
+		case "uri-selector":
+			if strings.TrimSpace(v) != "" {
+				cfg.URISelector = strings.ToLower(strings.TrimSpace(v))
+			}
+		case "max-download-limit":
+			if n, err := compat.ParseSize(v); err == nil && n >= 0 {
+				cfg.DefaultRateLimit = n
+			}
+		case "lowest-speed-limit":
+			if n, err := compat.ParseSize(v); err == nil && n >= 0 {
+				cfg.LowestSpeedLimit = n
+			}
+		case "all-proxy":
+			cfg.AllProxy = strings.TrimSpace(v)
+		case "connect-timeout":
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+				cfg.ConnectTimeout = time.Duration(n) * time.Second
+			}
+		case "max-tries":
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+				cfg.MaxTries = n
+			}
+		case "on-download-start":
+			cfg.HookOnStart = v
+		case "on-download-complete":
+			cfg.HookOnComplete = v
+		case "on-download-error":
+			cfg.HookOnError = v
+		case "on-download-pause":
+			cfg.HookOnPause = v
+		case "on-download-stop":
+			cfg.HookOnStop = v
+		case "on-bt-download-complete":
+			cfg.HookOnBTComplete = v
 		}
 	}
 }
@@ -791,6 +838,7 @@ func (s *Server) methodChangeGlobalOption(params []json.RawMessage) (string, err
 	s.mgr.Client().UpdateConfig(func(cfg *gdl.Config) {
 		ApplyGlobalOptions(cfg, opts)
 	})
+	s.mgr.SetMaxConcurrent(s.mgr.Client().ConfigSnapshot().MaxConcurrent)
 	s.mgr.SyncGlobalRateLimits()
 	if st := s.mgr.Store(); st != nil {
 		if err := st.SetOptions(opts); err != nil {
@@ -1045,7 +1093,7 @@ func (s *Server) methodGetOption(params []json.RawMessage) (map[string]string, e
 	if !ok {
 		return nil, fmt.Errorf("GID %s is not found", gid)
 	}
-	return map[string]string{
+	opts := map[string]string{
 		"dir":                       snap.Dir,
 		"out":                       snap.Out,
 		"category":                  snap.Category,
@@ -1058,7 +1106,20 @@ func (s *Server) methodGetOption(params []json.RawMessage) (map[string]string, e
 		"user-agent":                snap.UserAgent,
 		"referer":                   snap.Referer,
 		"select-file":               snap.SelectFile,
-	}, nil
+	}
+	if snap.AllProxy != "" {
+		opts["all-proxy"] = snap.AllProxy
+	}
+	if snap.SeedRatio != nil {
+		opts["seed-ratio"] = strconv.FormatFloat(*snap.SeedRatio, 'f', -1, 64)
+	}
+	if snap.SeedTime != nil {
+		opts["seed-time"] = strconv.FormatFloat(snap.SeedTime.Minutes(), 'f', -1, 64)
+	}
+	if snap.BTSequential != nil {
+		opts["bt-sequential"] = strconv.FormatBool(*snap.BTSequential)
+	}
+	return opts, nil
 }
 
 func (s *Server) methodChangeOption(params []json.RawMessage) (string, error) {
@@ -1121,6 +1182,9 @@ func (s *Server) methodChangeOption(params []json.RawMessage) (string, error) {
 		}
 		if v, ok := opts["file-allocation"]; ok && v != "" {
 			req.FileAllocation = v
+		}
+		if v, ok := opts["all-proxy"]; ok {
+			req.AllProxy = strings.TrimSpace(v)
 		}
 		if v, ok := opts["select-file"]; ok {
 			req.SelectFile = strings.TrimSpace(v)
@@ -1217,6 +1281,9 @@ func (s *Server) methodEditTask(params []json.RawMessage) (string, error) {
 		LowestSpeedLimit *string  `json:"lowestSpeedLimit"`
 		UserAgent        *string  `json:"userAgent"`
 		Referer          *string  `json:"referer"`
+		SeedRatio        *string  `json:"seedRatio"`
+		SeedTime         *string  `json:"seedTime"`
+		BTSequential     *bool    `json:"btSequential"`
 		Out              *string  `json:"out"`
 	}
 	if err := json.Unmarshal(params[1], &payload); err != nil {
@@ -1232,6 +1299,28 @@ func (s *Server) methodEditTask(params []json.RawMessage) (string, error) {
 		MaxConnPerServer: payload.MaxConnPerServer,
 		UserAgent:        payload.UserAgent,
 		Referer:          payload.Referer,
+		BTSequential:     payload.BTSequential,
+	}
+	if payload.SeedRatio != nil {
+		v := strings.TrimSpace(*payload.SeedRatio)
+		if v != "" {
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil || f < 0 {
+				return "", fmt.Errorf("invalid seedRatio: %q", v)
+			}
+			edit.SeedRatio = &f
+		}
+	}
+	if payload.SeedTime != nil {
+		v := strings.TrimSpace(*payload.SeedTime)
+		if v != "" {
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil || f < 0 {
+				return "", fmt.Errorf("invalid seedTime: %q", v)
+			}
+			d := time.Duration(f * float64(time.Minute))
+			edit.SeedTime = &d
+		}
 	}
 	if payload.MinSplitSize != nil {
 		v := strings.TrimSpace(*payload.MinSplitSize)
@@ -1336,7 +1425,68 @@ func (s *Server) methodGetGlobalOption() map[string]string {
 		"http-auth-challenge":             strconv.FormatBool(cfg.HTTPAuthChallenge),
 		"dscp":                            strconv.Itoa(cfg.DSCP),
 		"enable-mmap":                     strconv.FormatBool(cfg.EnableMmap),
+		"uri-selector":                    cfg.URISelector,
+		"max-download-limit":              strconv.FormatInt(cfg.DefaultRateLimit, 10),
+		"lowest-speed-limit":              strconv.FormatInt(cfg.LowestSpeedLimit, 10),
+		"all-proxy":                       cfg.AllProxy,
+		"connect-timeout":                 strconv.Itoa(int(cfg.ConnectTimeout.Seconds())),
+		"max-tries":                       strconv.Itoa(cfg.MaxTries),
+		"on-download-start":               cfg.HookOnStart,
+		"on-download-complete":            cfg.HookOnComplete,
+		"on-download-error":               cfg.HookOnError,
+		"on-download-pause":               cfg.HookOnPause,
+		"on-download-stop":                cfg.HookOnStop,
+		"on-bt-download-complete":         cfg.HookOnBTComplete,
 	}
+}
+
+func (s *Server) methodRetryTask(params []json.RawMessage) (string, error) {
+	if len(params) == 0 {
+		return "", fmt.Errorf("missing GID")
+	}
+	var gid string
+	if err := json.Unmarshal(params[0], &gid); err != nil {
+		return "", err
+	}
+	task, err := s.mgr.RetryTask(gid)
+	if err != nil {
+		return "", err
+	}
+	return task.GID, nil
+}
+
+func sliceTasks(snaps []gdl.TaskSnapshot, params []json.RawMessage) []gdl.TaskSnapshot {
+	if len(params) == 0 || len(snaps) == 0 {
+		return snaps
+	}
+	var offset int
+	if err := json.Unmarshal(params[0], &offset); err != nil {
+		return snaps
+	}
+	num := len(snaps)
+	if len(params) >= 2 {
+		if err := json.Unmarshal(params[1], &num); err != nil {
+			num = len(snaps)
+		}
+	}
+	if num <= 0 {
+		return []gdl.TaskSnapshot{}
+	}
+	start := offset
+	if start < 0 {
+		start = len(snaps) + start
+		if start < 0 {
+			start = 0
+		}
+	}
+	if start >= len(snaps) {
+		return []gdl.TaskSnapshot{}
+	}
+	end := start + num
+	if end > len(snaps) {
+		end = len(snaps)
+	}
+	return snaps[start:end]
 }
 
 func (s *Server) methodRemoveDownloadResult(params []json.RawMessage) (string, error) {
@@ -1534,43 +1684,53 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	s.trackWSConn(conn, true)
+	wc := &wsClient{conn: conn, w: rw.Writer}
+	s.trackWSClient(wc, true)
 	defer func() {
-		s.trackWSConn(conn, false)
+		s.trackWSClient(wc, false)
 		_ = conn.Close()
 	}()
 
 	sum := sha1.Sum([]byte(key + wsGUID))
 	accept := base64.StdEncoding.EncodeToString(sum[:])
-	_, _ = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
-	_ = rw.Flush()
+	wc.mu.Lock()
+	_, _ = fmt.Fprintf(wc.w, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
+	_ = wc.w.Flush()
+	wc.mu.Unlock()
 
 	for {
-		opcode, payload, rerr := readWSFrame(rw.Reader)
+		opcode, payload, rerr := readWSFrame(rw.Reader, s.maxReqSize)
 		if rerr != nil {
 			return
 		}
 		switch opcode {
 		case 0x8: // close
-			_ = writeWSFrame(rw.Writer, 0x8, nil)
-			_ = rw.Flush()
+			wc.mu.Lock()
+			_ = writeWSFrame(wc.w, 0x8, nil)
+			_ = wc.w.Flush()
+			wc.mu.Unlock()
 			return
 		case 0x9: // ping -> pong
-			_ = writeWSFrame(rw.Writer, 0xA, payload)
-			_ = rw.Flush()
+			wc.mu.Lock()
+			_ = writeWSFrame(wc.w, 0xA, payload)
+			_ = wc.w.Flush()
+			wc.mu.Unlock()
 		case 0x1, 0x2: // text / binary
 			resp := s.processPayload(payload)
-			if err := writeWSFrame(rw.Writer, 0x1, resp); err != nil {
-				return
+			wc.mu.Lock()
+			werr := writeWSFrame(wc.w, 0x1, resp)
+			if werr == nil {
+				werr = wc.w.Flush()
 			}
-			if err := rw.Flush(); err != nil {
+			wc.mu.Unlock()
+			if werr != nil {
 				return
 			}
 		}
 	}
 }
 
-func readWSFrame(r *bufio.Reader) (byte, []byte, error) {
+func readWSFrame(r *bufio.Reader, maxSize int64) (byte, []byte, error) {
 	hdr := make([]byte, 2)
 	if _, err := io.ReadFull(r, hdr); err != nil {
 		return 0, nil, err
@@ -1589,6 +1749,9 @@ func readWSFrame(r *bufio.Reader) (byte, []byte, error) {
 		if err := binary.Read(r, binary.BigEndian, &length); err != nil {
 			return 0, nil, err
 		}
+	}
+	if maxSize > 0 && length > uint64(maxSize) {
+		return 0, nil, fmt.Errorf("websocket frame too large: %d > %d", length, maxSize)
 	}
 	var maskKey [4]byte
 	if masked {
@@ -1637,28 +1800,52 @@ func writeWSFrame(w *bufio.Writer, opcode byte, payload []byte) error {
 	return err
 }
 
-func (s *Server) trackWSConn(conn net.Conn, add bool) {
+func (s *Server) trackWSClient(wc *wsClient, add bool) {
 	s.wsMu.Lock()
 	defer s.wsMu.Unlock()
-	if s.wsConns == nil {
-		s.wsConns = make(map[net.Conn]struct{})
+	if s.wsClients == nil {
+		s.wsClients = make(map[*wsClient]struct{})
 	}
 	if add {
-		s.wsConns[conn] = struct{}{}
+		s.wsClients[wc] = struct{}{}
 	} else {
-		delete(s.wsConns, conn)
+		delete(s.wsClients, wc)
+	}
+}
+
+// BroadcastNotification sends an aria2c-compatible JSON-RPC notification to all connected WebSocket clients.
+func (s *Server) BroadcastNotification(method, gid string) {
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  method,
+		"params":  []map[string]string{{"gid": gid}},
+	})
+	if err != nil {
+		return
+	}
+	s.wsMu.Lock()
+	clients := make([]*wsClient, 0, len(s.wsClients))
+	for wc := range s.wsClients {
+		clients = append(clients, wc)
+	}
+	s.wsMu.Unlock()
+	for _, wc := range clients {
+		wc.mu.Lock()
+		_ = writeWSFrame(wc.w, 0x1, payload)
+		_ = wc.w.Flush()
+		wc.mu.Unlock()
 	}
 }
 
 func (s *Server) closeWebSockets() {
 	s.wsMu.Lock()
-	conns := make([]net.Conn, 0, len(s.wsConns))
-	for c := range s.wsConns {
-		conns = append(conns, c)
+	clients := make([]*wsClient, 0, len(s.wsClients))
+	for wc := range s.wsClients {
+		clients = append(clients, wc)
 	}
 	s.wsMu.Unlock()
-	for _, c := range conns {
-		_ = c.Close()
+	for _, wc := range clients {
+		_ = wc.conn.Close()
 	}
 }
 

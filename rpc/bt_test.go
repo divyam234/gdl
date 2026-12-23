@@ -403,6 +403,14 @@ func TestRPCPausedTorrentRegressionsAndHTTPDetailPath(t *testing.T) {
 	if len(tfiles) != 2 {
 		t.Fatalf("Add Paused torrentFiles len = %d, want 2", len(tfiles))
 	}
+	tf0Map := tfiles[0].(map[string]any)
+	tf1Map := tfiles[1].(map[string]any)
+	if tf0Map["relPath"] != "MyBundle/a.bin" || tf1Map["relPath"] != "MyBundle/sub/b.bin" {
+		t.Fatalf("expected torrent-relative relPath values, got %+v %+v", tf0Map["relPath"], tf1Map["relPath"])
+	}
+	if tf0Map["path"] != filepath.Join(relDir, "MyBundle", "a.bin") || tf1Map["path"] != filepath.Join(relDir, "MyBundle", "sub", "b.bin") {
+		t.Fatalf("expected full disk path values preserved, got %+v %+v", tf0Map["path"], tf1Map["path"])
+	}
 
 	// 2. gdl.selectFiles while paused immediately updates selected flags & totalLength.
 	callRPC("gdl.selectFiles", mGID, "2")
@@ -514,6 +522,11 @@ func TestRPCPausedTorrentRegressionsAndHTTPDetailPath(t *testing.T) {
 	}
 	if dS["outPath"] != filepath.Join(relDir, "renamed.bin") {
 		t.Fatalf("single-file outPath = %q, want %q", dS["outPath"], filepath.Join(relDir, "renamed.bin"))
+	}
+	sFiles := dS["torrentFiles"].([]any)
+	sFile0 := sFiles[0].(map[string]any)
+	if sFile0["relPath"] != "single.bin" || sFile0["path"] != filepath.Join(relDir, "renamed.bin") {
+		t.Fatalf("single-file relPath/path mismatch: relPath=%v path=%v", sFile0["relPath"], sFile0["path"])
 	}
 
 	// 8. HTTP download in non-CWD dir: tellTaskDetail returns full outPath and loads real .gdl segment blocks.
@@ -652,5 +665,172 @@ func TestRPCMagnetNoDNAndDifferingDNNotPoisoned(t *testing.T) {
 			// Clean up downloaded file before next subtest.
 			_ = mgr.DeleteTask(task.GID, true)
 		})
+	}
+}
+
+func TestRPCRetryTorrentUploadEmptyURIs(t *testing.T) {
+	seedDir := t.TempDir()
+	leechDir := t.TempDir()
+
+	payload := make([]byte, 256*1024)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	wantSum := sha256.Sum256(payload)
+	srcPath := filepath.Join(seedDir, "retry-bt.bin")
+	if err := os.WriteFile(srcPath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var swarmPeers []uint16
+	tracker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var port uint16
+		fmt.Sscanf(r.URL.Query().Get("port"), "%d", &port)
+		mu.Lock()
+		if port > 0 {
+			found := false
+			for _, p := range swarmPeers {
+				if p == port {
+					found = true
+					break
+				}
+			}
+			if !found {
+				swarmPeers = append(swarmPeers, port)
+			}
+		}
+		var compact []byte
+		ip := net.IPv4(127, 0, 0, 1).To4()
+		for _, p := range swarmPeers {
+			if p == port {
+				continue
+			}
+			var entry [6]byte
+			copy(entry[:4], ip)
+			binary.BigEndian.PutUint16(entry[4:], p)
+			compact = append(compact, entry[:]...)
+		}
+		mu.Unlock()
+		resp, _ := bt.Encode(map[string]any{
+			"interval":   int64(5),
+			"complete":   int64(1),
+			"incomplete": int64(1),
+			"peers":      string(compact),
+		})
+		_, _ = w.Write(resp)
+	}))
+	defer tracker.Close()
+
+	torrentBytes, meta, err := bt.BuildTorrent(srcPath, 64*1024, []string{tracker.URL + "/announce"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seedCtx, seedCancel := context.WithCancel(context.Background())
+	seeder, err := bt.NewSessionFromMetainfo(meta, bt.Config{
+		Dir:        seedDir,
+		ListenPort: "0",
+		SeedOnly:   true,
+	})
+	if err != nil {
+		seedCancel()
+		t.Fatal(err)
+	}
+	seedDone := make(chan struct{})
+	go func() {
+		defer close(seedDone)
+		_, _ = seeder.Run(seedCtx)
+	}()
+	defer func() {
+		seedCancel()
+		<-seedDone
+	}()
+	for i := 0; i < 100 && seeder.ListenPort() == 0; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cfg := gdl.DefaultConfig()
+	cfg.Dir = leechDir
+	cfg.EnableDHT = false
+	cfg.EnableLPD = false
+	cfg.ListenPort = "0"
+	client, err := gdl.NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	mgr := gdl.NewManager(client)
+	defer mgr.Shutdown()
+	srv := httptest.NewServer(rpc.NewServer(mgr, rpc.Options{AllowOriginAll: true, Version: "test"}))
+	defer srv.Close()
+
+	callRPC := func(method string, params ...any) map[string]any {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "1", "method": method, "params": params})
+		resp, err := http.Post(srv.URL+"/jsonrpc", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("RPC %s: %v", method, err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode %s: %v", method, err)
+		}
+		if out["error"] != nil {
+			t.Fatalf("RPC %s error: %v", method, out["error"])
+		}
+		return out
+	}
+
+	waitComplete := func(gid string) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			st := callRPC("aria2.tellStatus", gid)["result"].(map[string]any)
+			if st["status"] == "complete" {
+				return
+			}
+			if st["status"] == "error" {
+				t.Fatalf("torrent %s errored: %v", gid, st["errorMessage"])
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for torrent %s to complete", gid)
+	}
+
+	b64 := base64.StdEncoding.EncodeToString(torrentBytes)
+	origGID := callRPC("aria2.addTorrent", b64, []string{}, map[string]any{
+		"dir":                leechDir,
+		"seed-ratio":         "0",
+		"enable-dht":         "false",
+		"max-download-limit": "10M",
+		"bt-sequential":      "true",
+	})["result"].(string)
+	waitComplete(origGID)
+
+	// Delete the completed file so retry genuinely re-downloads from the .torrent upload data.
+	outFile := filepath.Join(leechDir, "retry-bt.bin")
+	if err := os.Remove(outFile); err != nil {
+		t.Fatal(err)
+	}
+
+	retryGID := callRPC("gdl.retryTask", origGID)["result"].(string)
+	if retryGID == "" || retryGID == origGID {
+		t.Fatalf("expected distinct retryGID, got %q (orig=%q)", retryGID, origGID)
+	}
+	waitComplete(retryGID)
+
+	got, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("read retried file: %v", err)
+	}
+	if sha256.Sum256(got) != wantSum {
+		t.Fatal("SHA-256 mismatch on retried .torrent upload")
+	}
+
+	opts := callRPC("aria2.getOption", retryGID)["result"].(map[string]any)
+	if opts["max-download-limit"] != "10485760" || opts["bt-sequential"] != "true" || opts["seed-ratio"] != "0" {
+		t.Fatalf("expected copied options on retried task, got %+v", opts)
 	}
 }

@@ -34,8 +34,9 @@ type AnnounceRequest struct {
 	Downloaded int64
 	Left       int64
 	Event      string // "", "started", "completed", "stopped"
-	NumWant    int
+	NumWant        int
 	ExternalIP     string
+	UserAgent      string
 	ConnectTimeout time.Duration
 	Timeout        time.Duration
 }
@@ -123,7 +124,11 @@ func announceHTTP(ctx context.Context, httpClient *http.Client, u *url.URL, req 
 	if err != nil {
 		return nil, err
 	}
-	httpReq.Header.Set("User-Agent", "gdl/1.2")
+	ua := strings.TrimSpace(req.UserAgent)
+	if ua == "" {
+		ua = "gdl/1.2"
+	}
+	httpReq.Header.Set("User-Agent", ua)
 
 	resp, err := httpClient.Do(httpReq)
 	if err != nil {

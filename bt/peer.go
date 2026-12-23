@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -195,9 +196,13 @@ func (p *peerConn) sendExtendedHandshake() error {
 	if p.session.cfg.EnablePEX && !p.session.isPrivate() {
 		m["ut_pex"] = int64(extIDPEX)
 	}
+	agent := strings.TrimSpace(p.session.cfg.PeerAgent)
+	if agent == "" {
+		agent = "gdl 1.2"
+	}
 	hs := map[string]any{
 		"m":    m,
-		"v":    "gdl 1.2",
+		"v":    agent,
 		"reqq": int64(256),
 	}
 	if lp := p.session.ListenPort(); lp > 0 {

@@ -33,6 +33,7 @@ type Hooks struct {
 type Config struct {
 	MaxConcurrent    int
 	GlobalRateLimit  int64 // bytes/sec, 0 = unlimited
+	DefaultRateLimit int64 // default per-download bytes/sec, 0 = unlimited
 	Dir              string
 	Split            int
 	MaxConnPerServer int
@@ -183,6 +184,12 @@ type Config struct {
 	PeerAgent                  string
 	HashCheckOnly              bool
 	PauseMetadata              bool
+	HookOnStart                string
+	HookOnPause                string
+	HookOnStop                 string
+	HookOnComplete             string
+	HookOnBTComplete           string
+	HookOnError                string
 	Hooks                      Hooks
 }
 
@@ -273,6 +280,7 @@ type Request struct {
 	FTPUser          string
 	FTPPasswd        string
 	RateLimit        int64
+	AllProxy         string
 	MaxTries         int
 	RetryWait        time.Duration
 	Timeout          time.Duration

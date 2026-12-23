@@ -329,14 +329,14 @@ func TestRPCBasicAuthAndWebSocketAndListenAndServe(t *testing.T) {
 
 	// Send JSON-RPC text frame
 	writeMaskedFrame(0x1, []byte(`{"jsonrpc":"2.0","id":"ws1","method":"aria2.getVersion"}`))
-	op, respFrame, err := readWSFrame(br)
+	op, respFrame, err := readWSFrame(br, 64<<20)
 	if err != nil || op != 0x1 || !strings.Contains(string(respFrame), `"ws1"`) {
 		t.Fatalf("WS text response = (op=%d, %q, err=%v)", op, string(respFrame), err)
 	}
 
 	// Send Ping frame -> expect Pong (0xA)
 	writeMaskedFrame(0x9, []byte("hi"))
-	op, pong, err := readWSFrame(br)
+	op, pong, err := readWSFrame(br, 64<<20)
 	if err != nil || op != 0xA || string(pong) != "hi" {
 		t.Fatalf("WS pong = (op=%d, %q, err=%v)", op, string(pong), err)
 	}
