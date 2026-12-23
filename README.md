@@ -34,7 +34,7 @@ Head-to-head on live multi-gigabyte Linux ISOs (`-x16 -s16 -k1M --file-allocatio
 
 > Higher instantaneous CPU% on `gdl` reflects finishing the same transfer in roughly half the wall-clock time; **total CPU time** and **Peak RSS** are strictly lower on all 5/5 benchmarks (up to **39% less CPU** on the 6.20 GiB ISO).
 
-### BitTorrent & Magnet Benchmarks (Real-World 4.08 GB Swarm & Local Swarm)
+### BitTorrent & Magnet Benchmarks (Real-World 4.08 GB Swarm)
 
 Head-to-head against `aria2c 1.37.0` (`--seed-time=0`, Linux/arm64, official Ubuntu 24.04.5 Server ISO 4.08 GB / 3.80 GiB, SHA-256 verified):
 
@@ -42,7 +42,6 @@ Head-to-head against `aria2c 1.37.0` (`--seed-time=0`, Linux/arm64, official Ubu
 | :--- | :--- | :--- | :--- | :--- |
 | 1. Ubuntu 24.04.5 Server ISO 4.08 GB (`.torrent`, live WAN swarm) | 37.97s (102.5 MiB/s) | **23.50s (165.9 MiB/s)** | **1.62x faster** | 39.5 MiB / 80.3 MiB |
 | 2. Ubuntu 24.04.5 Server ISO 4.08 GB (`magnet:` + BEP 9 metadata, live WAN swarm) | 48.84s (79.7 MiB/s) | **32.02s (121.6 MiB/s)** | **1.53x faster** | 41.3 MiB / 83.8 MiB |
-| 3. Local 4-seeder 128 MiB swarm (3-run avg) | 4.67s (27.4 MiB/s) | **0.79s (162.5 MiB/s)** | **5.9x faster** | — |
 
 ## Quick Start
 
