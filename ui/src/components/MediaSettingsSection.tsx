@@ -17,7 +17,6 @@ import {
   RefreshCw,
   Save,
   Search,
-  Sparkles,
   Terminal,
   XCircle,
 } from "lucide-react";
@@ -200,24 +199,6 @@ export function MediaSettingsSection() {
               <span className="text-[10px] text-[var(--muted)]">
                 quickjs-ng release from GitHub
               </span>
-            </div>
-          </div>
-
-          {/* Built-in pure-Go remuxer card */}
-          <div className="flex flex-col justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-secondary)]/30 p-4 sm:col-span-2">
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5 text-xs font-semibold">
-                  <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  Stream Remuxing
-                </span>
-                <Chip size="sm" variant="soft" color="accent">
-                  Pure-Go MP4 + fMP4 + WebM
-                </Chip>
-              </div>
-              <p className="text-[11px] text-[var(--muted)]">
-                Built-in zero-CGO remuxing for classic &amp; fragmented MP4 (H.264/AV1 + AAC) and WebM (VP9/AV1 + Opus). No external muxer required.
-              </p>
             </div>
           </div>
         </div>
