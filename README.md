@@ -61,30 +61,30 @@ make zip-ext    # Package extension .zip archives into extension/.output/
 
 ```bash
 # Multi-connection segmented download with resume and SHA-256 verification
-./bin/gdl -x16 -s16 -k1M -c --checksum=sha-256=<hex> -d ./downloads -o file.iso https://example.com/file.iso
+gdl -x16 -s16 -k1M -c --checksum=sha-256=<hex> -d ./downloads -o file.iso https://example.com/file.iso
 
 # Adaptive multi-mirror download
-./bin/gdl -x8 -s16 --uri-selector=adaptive https://mirror1.example.com/a.tar.gz https://mirror2.example.com/a.tar.gz
+gdl -x8 -s16 --uri-selector=adaptive https://mirror1.example.com/a.tar.gz https://mirror2.example.com/a.tar.gz
 
 # Batch input file (-i) with 16 concurrent downloads
-./bin/gdl -j16 -i urls.txt
+gdl -j16 -i urls.txt
 
 # BitTorrent (.torrent file or magnet: URI) with selective file download
-./bin/gdl -d ./downloads --seed-ratio=0.0 --seed-time=0 ubuntu-24.04.5-live-server-amd64.iso.torrent
-./bin/gdl -d ./downloads --select-file=1,3-5 "magnet:?xt=urn:btih:..."
+gdl -d ./downloads --seed-ratio=0.0 --seed-time=0 ubuntu-24.04.5-live-server-amd64.iso.torrent
+gdl -d ./downloads --select-file=1,3-5 "magnet:?xt=urn:btih:..."
 ```
 
 ### Daemon & Web UI
 
 ```bash
 # Local Web UI + JSON-RPC 2.0 on http://127.0.0.1:6800 (SQLite persistence enabled)
-./bin/gdl --enable-rpc --rpc-listen-port=6800
+gdl --enable-rpc --rpc-listen-port=6800
 
 # Listen on all interfaces with an RPC secret
-./bin/gdl --enable-rpc --rpc-listen-all=true --rpc-listen-port=6800 --rpc-secret=mysecret
+gdl --enable-rpc --rpc-listen-all=true --rpc-listen-port=6800 --rpc-secret=mysecret
 
 # Run strictly in-memory without touching SQLite
-./bin/gdl --enable-rpc --no-persist --rpc-listen-port=6800
+gdl --enable-rpc --no-persist --rpc-listen-port=6800
 ```
 
 ### Browser Extension (Chromium & Firefox)
@@ -93,7 +93,7 @@ Pre-built extension bundles (`gdl-extension-*-chrome.zip` and `gdl-extension-*-f
 
 1. **Start the `gdl` RPC daemon** (the extension connects to `http://127.0.0.1:6800/jsonrpc` automatically):
    ```bash
-   ./bin/gdl --enable-rpc --rpc-listen-port=6800
+   gdl --enable-rpc --rpc-listen-port=6800
    ```
 2. **Load the extension**:
    - **Chromium (Chrome, Brave, Edge, Vivaldi, Opera)**: Unzip `gdl-extension-*-chrome.zip` (or use `extension/.output/chrome-mv3`), open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the folder.
