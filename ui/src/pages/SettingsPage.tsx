@@ -486,7 +486,7 @@ export function SettingsSectionPage() {
   };
 
   const handleSaveCategory = (
-    cat: Exclude<SettingsCategory, "appearance" | "rpc" | "categories">,
+    cat: Exclude<SettingsCategory, "appearance" | "rpc" | "categories" | "media">,
   ) => {
     const payload: Record<string, string> = {};
     for (const f of CATEGORY_FIELDS[cat]) {

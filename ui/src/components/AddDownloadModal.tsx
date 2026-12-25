@@ -950,7 +950,13 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
                   isSelected={btSequential}
                   onChange={setBtSequential}
                   aria-label="Sequential download"
-                />
+                >
+                  <Switch.Content>
+                    <Switch.Control>
+                      <Switch.Thumb />
+                    </Switch.Control>
+                  </Switch.Content>
+                </Switch>
               </div>
             </div>
           )}
@@ -1032,7 +1038,13 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
                     isSelected={continueDl}
                     onChange={setContinueDl}
                     aria-label="Resume partial file"
-                  />
+                  >
+                    <Switch.Content>
+                      <Switch.Control>
+                        <Switch.Thumb />
+                      </Switch.Control>
+                    </Switch.Content>
+                  </Switch>
                 </div>
               </Disclosure.Body>
             </Disclosure.Content>

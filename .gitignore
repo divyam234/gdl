@@ -7,8 +7,8 @@ ui/.tanstack/
 ui/test-results/
 ui/playwright-report/
 *.out
-webui/dist/*
-!webui/dist/.gitkeep
+ui/dist/*
+!ui/dist/.gitkeep
 
 # Download artifacts & resume control files
 *.aria2

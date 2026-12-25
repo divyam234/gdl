@@ -103,9 +103,11 @@ export function MediaSettingsSection() {
             onChange={handleToggleEnabled}
             aria-label="Enable Media Extractor"
           >
-            <Switch.Control>
-              <Switch.Thumb />
-            </Switch.Control>
+            <Switch.Content>
+              <Switch.Control>
+                <Switch.Thumb />
+              </Switch.Control>
+            </Switch.Content>
           </Switch>
         </div>
 

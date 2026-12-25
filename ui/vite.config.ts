@@ -11,7 +11,7 @@ export default defineConfig({
     {
       name: 'preserve-dist-gitkeep',
       closeBundle() {
-        const keepPath = path.resolve(__dirname, '../webui/dist/.gitkeep')
+        const keepPath = path.resolve(__dirname, './dist/.gitkeep')
         fs.mkdirSync(path.dirname(keepPath), { recursive: true })
         if (!fs.existsSync(keepPath)) {
           fs.writeFileSync(keepPath, '')
@@ -25,7 +25,7 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: path.resolve(__dirname, '../webui/dist'),
+    outDir: path.resolve(__dirname, './dist'),
     emptyOutDir: true,
     target: 'es2022',
     sourcemap: false,

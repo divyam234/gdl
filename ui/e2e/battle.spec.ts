@@ -86,9 +86,9 @@ test("full end-to-end download lifecycle across all 6 screens", async ({
   const dialog = page.getByRole("dialog", { name: "Add Download" });
   await expect(dialog).toBeVisible();
 
-  // Verify 3 composer modes exist: URLs, Mirrors, -i / Metalink
-  await dialog.getByRole("tab", { name: "-i / Metalink" }).click();
-  await expect(dialog.getByText(/Drop a \.metalink/i)).toBeVisible();
+  // Verify 3 composer modes exist: URLs, Mirrors, Torrent / File
+  await dialog.getByRole("tab", { name: "Torrent / File" }).click();
+  await expect(dialog.getByText(/Drop a \.torrent, \.metalink/i)).toBeVisible();
 
   // Switch to Mirrors mode and submit a multi-mirror download with -x 24 and SHA-256
   await dialog.getByRole("tab", { name: "Mirrors" }).click();

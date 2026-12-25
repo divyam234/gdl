@@ -1294,9 +1294,11 @@ export function DownloadDetailPage() {
                             onChange={setBtSequential}
                             aria-label="Sequential download"
                           >
-                            <Switch.Control>
-                              <Switch.Thumb />
-                            </Switch.Control>
+                            <Switch.Content>
+                              <Switch.Control>
+                                <Switch.Thumb />
+                              </Switch.Control>
+                            </Switch.Content>
                           </Switch>
                         </div>
                       </>
@@ -1460,9 +1462,11 @@ export function DownloadDetailPage() {
                               onChange={setBtSequential}
                               aria-label="Sequential download"
                             >
-                              <Switch.Control>
-                                <Switch.Thumb />
-                              </Switch.Control>
+                              <Switch.Content>
+                                <Switch.Control>
+                                  <Switch.Thumb />
+                                </Switch.Control>
+                              </Switch.Content>
                             </Switch>
                           </div>
                         </>

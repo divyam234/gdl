@@ -21,7 +21,7 @@ import (
 	"github.com/divyam234/gdl/protocol"
 	"github.com/divyam234/gdl/rpc"
 	"github.com/divyam234/gdl/store"
-	"github.com/divyam234/gdl/webui"
+	"github.com/divyam234/gdl/ui"
 )
 
 var Version = "dev"
@@ -346,7 +346,7 @@ func run(args []string) int {
 			MaxRequestSize:  parsed.RPC.MaxRequestSize,
 			SaveSessionPath: saveSessionPath,
 			OnShutdown:      rpcCancel,
-			UIHandler:       webui.Handler(),
+			UIHandler:       ui.Handler(),
 			Version:         Version,
 		})
 		for _, req := range parsed.Requests {

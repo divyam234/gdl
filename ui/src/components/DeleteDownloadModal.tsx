@@ -148,9 +148,11 @@ export function DeleteDownloadModal({ target }: DeleteDownloadModalProps) {
                   onChange={setDeleteFiles}
                   aria-label="Also delete file from disk"
                 >
-                  <Switch.Control>
-                    <Switch.Thumb />
-                  </Switch.Control>
+                  <Switch.Content>
+                    <Switch.Control>
+                      <Switch.Thumb />
+                    </Switch.Control>
+                  </Switch.Content>
                 </Switch>
               </div>
             </div>
