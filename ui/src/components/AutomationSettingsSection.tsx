@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useStore } from "@tanstack/react-store";
-import { Button, Chip, Input, Label, TextField } from "@heroui/react";
+import { Button, Chip, Input, Label, ListBox, Select, TextField } from "@heroui/react";
 import { Clock, Globe, Play, Plus, Trash2, Webhook } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -180,43 +180,61 @@ export function AutomationSettingsSection() {
             <Label className="text-xs text-[var(--muted)]">End (HH:MM)</Label>
             <Input placeholder="17:00" className="font-mono text-xs" />
           </TextField>
-          <div className="space-y-1">
-            <label className="block text-xs font-medium text-[var(--muted)]">Action</label>
-            <select
-              value={action}
-              onChange={(e) => setAction(e.target.value as "limit" | "pause" | "resume")}
-              className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)] px-3 py-2 text-xs text-[var(--foreground)]"
-            >
-              <option value="limit">Speed Limit (MB/s)</option>
-              <option value="pause">Pause Queue</option>
-              <option value="resume">Resume Queue</option>
-            </select>
-          </div>
+          <Select
+            fullWidth
+            variant="secondary"
+            aria-label="Schedule action"
+            value={action}
+            onChange={(val) => {
+              if (val != null) setAction(String(val) as "limit" | "pause" | "resume");
+            }}
+          >
+            <Label className="text-xs text-[var(--muted)]">Action</Label>
+            <Select.Trigger className="text-xs">
+              <Select.Value />
+              <Select.Indicator />
+            </Select.Trigger>
+            <Select.Popover>
+              <ListBox>
+                <ListBox.Item id="limit" textValue="Speed Limit (MB/s)" className="text-xs">
+                  Speed Limit (MB/s)
+                  <ListBox.ItemIndicator />
+                </ListBox.Item>
+                <ListBox.Item id="pause" textValue="Pause Queue" className="text-xs">
+                  Pause Queue
+                  <ListBox.ItemIndicator />
+                </ListBox.Item>
+                <ListBox.Item id="resume" textValue="Resume Queue" className="text-xs">
+                  Resume Queue
+                  <ListBox.ItemIndicator />
+                </ListBox.Item>
+              </ListBox>
+            </Select.Popover>
+          </Select>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-1.5">
             {DAY_LABELS.map((lbl, idx) => (
-              <button
+              <Button
                 key={lbl}
-                type="button"
-                onClick={() => toggleDay(idx)}
-                className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
-                  ruleDays.includes(idx)
-                    ? "bg-[var(--accent)] text-[var(--accent-foreground)]"
-                    : "border border-[var(--border)] text-[var(--muted)] hover:text-[var(--foreground)]"
-                }`}
+                size="sm"
+                variant={ruleDays.includes(idx) ? "primary" : "outline"}
+                onPress={() => toggleDay(idx)}
+                className="h-7 min-w-0 px-2 text-[11px]"
               >
                 {lbl}
-              </button>
+              </Button>
             ))}
             {action === "limit" && (
               <div className="ml-2 flex items-center gap-1.5">
                 <span className="text-xs text-[var(--muted)]">Limit (MB/s):</span>
-                <input
+                <Input
+                  variant="secondary"
+                  aria-label="Download speed limit in MB/s"
                   value={dlLimitMB}
                   onChange={(e) => setDlLimitMB(e.target.value)}
-                  className="w-20 rounded-md border border-[var(--border)] bg-[var(--surface-secondary)] px-2 py-1 font-mono text-xs"
+                  className="w-20 font-mono text-xs"
                 />
               </div>
             )}
@@ -277,31 +295,72 @@ export function AutomationSettingsSection() {
             <Label className="text-xs text-[var(--muted)]">Hook Name</Label>
             <Input placeholder="Discord / Pushover" className="text-xs" />
           </TextField>
-          <div className="space-y-1">
-            <label className="block text-xs font-medium text-[var(--muted)]">Event</label>
-            <select
-              value={hookEvent}
-              onChange={(e) => setHookEvent(e.target.value as EventHook["event"])}
-              className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)] px-3 py-2 text-xs text-[var(--foreground)]"
-            >
-              <option value="onTaskComplete">onTaskComplete</option>
-              <option value="onPackageComplete">onPackageComplete</option>
-              <option value="onExtractComplete">onExtractComplete</option>
-              <option value="onError">onError</option>
-              <option value="onQueueEmpty">onQueueEmpty</option>
-            </select>
-          </div>
-          <div className="space-y-1">
-            <label className="block text-xs font-medium text-[var(--muted)]">Type</label>
-            <select
-              value={hookType}
-              onChange={(e) => setHookType(e.target.value as "webhook" | "command")}
-              className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)] px-3 py-2 text-xs text-[var(--foreground)]"
-            >
-              <option value="webhook">HTTP Webhook (POST JSON)</option>
-              <option value="command">Shell Command</option>
-            </select>
-          </div>
+          <Select
+            fullWidth
+            variant="secondary"
+            aria-label="Hook event"
+            value={hookEvent}
+            onChange={(val) => {
+              if (val != null) setHookEvent(String(val) as EventHook["event"]);
+            }}
+          >
+            <Label className="text-xs text-[var(--muted)]">Event</Label>
+            <Select.Trigger className="font-mono text-xs">
+              <Select.Value />
+              <Select.Indicator />
+            </Select.Trigger>
+            <Select.Popover>
+              <ListBox>
+                <ListBox.Item id="onTaskComplete" textValue="onTaskComplete" className="font-mono text-xs">
+                  onTaskComplete
+                  <ListBox.ItemIndicator />
+                </ListBox.Item>
+                <ListBox.Item id="onPackageComplete" textValue="onPackageComplete" className="font-mono text-xs">
+                  onPackageComplete
+                  <ListBox.ItemIndicator />
+                </ListBox.Item>
+                <ListBox.Item id="onExtractComplete" textValue="onExtractComplete" className="font-mono text-xs">
+                  onExtractComplete
+                  <ListBox.ItemIndicator />
+                </ListBox.Item>
+                <ListBox.Item id="onError" textValue="onError" className="font-mono text-xs">
+                  onError
+                  <ListBox.ItemIndicator />
+                </ListBox.Item>
+                <ListBox.Item id="onQueueEmpty" textValue="onQueueEmpty" className="font-mono text-xs">
+                  onQueueEmpty
+                  <ListBox.ItemIndicator />
+                </ListBox.Item>
+              </ListBox>
+            </Select.Popover>
+          </Select>
+          <Select
+            fullWidth
+            variant="secondary"
+            aria-label="Hook type"
+            value={hookType}
+            onChange={(val) => {
+              if (val != null) setHookType(String(val) as "webhook" | "command");
+            }}
+          >
+            <Label className="text-xs text-[var(--muted)]">Type</Label>
+            <Select.Trigger className="text-xs">
+              <Select.Value />
+              <Select.Indicator />
+            </Select.Trigger>
+            <Select.Popover>
+              <ListBox>
+                <ListBox.Item id="webhook" textValue="HTTP Webhook (POST JSON)" className="text-xs">
+                  HTTP Webhook (POST JSON)
+                  <ListBox.ItemIndicator />
+                </ListBox.Item>
+                <ListBox.Item id="command" textValue="Shell Command" className="text-xs">
+                  Shell Command
+                  <ListBox.ItemIndicator />
+                </ListBox.Item>
+              </ListBox>
+            </Select.Popover>
+          </Select>
           {hookType === "webhook" ? (
             <TextField fullWidth variant="secondary" value={hookUrl} onChange={setHookUrl}>
               <Label className="text-xs text-[var(--muted)]">Webhook URL</Label>

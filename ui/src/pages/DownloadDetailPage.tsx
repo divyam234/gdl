@@ -407,18 +407,19 @@ export function DownloadDetailPage() {
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-[var(--muted)]">
             <span>GID {gid}</span>
             {detail?.infoHash && (
-              <button
-                type="button"
-                onClick={() => {
+              <Button
+                size="sm"
+                variant="ghost"
+                onPress={() => {
                   void navigator.clipboard.writeText(detail.infoHash!);
                   toast.success("Copied InfoHash");
                 }}
-                className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline"
-                title="Copy InfoHash"
+                className="h-6 min-w-0 gap-1 px-1.5 font-mono text-xs text-[var(--accent)]"
+                aria-label="Copy InfoHash"
               >
                 <span>InfoHash {detail.infoHash.slice(0, 12)}…</span>
                 <Copy className="h-3 w-3" />
-              </button>
+              </Button>
             )}
           </div>
         </div>

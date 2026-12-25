@@ -274,25 +274,26 @@ function Sidebar({ collapsed, mobile, onNavigate, onClose }: SidebarProps) {
         {categories.length > 0 &&
           (isCompact ? (
             <Tooltip delay={200}>
-              <button
-                type="button"
+              <Button
+                isIconOnly
+                variant="ghost"
                 aria-label="Categories"
-                onClick={() => {
+                onPress={() => {
                   uiActions.setSidebarCollapsed(false);
                   setCategoriesOpen(true);
                 }}
                 className={cn(
-                  "relative flex h-10 w-full items-center justify-center rounded-full transition-colors",
+                  "relative h-10 w-full rounded-full",
                   activeCategoryName !== null
                     ? "bg-[var(--accent)]/14 text-[var(--accent)]"
-                    : "text-[var(--muted)] hover:bg-[var(--surface-secondary)] hover:text-[var(--foreground)]",
+                    : "text-[var(--muted)]",
                 )}
               >
                 <Tag className="size-4 shrink-0" />
                 {activeCategoryName !== null && (
                   <span className="absolute top-1.5 right-2 size-1.5 rounded-full bg-[var(--accent)]" />
                 )}
-              </button>
+              </Button>
               <Tooltip.Content placement="right">
                 {activeCategoryName !== null
                   ? `Categories · ${activeCategoryName}`
@@ -452,13 +453,13 @@ function Sidebar({ collapsed, mobile, onNavigate, onClose }: SidebarProps) {
                   const swatches = mode === "dark" ? p.darkSwatches : p.lightSwatches;
                   const isSelected = palette === p.id;
                   return (
-                    <button
+                    <Button
                       key={p.id}
-                      type="button"
-                      title={p.name}
-                      onClick={() => uiActions.setPalette(p.id)}
+                      isIconOnly
+                      variant="ghost"
+                      onPress={() => uiActions.setPalette(p.id)}
                       className={cn(
-                        "size-5 rounded-full border-2 transition-transform hover:scale-110",
+                        "h-5 w-5 min-w-0 rounded-full border-2 p-0 transition-transform hover:scale-110",
                         isSelected
                           ? "scale-110 border-[var(--foreground)]"
                           : "border-transparent",

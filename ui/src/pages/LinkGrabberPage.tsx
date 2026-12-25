@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useStore } from "@tanstack/react-store";
-import { Button, Chip, Input, TextArea } from "@heroui/react";
+import { Button, Checkbox, Chip, Input, TextArea } from "@heroui/react";
 import {
   CheckCircle2,
   Download,
@@ -231,17 +231,20 @@ export function LinkGrabberPage() {
                 key={item.id}
                 className="flex flex-wrap items-center gap-3 px-4 py-2.5 text-xs hover:bg-[var(--surface-secondary)]/50"
               >
-                <input
-                  type="checkbox"
-                  checked={item.selected}
-                  onChange={(e) =>
+                <Checkbox
+                  isSelected={item.selected}
+                  aria-label={`Select ${item.filename}`}
+                  onChange={(selected) =>
                     updateMut.mutate({
                       id: item.id,
-                      patch: { selected: e.target.checked },
+                      patch: { selected },
                     })
                   }
-                  className="size-4 accent-[var(--accent)]"
-                />
+                >
+                  <Checkbox.Control>
+                    <Checkbox.Indicator />
+                  </Checkbox.Control>
+                </Checkbox>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
                     {item.online === "online" ? (

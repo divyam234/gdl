@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { Button, Checkbox, Input } from "@heroui/react";
 import {
   Button as AriaButton,
   Collection,
@@ -8,7 +9,6 @@ import {
   type Key,
 } from "react-aria-components";
 import {
-  Check,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
@@ -21,7 +21,6 @@ import {
   FileVideo,
   Folder,
   FolderOpen,
-  Minus,
   Search,
   Subtitles,
   X,
@@ -363,24 +362,21 @@ function TriStateCheckbox({
   ariaLabel: string;
 }) {
   return (
-    <button
-      type="button"
-      role="checkbox"
-      aria-checked={state === "indeterminate" ? "mixed" : state === "checked"}
-      aria-label={ariaLabel}
-      onClick={(e) => {
-        e.stopPropagation();
-        onToggle();
-      }}
-      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] border transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus)] focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--surface)] ${
-        state === "unchecked"
-          ? "border-[var(--field-border)] bg-[var(--field-background)] hover:border-[var(--accent)]"
-          : "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-foreground)] shadow-[0_0_0_1px_var(--gdl-glow)]"
-      }`}
+    <div
+      onClick={(e) => e.stopPropagation()}
+      className="flex shrink-0 items-center"
     >
-      {state === "checked" && <Check className="h-3 w-3 stroke-[3]" />}
-      {state === "indeterminate" && <Minus className="h-3 w-3 stroke-[3]" />}
-    </button>
+      <Checkbox
+        isSelected={state === "checked"}
+        isIndeterminate={state === "indeterminate"}
+        onChange={onToggle}
+        aria-label={ariaLabel}
+      >
+        <Checkbox.Control>
+          <Checkbox.Indicator />
+        </Checkbox.Control>
+      </Checkbox>
+    </div>
   );
 }
 
@@ -712,76 +708,83 @@ export function TorrentFileTree({
       <div className="flex flex-wrap items-center gap-2 border-b border-[var(--separator)] bg-[var(--surface-secondary)]/55 px-3 py-2">
         <div className="relative min-w-[160px] flex-1">
           <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
-          <input
-            type="text"
+          <Input
+            variant="secondary"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Filter files or folders..."
             aria-label="Filter torrent files"
-            className="gdl-input w-full py-1 pr-7 pl-8 text-xs"
+            className="w-full py-1 pr-7 pl-8 text-xs"
           />
           {search && (
-            <button
-              type="button"
-              onClick={() => setSearch("")}
+            <Button
+              size="sm"
+              isIconOnly
+              variant="ghost"
+              onPress={() => setSearch("")}
               aria-label="Clear filter"
-              className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--foreground)]"
+              className="absolute top-1/2 right-1 h-5 w-5 min-w-0 -translate-y-1/2 p-0 text-[var(--muted)]"
             >
               <X className="h-3 w-3" />
-            </button>
+            </Button>
           )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1">
-          <button
-            type="button"
-            onClick={selectAll}
-            disabled={allSelected}
-            className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] font-medium text-[var(--foreground)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-45"
+          <Button
+            size="sm"
+            variant="outline"
+            onPress={selectAll}
+            isDisabled={allSelected}
+            className="h-6 min-w-0 px-2 text-[11px]"
           >
             All
-          </button>
-          <button
-            type="button"
-            onClick={selectNone}
-            disabled={noneSelected}
-            className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] font-medium text-[var(--foreground)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-45"
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            onPress={selectNone}
+            isDisabled={noneSelected}
+            className="h-6 min-w-0 px-2 text-[11px]"
           >
             None
-          </button>
-          <button
-            type="button"
-            onClick={invertSelection}
-            className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] font-medium text-[var(--foreground)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            onPress={invertSelection}
+            className="h-6 min-w-0 px-2 text-[11px]"
           >
             Invert
-          </button>
+          </Button>
 
           {smartPresets.map((preset) => (
-            <button
+            <Button
               key={preset.key}
-              type="button"
-              onClick={() => selectCategory(preset.key)}
-              className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] font-medium text-[var(--muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+              size="sm"
+              variant="outline"
+              onPress={() => selectCategory(preset.key)}
+              className="h-6 min-w-0 px-2 text-[11px] text-[var(--muted)]"
             >
               {preset.label} ({preset.count})
-            </button>
+            </Button>
           ))}
 
           {allFolderIds.length > 0 && (
-            <button
-              type="button"
-              onClick={toggleExpandAll}
-              title={isAllExpanded ? "Collapse all folders" : "Expand all folders"}
+            <Button
+              size="sm"
+              isIconOnly
+              variant="outline"
+              onPress={toggleExpandAll}
               aria-label={isAllExpanded ? "Collapse all folders" : "Expand all folders"}
-              className="ml-0.5 flex h-6 w-6 items-center justify-center rounded-md border border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--foreground)]"
+              className="ml-0.5 h-6 w-6 min-w-0 p-0 text-[var(--muted)]"
             >
               {isAllExpanded ? (
                 <ChevronsDownUp className="h-3.5 w-3.5" />
               ) : (
                 <ChevronsUpDown className="h-3.5 w-3.5" />
               )}
-            </button>
+            </Button>
           )}
         </div>
       </div>
@@ -797,13 +800,14 @@ export function TorrentFileTree({
             <div className="flex flex-col items-center justify-center gap-1 py-8 text-center text-xs text-[var(--muted)]">
               <span>No files match &ldquo;{search}&rdquo;</span>
               {search && (
-                <button
-                  type="button"
-                  onClick={() => setSearch("")}
-                  className="text-[var(--accent)] hover:underline"
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onPress={() => setSearch("")}
+                  className="h-6 min-w-0 px-2 text-xs text-[var(--accent)]"
                 >
                   Clear filter
-                </button>
+                </Button>
               )}
             </div>
           )}

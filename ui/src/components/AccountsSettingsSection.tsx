@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useStore } from "@tanstack/react-store";
-import { Button, Chip, Input } from "@heroui/react";
+import { Button, Chip, Input, ListBox, Select } from "@heroui/react";
 import { CheckCircle2, KeyRound, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { gdlRpc, type HosterAccount } from "../lib/rpc";
@@ -84,17 +84,30 @@ export function AccountsSettingsSection() {
       </div>
 
       <div className="gdl-card-subtle grid grid-cols-1 gap-3 p-4 sm:grid-cols-3">
-        <select
+        <Select
+          fullWidth
+          variant="secondary"
+          aria-label="Hoster or Debrid provider"
           value={provider}
-          onChange={(e) => setProvider(e.target.value)}
-          className="h-9 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-xs"
+          onChange={(val) => {
+            if (val != null) setProvider(String(val));
+          }}
         >
-          {PROVIDERS.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.label}
-            </option>
-          ))}
-        </select>
+          <Select.Trigger className="text-xs">
+            <Select.Value />
+            <Select.Indicator />
+          </Select.Trigger>
+          <Select.Popover>
+            <ListBox>
+              {PROVIDERS.map((p) => (
+                <ListBox.Item key={p.id} id={p.id} textValue={p.label} className="text-xs">
+                  {p.label}
+                  <ListBox.ItemIndicator />
+                </ListBox.Item>
+              ))}
+            </ListBox>
+          </Select.Popover>
+        </Select>
         <Input
           value={label}
           onChange={(e) => setLabel(e.target.value)}

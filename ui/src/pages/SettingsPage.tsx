@@ -552,11 +552,11 @@ export function SettingsSectionPage() {
                   const active = palette === p.id;
                   const swatches = mode === "dark" ? p.darkSwatches : p.lightSwatches;
                   return (
-                    <button
+                    <Button
                       key={p.id}
-                      type="button"
-                      onClick={() => uiActions.setPalette(p.id)}
-                      className={`flex flex-col gap-3 rounded-xl border p-4 text-left transition-all ${
+                      variant="ghost"
+                      onPress={() => uiActions.setPalette(p.id)}
+                      className={`flex h-auto w-full flex-col items-stretch justify-start gap-3 whitespace-normal rounded-xl border p-4 text-left transition-all ${
                         active
                           ? "border-[var(--accent)] bg-[var(--accent)]/8 ring-1 ring-[var(--accent)]"
                           : "border-[var(--border)] bg-[var(--surface-secondary)]/40 hover:border-[var(--accent)]/50"
@@ -586,7 +586,7 @@ export function SettingsSectionPage() {
                           />
                         ))}
                       </div>
-                    </button>
+                    </Button>
                   );
                 })}
               </div>
@@ -676,12 +676,13 @@ export function SettingsSectionPage() {
                     <span className="text-xs font-medium text-[var(--muted)]">Accent:</span>
                     <div className="flex items-center gap-1.5">
                       {CATEGORY_COLOR_PRESETS.map((hex) => (
-                        <button
+                        <Button
                           key={hex}
-                          type="button"
-                          onClick={() => setCatColor(hex)}
+                          isIconOnly
+                          variant="ghost"
+                          onPress={() => setCatColor(hex)}
                           aria-label={`Select color ${hex}`}
-                          className={`h-5 w-5 rounded-full border transition-transform ${
+                          className={`h-5 w-5 min-w-0 rounded-full border p-0 transition-transform ${
                             catColor === hex
                               ? "scale-110 ring-2 ring-[var(--accent)] ring-offset-1 ring-offset-[var(--surface)]"
                               : "border-black/20 hover:scale-105"

@@ -289,14 +289,16 @@ export function ExtractSettingsSection() {
                 className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)]/50 px-2.5 py-1 font-mono text-xs text-[var(--foreground)]"
               >
                 <span>{pw}</span>
-                <button
-                  type="button"
-                  onClick={() => handleRemovePassword(pw)}
+                <Button
+                  size="sm"
+                  isIconOnly
+                  variant="ghost"
+                  onPress={() => handleRemovePassword(pw)}
                   aria-label={`Remove password ${pw}`}
-                  className="text-[var(--muted)] transition-colors hover:text-[var(--danger)]"
+                  className="h-5 w-5 min-w-0 p-0 text-[var(--muted)] hover:text-[var(--danger)]"
                 >
                   <Trash2 className="h-3 w-3" />
-                </button>
+                </Button>
               </span>
             ))}
           </div>
