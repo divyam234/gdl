@@ -1,0 +1,80 @@
+@import "tailwindcss";
+
+/* gdl Extension Design System — Obsidian & Glacial Sky (Dark & Light) */
+:root,
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b0d11;
+  --fg: #f1f5f9;
+  --surface: #12161d;
+  --surface-2: #1a2029;
+  --surface-3: #202733;
+  --field: #0e1218;
+  --border: #232b38;
+  --muted: #94a3b8;
+  --placeholder: #64748b;
+  --accent: #60a5fa;
+  --accent-strong: #3b82f6;
+  --accent-fg: #0b0d11;
+  --success: #34d399;
+  --warning: #fbbf24;
+  --danger: #f87171;
+  --track: #1e2532;
+}
+
+html[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f6f9;
+  --fg: #0f172a;
+  --surface: #ffffff;
+  --surface-2: #e9eef5;
+  --surface-3: #dfe7f1;
+  --field: #ffffff;
+  --border: #d5dce6;
+  --muted: #475569;
+  --placeholder: #94a3b8;
+  --accent: #2563eb;
+  --accent-strong: #1d4ed8;
+  --accent-fg: #ffffff;
+  --success: #059669;
+  --warning: #d97706;
+  --danger: #dc2626;
+  --track: #e2e8f0;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg);
+  color: var(--fg);
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-mono-num {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--placeholder);
+}
