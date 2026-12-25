@@ -86,42 +86,68 @@ type peerConn struct {
 	amInterested  bool
 	peerChoking   bool
 	peerInterested bool
-	has           []bool
-	hasCount      int
-	pendingBF     []byte
+	has            []uint64
+	hasLen         int
+	hasCount       int
+	bfSnap         []uint64
+	reqScratch     []BlockRequest
+	pendingBF      []byte
 	pendingHaveAll bool
-	pendingHaves  []int
-	inFlight      int
-	maxInFlight   int
-	closed        bool
+	pendingHaves   []int
+	inFlight       int
+	maxInFlight    int
+	closed         bool
 
 	// Speed accounting (lock-free atomics).
-	dlBytes     atomic.Int64
-	ulBytes     atomic.Int64
-	lastDlBytes int64
-	lastUlBytes int64
-	dlSpeed     atomic.Int64
-	ulSpeed     atomic.Int64
-	lastTick    time.Time
-	connectedAt time.Time
-	lastPieceAt time.Time
-	seeder      atomic.Bool
+	dlBytes          atomic.Int64
+	ulBytes          atomic.Int64
+	lastDlBytes      int64
+	lastUlBytes      int64
+	dlSpeed          atomic.Int64
+	ulSpeed          atomic.Int64
+	sendSeq          atomic.Uint64
+	lastKeepAliveSeq uint64
+	lastTick         time.Time
+	connectedAt      time.Time
+	lastPieceAt      time.Time
+	seeder           atomic.Bool
 }
+
+var (
+	peerReaderPool = sync.Pool{
+		New: func() any {
+			return bufio.NewReaderSize(nil, 32*1024)
+		},
+	}
+	peerWriterPool = sync.Pool{
+		New: func() any {
+			return bufio.NewWriterSize(nil, 8*1024)
+		},
+	}
+	peerMsgBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, BlockSize+16)
+			return &b
+		},
+	}
+)
 
 func newPeerConn(s *Session, conn net.Conn, ip string, port uint16) *peerConn {
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
-		_ = tc.SetReadBuffer(2 * 1024 * 1024)
-		_ = tc.SetWriteBuffer(2 * 1024 * 1024)
 	}
+	br := peerReaderPool.Get().(*bufio.Reader)
+	br.Reset(conn)
+	bw := peerWriterPool.Get().(*bufio.Writer)
+	bw.Reset(conn)
 	return &peerConn{
 		session:     s,
 		key:         net.JoinHostPort(ip, strconv.Itoa(int(port))),
 		ip:          ip,
 		port:        port,
 		conn:        conn,
-		br:          bufio.NewReaderSize(conn, 256*1024),
-		bw:          bufio.NewWriterSize(conn, 256*1024),
+		br:          br,
+		bw:          bw,
 		amChoking:   true,
 		peerChoking: true,
 		maxInFlight: 96,
@@ -141,6 +167,13 @@ func (p *peerConn) Close() {
 	p.closed = true
 	p.mu.Unlock()
 	_ = p.conn.Close()
+	p.sendMu.Lock()
+	if p.bw != nil {
+		p.bw.Reset(nil)
+		peerWriterPool.Put(p.bw)
+		p.bw = nil
+	}
+	p.sendMu.Unlock()
 }
 
 func (p *peerConn) handshake(infoHash InfoHash, peerID [20]byte, incoming bool) error {
@@ -247,18 +280,25 @@ func (p *peerConn) sendInitialBitfield() error {
 func (p *peerConn) writeSimple(id byte) error {
 	p.sendMu.Lock()
 	defer p.sendMu.Unlock()
+	if p.bw == nil {
+		return net.ErrClosed
+	}
 	var hdr [5]byte
 	binary.BigEndian.PutUint32(hdr[0:4], 1)
 	hdr[4] = id
 	if _, err := p.bw.Write(hdr[:]); err != nil {
 		return err
 	}
+	p.sendSeq.Add(1)
 	return p.bw.Flush()
 }
 
 func (p *peerConn) writeMsg(id byte, payload []byte) error {
 	p.sendMu.Lock()
 	defer p.sendMu.Unlock()
+	if p.bw == nil {
+		return net.ErrClosed
+	}
 	var hdr [5]byte
 	binary.BigEndian.PutUint32(hdr[0:4], uint32(1+len(payload)))
 	hdr[4] = id
@@ -270,12 +310,16 @@ func (p *peerConn) writeMsg(id byte, payload []byte) error {
 			return err
 		}
 	}
+	p.sendSeq.Add(1)
 	return p.bw.Flush()
 }
 
 func (p *peerConn) writeExtended(extID byte, payload []byte) error {
 	p.sendMu.Lock()
 	defer p.sendMu.Unlock()
+	if p.bw == nil {
+		return net.ErrClosed
+	}
 	var hdr [6]byte
 	binary.BigEndian.PutUint32(hdr[0:4], uint32(2+len(payload)))
 	hdr[4] = msgExtended
@@ -288,6 +332,7 @@ func (p *peerConn) writeExtended(extID byte, payload []byte) error {
 			return err
 		}
 	}
+	p.sendSeq.Add(1)
 	return p.bw.Flush()
 }
 
@@ -311,6 +356,9 @@ func (p *peerConn) sendRequestsBatch(reqs []BlockRequest) error {
 	}
 	p.sendMu.Lock()
 	defer p.sendMu.Unlock()
+	if p.bw == nil {
+		return net.ErrClosed
+	}
 	var frame [17]byte
 	binary.BigEndian.PutUint32(frame[0:4], 13)
 	frame[4] = msgRequest
@@ -322,12 +370,16 @@ func (p *peerConn) sendRequestsBatch(reqs []BlockRequest) error {
 			return err
 		}
 	}
+	p.sendSeq.Add(1)
 	return p.bw.Flush()
 }
 
 func (p *peerConn) sendPiece(index, begin int, data []byte) error {
 	p.sendMu.Lock()
 	defer p.sendMu.Unlock()
+	if p.bw == nil {
+		return net.ErrClosed
+	}
 	var hdr [13]byte
 	binary.BigEndian.PutUint32(hdr[0:4], uint32(9+len(data)))
 	hdr[4] = msgPiece
@@ -339,25 +391,48 @@ func (p *peerConn) sendPiece(index, begin int, data []byte) error {
 	if _, err := p.bw.Write(data); err != nil {
 		return err
 	}
+	p.sendSeq.Add(1)
 	return p.bw.Flush()
 }
 
 func (p *peerConn) sendKeepAlive() error {
 	p.sendMu.Lock()
 	defer p.sendMu.Unlock()
+	if p.bw == nil {
+		return net.ErrClosed
+	}
 	var z [4]byte
 	if _, err := p.bw.Write(z[:]); err != nil {
 		return err
 	}
+	p.sendSeq.Add(1)
 	return p.bw.Flush()
 }
 
 func (p *peerConn) ensureBitfieldLen(numPieces int) {
-	if len(p.has) < numPieces {
-		grown := make([]bool, numPieces)
+	words := (numPieces + 63) / 64
+	if len(p.has) < words {
+		grown := make([]uint64, words)
 		copy(grown, p.has)
 		p.has = grown
 	}
+	if p.hasLen < numPieces {
+		p.hasLen = numPieces
+	}
+}
+
+func (p *peerConn) hasBitLocked(idx int) bool {
+	return bitsetHas(p.has, idx)
+}
+
+func (p *peerConn) setBitLocked(idx int) bool {
+	w := idx >> 6
+	mask := uint64(1) << uint(idx&63)
+	if (p.has[w] & mask) != 0 {
+		return false
+	}
+	p.has[w] |= mask
+	return true
 }
 
 func (p *peerConn) isSeeder() bool {
@@ -368,10 +443,16 @@ func (p *peerConn) snapshotInfo() PeerInfo {
 	p.mu.Lock()
 	amChoke := p.amChoking
 	peerChoke := p.peerChoking
-	bfBytes := make([]byte, (len(p.has)+7)/8)
-	for i, h := range p.has {
-		if h {
+	bfBytes := make([]byte, (p.hasLen+7)/8)
+	if p.seeder.Load() {
+		for i := 0; i < p.hasLen; i++ {
 			bfBytes[i/8] |= 1 << (7 - uint(i%8))
+		}
+	} else {
+		for i := 0; i < p.hasLen; i++ {
+			if p.hasBitLocked(i) {
+				bfBytes[i/8] |= 1 << (7 - uint(i%8))
+			}
 		}
 	}
 	hasCount := p.hasCount
@@ -461,6 +542,11 @@ func (p *peerConn) run(ctx context.Context) {
 	defer func() {
 		p.Close()
 		p.session.removePeer(p)
+		if p.br != nil {
+			p.br.Reset(nil)
+			peerReaderPool.Put(p.br)
+			p.br = nil
+		}
 	}()
 
 	if err := p.sendExtendedHandshake(); err != nil {
@@ -477,31 +563,11 @@ func (p *peerConn) run(ctx context.Context) {
 		return
 	}
 
-	// Keep-alive goroutine.
-	kaDone := make(chan struct{})
-	defer close(kaDone)
-	go func() {
-		t := time.NewTicker(45 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				p.Close()
-				return
-			case <-kaDone:
-				return
-			case <-t.C:
-				if err := p.sendKeepAlive(); err != nil {
-					p.Close()
-					return
-				}
-			}
-		}
-	}()
-
 	var lenBuf [4]byte
-	// Reusable read buffer for message payloads (up to 64 KiB for blocks/bitfields, grows if needed).
-	msgBuf := make([]byte, 64*1024)
+	// Pooled 16 KiB + 16 B message buffer for zero-alloc msgPiece reads; oversized messages use a temp buffer.
+	mbp := peerMsgBufPool.Get().(*[]byte)
+	defer peerMsgBufPool.Put(mbp)
+	msgBuf := *mbp
 
 	lastDeadline := time.Now()
 	_ = p.conn.SetReadDeadline(lastDeadline.Add(2 * time.Minute))
@@ -524,10 +590,12 @@ func (p *peerConn) run(ctx context.Context) {
 		if msgLen > 4*1024*1024 {
 			return // sanity cap
 		}
-		if int(msgLen) > len(msgBuf) {
-			msgBuf = make([]byte, msgLen)
+		var payload []byte
+		if int(msgLen) <= len(msgBuf) {
+			payload = msgBuf[:msgLen]
+		} else {
+			payload = make([]byte, msgLen)
 		}
-		payload := msgBuf[:msgLen]
 		if _, err := io.ReadFull(p.br, payload); err != nil {
 			return
 		}
@@ -591,8 +659,7 @@ func (p *peerConn) handleMessage(ctx context.Context, msgID byte, body []byte) e
 		}
 		p.mu.Lock()
 		p.ensureBitfieldLen(st.meta.NumPieces())
-		if !p.has[idx] {
-			p.has[idx] = true
+		if p.setBitLocked(idx) {
 			p.hasCount++
 			if p.hasCount >= st.meta.NumPieces() {
 				p.seeder.Store(true)
@@ -614,22 +681,27 @@ func (p *peerConn) handleMessage(ctx context.Context, msgID byte, body []byte) e
 		}
 		numPieces := st.meta.NumPieces()
 		p.mu.Lock()
-		p.has = make([]bool, numPieces)
+		p.has = make([]uint64, (numPieces+63)/64)
+		p.hasLen = numPieces
 		p.hasCount = 0
 		for i := 0; i < numPieces; i++ {
 			byteIdx := i / 8
 			if byteIdx < len(body) && body[byteIdx]&(1<<(7-uint(i%8))) != 0 {
-				p.has[i] = true
+				p.has[i>>6] |= 1 << uint(i&63)
 				p.hasCount++
 			}
 		}
-		if p.hasCount >= numPieces {
+		isSeed := p.hasCount >= numPieces
+		if isSeed {
 			p.seeder.Store(true)
 		}
-		bfCopy := append([]bool(nil), p.has...)
+		var bfCopy []uint64
+		if !isSeed {
+			bfCopy = append([]uint64(nil), p.has...)
+		}
 		p.mu.Unlock()
 		if sched := p.session.getScheduler(); sched != nil {
-			sched.AddPeerBitfield(bfCopy)
+			sched.addPeerBitset(isSeed, bfCopy)
 		}
 		return p.maybeInterestedAndRequest()
 
@@ -643,16 +715,13 @@ func (p *peerConn) handleMessage(ctx context.Context, msgID byte, body []byte) e
 		}
 		numPieces := st.meta.NumPieces()
 		p.mu.Lock()
-		p.has = make([]bool, numPieces)
-		for i := range p.has {
-			p.has[i] = true
-		}
+		p.has = nil
+		p.hasLen = numPieces
 		p.hasCount = numPieces
 		p.seeder.Store(true)
-		bfCopy := append([]bool(nil), p.has...)
 		p.mu.Unlock()
 		if sched := p.session.getScheduler(); sched != nil {
-			sched.AddPeerBitfield(bfCopy)
+			sched.addPeerBitset(true, nil)
 		}
 		return p.maybeInterestedAndRequest()
 
@@ -660,7 +729,8 @@ func (p *peerConn) handleMessage(ctx context.Context, msgID byte, body []byte) e
 		st := p.session.getStorage()
 		if st != nil {
 			p.mu.Lock()
-			p.has = make([]bool, st.meta.NumPieces())
+			p.has = make([]uint64, (st.meta.NumPieces()+63)/64)
+			p.hasLen = st.meta.NumPieces()
 			p.hasCount = 0
 			p.mu.Unlock()
 		}
@@ -887,8 +957,8 @@ func (p *peerConn) maybeInterestedAndRequest() error {
 	p.mu.Lock()
 	interested := p.seeder.Load()
 	if !interested {
-		for i, h := range p.has {
-			if h && st.WantPiece(i) {
+		for i := 0; i < p.hasLen; i++ {
+			if p.hasBitLocked(i) && st.WantPiece(i) {
 				interested = true
 				break
 			}
@@ -928,10 +998,21 @@ func (p *peerConn) fillPipeline() error {
 		p.mu.Unlock()
 		return nil
 	}
-	bfCopy := append([]bool(nil), p.has...)
+	hasAll := p.seeder.Load()
+	var bfBits []uint64
+	if !hasAll {
+		if cap(p.bfSnap) < len(p.has) {
+			p.bfSnap = make([]uint64, len(p.has))
+		} else {
+			p.bfSnap = p.bfSnap[:len(p.has)]
+		}
+		copy(p.bfSnap, p.has)
+		bfBits = p.bfSnap
+	}
 	p.mu.Unlock()
 
-	reqs := sched.NextBlocks(p.key, bfCopy, need)
+	reqs := sched.nextBlocksBitset(p.key, hasAll, bfBits, need, p.reqScratch[:0])
+	p.reqScratch = reqs
 	if len(reqs) == 0 {
 		return nil
 	}
@@ -956,47 +1037,60 @@ func (p *peerConn) applyPendingBitfield() {
 	}
 	numPieces := st.meta.NumPieces()
 	p.mu.Lock()
-	var bfCopy []bool
+	var bfCopy []uint64
+	isSeed := false
+	hasUpdate := false
 	if p.pendingHaveAll {
-		p.has = make([]bool, numPieces)
-		for i := range p.has {
-			p.has[i] = true
-		}
+		p.has = nil
+		p.hasLen = numPieces
 		p.hasCount = numPieces
 		p.seeder.Store(true)
 		p.pendingHaveAll = false
-		bfCopy = append([]bool(nil), p.has...)
+		isSeed = true
+		hasUpdate = true
 	} else if len(p.pendingBF) > 0 {
-		p.has = make([]bool, numPieces)
+		p.has = make([]uint64, (numPieces+63)/64)
+		p.hasLen = numPieces
 		p.hasCount = 0
 		for i := 0; i < numPieces; i++ {
 			byteIdx := i / 8
 			if byteIdx < len(p.pendingBF) && p.pendingBF[byteIdx]&(1<<(7-uint(i%8))) != 0 {
-				p.has[i] = true
+				p.has[i>>6] |= 1 << uint(i&63)
 				p.hasCount++
 			}
 		}
 		if p.hasCount >= numPieces {
 			p.seeder.Store(true)
+			isSeed = true
+		} else {
+			bfCopy = append([]uint64(nil), p.has...)
 		}
 		p.pendingBF = nil
-		bfCopy = append([]bool(nil), p.has...)
+		hasUpdate = true
 	}
 	if len(p.pendingHaves) > 0 {
-		p.ensureBitfieldLen(numPieces)
-		for _, idx := range p.pendingHaves {
-			if idx >= 0 && idx < numPieces && !p.has[idx] {
-				p.has[idx] = true
-				p.hasCount++
+		if !p.seeder.Load() {
+			p.ensureBitfieldLen(numPieces)
+			for _, idx := range p.pendingHaves {
+				if idx >= 0 && idx < numPieces && p.setBitLocked(idx) {
+					p.hasCount++
+				}
 			}
+			if p.hasCount >= numPieces {
+				p.seeder.Store(true)
+				isSeed = true
+				bfCopy = nil
+			} else {
+				bfCopy = append([]uint64(nil), p.has...)
+			}
+			hasUpdate = true
 		}
 		p.pendingHaves = nil
-		bfCopy = append([]bool(nil), p.has...)
 	}
 	p.mu.Unlock()
-	if len(bfCopy) > 0 {
+	if hasUpdate {
 		if sched := p.session.getScheduler(); sched != nil {
-			sched.AddPeerBitfield(bfCopy)
+			sched.addPeerBitset(isSeed, bfCopy)
 		}
 	}
 }

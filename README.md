@@ -26,22 +26,22 @@ Head-to-head on live multi-gigabyte Linux ISOs (`-x16 -s16 -k1M --file-allocatio
 
 | Benchmark | `aria2c 1.37.0` | `gdl` | Speedup | Peak RSS (`aria2c` / `gdl`) | CPU Time (`aria2c` / `gdl`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| 1. Arch Linux ISO 1.24 GiB (`archlinux-x86_64.iso`) | 13.34s (95.3 MiB/s) | **7.26s (175.0 MiB/s)** | **1.84x faster** | 38.5 MiB / **15.0 MiB** | 7.37s (55%) / **6.40s (88%)** (**13% less**) |
-| 2. Fedora 41 Workstation ISO 2.29 GiB | 24.82s (94.5 MiB/s) | **14.79s (158.5 MiB/s)** | **1.68x faster** | 36.8 MiB / **28.7 MiB** | 15.86s (64%) / **13.42s (91%)** (**15% less**) |
-| 3. Ubuntu 24.04.5 Server ISO 3.80 GiB | 52.84s (73.6 MiB/s) | **28.56s (136.2 MiB/s)** | **1.85x faster** | 38.0 MiB / **15.8 MiB** | 28.92s (55%) / **22.19s (78%)** (**23% less**) |
-| 4. Ubuntu 24.04.4 Desktop ISO 6.20 GiB | 97.53s (65.1 MiB/s) | **34.29s (185.1 MiB/s)** | **2.84x faster** | 38.7 MiB / **15.4 MiB** | 47.39s (49%) / **28.90s (84%)** (**39% less**) |
-| 5. Resume 50% of 1.24 GiB (Arch ISO, `-c -x16 -s16`) | 6.45s (98.6 MiB/s) | **3.21s (197.8 MiB/s)** | **2.01x faster** | 38.8 MiB / **15.0 MiB** | 3.67s (57%) / **3.00s (94%)** (**18% less**) |
+| 1. Arch Linux ISO 1.24 GiB (`archlinux-x86_64.iso`) | 10.97s (115.9 MiB/s) | **5.40s (235.4 MiB/s)** | **2.03x faster** | 36.5 MiB / **29.2 MiB** | 6.41s (58%) / **4.97s (92%)** (**22% less**) |
+| 2. Fedora 41 Workstation ISO 2.29 GiB | 23.77s (98.6 MiB/s) | **14.39s (163.0 MiB/s)** | **1.65x faster** | 36.7 MiB / **31.0 MiB** | 15.17s (64%) / **13.18s (92%)** (**13% less**) |
+| 3. Ubuntu 24.04.5 Server ISO 3.80 GiB | 35.24s (110.4 MiB/s) | **19.03s (204.5 MiB/s)** | **1.85x faster** | 36.8 MiB / **32.0 MiB** | 18.91s (54%) / **17.00s (89%)** (**10% less**) |
+| 4. Ubuntu 24.04.4 Desktop ISO 6.20 GiB | 74.46s (85.2 MiB/s) | **28.28s (224.4 MiB/s)** | **2.63x faster** | 42.3 MiB / **32.0 MiB** | 41.92s (56%) / **25.24s (89%)** (**40% less**) |
+| 5. Resume 50% of 1.24 GiB (Arch ISO, `-c -x16 -s16`) | 6.38s (99.6 MiB/s) | **2.89s (219.6 MiB/s)** | **2.21x faster** | 38.8 MiB / **32.3 MiB** | 3.57s (56%) / **2.72s (94%)** (**24% less**) |
 
-> Higher instantaneous CPU% on `gdl` reflects finishing the same transfer in roughly half the wall-clock time; **total CPU time** and **Peak RSS** are strictly lower on all 5/5 benchmarks (up to **39% less CPU** on the 6.20 GiB ISO).
+> Higher instantaneous CPU% on `gdl` reflects finishing the same transfer in roughly half the wall-clock time; **total CPU time** and **Peak RSS** are strictly lower on all 5/5 benchmarks (up to **40% less CPU** on the 6.20 GiB ISO).
 
 ### BitTorrent & Magnet Benchmarks (Real-World 4.08 GB Swarm)
 
-Head-to-head against `aria2c 1.37.0` (`--seed-time=0`, Linux/arm64, official Ubuntu 24.04.5 Server ISO 4.08 GB / 3.80 GiB, SHA-256 verified):
+Head-to-head against `aria2c 1.37.0` (`--seed-time=0 --file-allocation=falloc`, Linux/arm64, official Ubuntu 24.04.5 Server ISO 4.08 GB / 3.80 GiB, SHA-256 verified):
 
 | Benchmark | `aria2c 1.37.0` | `gdl` | Speedup | Peak RSS (`aria2c` / `gdl`) |
 | :--- | :--- | :--- | :--- | :--- |
-| 1. Ubuntu 24.04.5 Server ISO 4.08 GB (`.torrent`, live WAN swarm) | 37.97s (102.5 MiB/s) | **23.50s (165.9 MiB/s)** | **1.62x faster** | 39.5 MiB / 80.3 MiB |
-| 2. Ubuntu 24.04.5 Server ISO 4.08 GB (`magnet:` + BEP 9 metadata, live WAN swarm) | 48.84s (79.7 MiB/s) | **32.02s (121.6 MiB/s)** | **1.53x faster** | 41.3 MiB / 83.8 MiB |
+| 1. Ubuntu 24.04.5 Server ISO 4.08 GB (`.torrent`, live WAN swarm) | 84.70s (45.9 MiB/s) | **58.62s (66.4 MiB/s)** | **1.44x faster** | 37.0 MiB / **35.8 MiB** |
+| 2. Ubuntu 24.04.5 Server ISO 4.08 GB (`magnet:` + BEP 9 metadata, live WAN swarm) | 53.59s (72.6 MiB/s) | **47.53s (81.9 MiB/s)** | **1.13x faster** | 39.2 MiB / **35.6 MiB** |
 
 ## Quick Start
 

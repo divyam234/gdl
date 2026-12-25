@@ -15,8 +15,8 @@ const (
 	// blockStealTimeout is how long a block can stay in-flight before another fast peer can steal it.
 	blockStealTimeout = 2 * time.Second
 
-	// maxActiveBytes caps total in-flight piece buffer RAM (64 MiB -> 256 pieces at 256 KiB, 64 at 1 MiB).
-	maxActiveBytes = 64 * 1024 * 1024
+	// maxActiveBytes caps total in-flight piece buffer RAM (16 MiB -> 64 pieces at 256 KiB, 24 at 1 MiB).
+	maxActiveBytes = 16 * 1024 * 1024
 )
 
 // BlockRequest uniquely identifies a 16 KiB (or trailing smaller) block within a piece.
@@ -30,7 +30,7 @@ type blockState struct {
 	received   bool
 	reqBy      string // peer key of primary requester
 	reqAt      time.Time
-	requesters map[string]struct{} // endgame duplicate requesters (for CANCEL)
+	extraReqs []string // duplicate requesters (only populated on timeout steal or endgame)
 }
 
 type activePiece struct {
@@ -63,11 +63,11 @@ func NewScheduler(meta *Metainfo, storage *Storage, sequential bool) *Scheduler 
 	pLen := int(meta.PieceLength)
 	numPieces := meta.NumPieces()
 	maxAct := maxActiveBytes / max(pLen, BlockSize)
-	if maxAct < 64 {
-		maxAct = 64
+	if maxAct < 24 {
+		maxAct = 24
 	}
-	if maxAct > 512 {
-		maxAct = 512
+	if maxAct > 96 {
+		maxAct = 96
 	}
 	s := &Scheduler{
 		meta:            meta,
@@ -79,7 +79,8 @@ func NewScheduler(meta *Metainfo, storage *Storage, sequential bool) *Scheduler 
 		remPos:          make([]int, numPieces),
 		bufPool: sync.Pool{
 			New: func() any {
-				return make([]byte, pLen)
+				b := make([]byte, pLen)
+				return &b
 			},
 		},
 	}
@@ -150,6 +151,41 @@ func (s *Scheduler) removeFromRemainingLocked(index int) {
 	s.remPos[index] = -1
 }
 
+func bitsetHas(bits []uint64, idx int) bool {
+	w := idx >> 6
+	return w >= 0 && w < len(bits) && (bits[w]&(1<<uint(idx&63))) != 0
+}
+
+func appendUniqueStr(s []string, v string) []string {
+	for _, x := range s {
+		if x == v {
+			return s
+		}
+	}
+	return append(s, v)
+}
+
+func removeStr(s []string, v string) []string {
+	for i, x := range s {
+		if x == v {
+			last := len(s) - 1
+			s[i] = s[last]
+			s[last] = ""
+			return s[:last]
+		}
+	}
+	return s
+}
+
+func containsStr(s []string, v string) bool {
+	for _, x := range s {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
 // AddPeerBitfield updates piece rarity counts when a peer's bitfield arrives.
 func (s *Scheduler) AddPeerBitfield(bf []bool) {
 	s.mu.Lock()
@@ -162,6 +198,35 @@ func (s *Scheduler) AddPeerBitfield(bf []bool) {
 	}
 }
 
+func (s *Scheduler) addPeerBitset(hasAll bool, bits []uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if hasAll {
+		for i := range s.avail {
+			s.avail[i]++
+		}
+		return
+	}
+	n := len(s.avail)
+	for wi, w := range bits {
+		if w == 0 {
+			continue
+		}
+		base := wi << 6
+		for w != 0 {
+			bit := 0
+			for (w & (1 << uint(bit))) == 0 {
+				bit++
+			}
+			idx := base + bit
+			if idx < n {
+				s.avail[idx]++
+			}
+			w &^= 1 << uint(bit)
+		}
+	}
+}
+
 // RemovePeerBitfield decrements piece rarity counts and releases in-flight requests held by peerKey.
 func (s *Scheduler) RemovePeerBitfield(peerKey string, bf []bool) {
 	s.mu.Lock()
@@ -170,6 +235,38 @@ func (s *Scheduler) RemovePeerBitfield(peerKey string, bf []bool) {
 	for i := 0; i < n; i++ {
 		if bf[i] && s.avail[i] > 0 {
 			s.avail[i]--
+		}
+	}
+	s.releasePeerRequestsLocked(peerKey)
+}
+
+func (s *Scheduler) removePeerBitset(peerKey string, hasAll bool, bits []uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if hasAll {
+		for i := range s.avail {
+			if s.avail[i] > 0 {
+				s.avail[i]--
+			}
+		}
+	} else {
+		n := len(s.avail)
+		for wi, w := range bits {
+			if w == 0 {
+				continue
+			}
+			base := wi << 6
+			for w != 0 {
+				bit := 0
+				for (w & (1 << uint(bit))) == 0 {
+					bit++
+				}
+				idx := base + bit
+				if idx < n && s.avail[idx] > 0 {
+					s.avail[idx]--
+				}
+				w &^= 1 << uint(bit)
+			}
 		}
 	}
 	s.releasePeerRequestsLocked(peerKey)
@@ -190,7 +287,9 @@ func (s *Scheduler) releasePeerRequestsLocked(peerKey string) {
 				b.reqBy = ""
 				b.reqAt = time.Time{}
 			}
-			delete(b.requesters, peerKey)
+			if len(b.extraReqs) > 0 {
+				b.extraReqs = removeStr(b.extraReqs, peerKey)
+			}
 		}
 	}
 }
@@ -221,7 +320,9 @@ func (s *Scheduler) ReleaseBlock(peerKey string, index, begin int) {
 		b.reqBy = ""
 		b.reqAt = time.Time{}
 	}
-	delete(b.requesters, peerKey)
+	if len(b.extraReqs) > 0 {
+		b.extraReqs = removeStr(b.extraReqs, peerKey)
+	}
 }
 
 // NextBlocks picks up to maxBlocks block requests for peerKey given peerHas (peer's piece bitset).
@@ -229,18 +330,34 @@ func (s *Scheduler) NextBlocks(peerKey string, peerHas []bool, maxBlocks int) []
 	if maxBlocks <= 0 {
 		return nil
 	}
+	bits := make([]uint64, (len(peerHas)+63)/64)
+	for i, h := range peerHas {
+		if h {
+			bits[i>>6] |= 1 << uint(i&63)
+		}
+	}
+	return s.nextBlocksBitset(peerKey, false, bits, maxBlocks, nil)
+}
+
+func (s *Scheduler) nextBlocksBitset(peerKey string, hasAll bool, bits []uint64, maxBlocks int, dst []BlockRequest) []BlockRequest {
+	if maxBlocks <= 0 {
+		return dst[:0]
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := time.Now()
-	out := make([]BlockRequest, 0, maxBlocks)
+	out := dst[:0]
+	if cap(out) < maxBlocks {
+		out = make([]BlockRequest, 0, maxBlocks)
+	}
 
 	// Phase 1: Piece affinity — pull unrequested (or stale/snubbed) blocks from already-active pieces first!
 	for idx, ap := range s.active {
 		if len(out) >= maxBlocks {
 			return out
 		}
-		if idx >= len(peerHas) || !peerHas[idx] {
+		if !hasAll && !bitsetHas(bits, idx) {
 			continue
 		}
 		for bi := range ap.blocks {
@@ -252,13 +369,16 @@ func (s *Scheduler) NextBlocks(peerKey string, peerHas []bool, maxBlocks int) []
 				continue
 			}
 			// Available if unrequested or timed out (steal from slow/stalled peer).
-			if b.reqBy == "" || (b.reqBy != peerKey && now.Sub(b.reqAt) >= blockStealTimeout) {
+			if b.reqBy == "" {
 				b.reqBy = peerKey
 				b.reqAt = now
-				if b.requesters == nil {
-					b.requesters = make(map[string]struct{}, 2)
-				}
-				b.requesters[peerKey] = struct{}{}
+				begin := bi * BlockSize
+				length := min(BlockSize, ap.length-begin)
+				out = append(out, BlockRequest{Index: idx, Begin: begin, Length: length})
+			} else if b.reqBy != peerKey && now.Sub(b.reqAt) >= blockStealTimeout {
+				b.extraReqs = appendUniqueStr(b.extraReqs, b.reqBy)
+				b.reqBy = peerKey
+				b.reqAt = now
 				begin := bi * BlockSize
 				length := min(BlockSize, ap.length-begin)
 				out = append(out, BlockRequest{Index: idx, Begin: begin, Length: length})
@@ -268,7 +388,7 @@ func (s *Scheduler) NextBlocks(peerKey string, peerHas []bool, maxBlocks int) []
 
 	// Phase 2: Open new pieces (rarest-first or sequential) until we fill maxBlocks.
 	for len(out) < maxBlocks && len(s.active) < s.maxActivePieces && len(s.remaining) > 0 {
-		nextIdx := s.pickNextPieceLocked(peerHas)
+		nextIdx := s.pickNextPieceLocked(hasAll, bits)
 		if nextIdx < 0 {
 			break
 		}
@@ -281,7 +401,6 @@ func (s *Scheduler) NextBlocks(peerKey string, peerHas []bool, maxBlocks int) []
 			b := &ap.blocks[bi]
 			b.reqBy = peerKey
 			b.reqAt = now
-			b.requesters = map[string]struct{}{peerKey: {}}
 			begin := bi * BlockSize
 			length := min(BlockSize, ap.length-begin)
 			out = append(out, BlockRequest{Index: nextIdx, Begin: begin, Length: length})
@@ -295,7 +414,7 @@ func (s *Scheduler) NextBlocks(peerKey string, peerHas []bool, maxBlocks int) []
 			if len(out) >= maxBlocks {
 				break
 			}
-			if idx >= len(peerHas) || !peerHas[idx] {
+			if !hasAll && !bitsetHas(bits, idx) {
 				continue
 			}
 			for bi := range ap.blocks {
@@ -306,13 +425,15 @@ func (s *Scheduler) NextBlocks(peerKey string, peerHas []bool, maxBlocks int) []
 				if b.received {
 					continue
 				}
-				if _, already := b.requesters[peerKey]; already {
+				if b.reqBy == peerKey || containsStr(b.extraReqs, peerKey) {
 					continue
 				}
-				if b.requesters == nil {
-					b.requesters = make(map[string]struct{}, 2)
+				if b.reqBy == "" {
+					b.reqBy = peerKey
+					b.reqAt = now
+				} else {
+					b.extraReqs = append(b.extraReqs, peerKey)
 				}
-				b.requesters[peerKey] = struct{}{}
 				begin := bi * BlockSize
 				length := min(BlockSize, ap.length-begin)
 				out = append(out, BlockRequest{Index: idx, Begin: begin, Length: length})
@@ -323,7 +444,7 @@ func (s *Scheduler) NextBlocks(peerKey string, peerHas []bool, maxBlocks int) []
 	return out
 }
 
-func (s *Scheduler) pickNextPieceLocked(peerHas []bool) int {
+func (s *Scheduler) pickNextPieceLocked(hasAll bool, bits []uint64) int {
 	n := len(s.remaining)
 	if n == 0 {
 		return -1
@@ -332,7 +453,7 @@ func (s *Scheduler) pickNextPieceLocked(peerHas []bool) int {
 	if len(s.priority) > 0 {
 		bestPri := -1
 		for _, idx := range s.remaining {
-			if idx < len(s.priority) && s.priority[idx] && idx < len(peerHas) && peerHas[idx] {
+			if idx < len(s.priority) && s.priority[idx] && (hasAll || bitsetHas(bits, idx)) {
 				if bestPri < 0 || idx < bestPri {
 					bestPri = idx
 				}
@@ -345,7 +466,7 @@ func (s *Scheduler) pickNextPieceLocked(peerHas []bool) int {
 	if s.sequential {
 		bestIdx := -1
 		for _, idx := range s.remaining {
-			if idx < len(peerHas) && peerHas[idx] {
+			if hasAll || bitsetHas(bits, idx) {
 				if bestIdx < 0 || idx < bestIdx {
 					bestIdx = idx
 				}
@@ -364,7 +485,7 @@ func (s *Scheduler) pickNextPieceLocked(peerHas []bool) int {
 
 	for step := 0; step < n; step++ {
 		idx := s.remaining[(start+step)%n]
-		if idx >= len(peerHas) || !peerHas[idx] {
+		if !hasAll && !bitsetHas(bits, idx) {
 			continue
 		}
 		av := s.avail[idx]
@@ -386,7 +507,8 @@ func (s *Scheduler) pickNextPieceLocked(peerHas []bool) int {
 func (s *Scheduler) activatePieceLocked(index int) *activePiece {
 	pLen := int(s.meta.PieceSize(index))
 	numBlocks := (pLen + BlockSize - 1) / BlockSize
-	rawBuf := s.bufPool.Get().([]byte)
+	bp := s.bufPool.Get().(*[]byte)
+	rawBuf := *bp
 	if cap(rawBuf) < pLen {
 		rawBuf = make([]byte, pLen)
 	}
@@ -433,14 +555,17 @@ func (s *Scheduler) SubmitBlock(peerKey string, index, begin int, data []byte) B
 	ap.received++
 
 	var cancelPeers []string
-	if len(b.requesters) > 1 {
-		for p := range b.requesters {
+	if b.reqBy != "" && b.reqBy != peerKey {
+		cancelPeers = append(cancelPeers, b.reqBy)
+	}
+	if len(b.extraReqs) > 0 {
+		for _, p := range b.extraReqs {
 			if p != peerKey {
 				cancelPeers = append(cancelPeers, p)
 			}
 		}
 	}
-	b.requesters = nil
+	b.extraReqs = nil
 	b.reqBy = ""
 
 	if ap.received == len(ap.blocks) {
@@ -458,7 +583,8 @@ func (s *Scheduler) SubmitBlock(peerKey string, index, begin int, data []byte) B
 // ReleasePieceBuf returns a piece buffer back to the sync.Pool after Storage.WritePiece completes.
 func (s *Scheduler) ReleasePieceBuf(buf []byte) {
 	if cap(buf) >= int(s.meta.PieceLength) {
-		s.bufPool.Put(buf[:cap(buf)])
+		b := buf[:cap(buf)]
+		s.bufPool.Put(&b)
 	}
 }
 

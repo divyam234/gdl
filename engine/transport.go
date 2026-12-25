@@ -55,10 +55,8 @@ func BuildTransport(cfg TransportConfig) (*http.Transport, error) {
 	if connectTimeout <= 0 {
 		connectTimeout = 30 * time.Second
 	}
+	// Leave recvBuf at 0 by default so Linux TCP receive-window autotuning (tcp_rmem) can scale up dynamically.
 	recvBuf := cfg.RecvBufSize
-	if recvBuf <= 0 {
-		recvBuf = 4 << 20 // 4 MiB TCP receive buffer
-	}
 
 	var resolver *net.Resolver
 	dnsServers := splitCSV(cfg.AsyncDNSServer)
@@ -172,7 +170,7 @@ func BuildTransport(cfg TransportConfig) (*http.Transport, error) {
 		TLSHandshakeTimeout:   connectTimeout,
 		ResponseHeaderTimeout: cfg.Timeout,
 		ExpectContinueTimeout: 1 * time.Second,
-		ReadBufferSize:        128 << 10, // 128 KiB read buffer cuts read() syscalls/CPU while keeping RSS low
+		ReadBufferSize:        32 << 10, // 32 KiB: large body reads bypass bufio via 256 KiB ioBufPool
 		WriteBufferSize:       4 << 10,
 	}
 	if cfg.ForceHTTP1 && !cfg.EnableHTTPPipelining {

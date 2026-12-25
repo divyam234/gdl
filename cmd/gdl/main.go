@@ -101,6 +101,23 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "gdl: specify at least one URL or --enable-rpc")
 		return compat.ExitOptionError
 	}
+	// BitTorrent & RPC workloads run parallel SHA-1 verification and up to 80 peer loops;
+	// give them up to 4 Ps and a 32 MiB soft GC limit to avoid GC thrashing while keeping RSS tight.
+	needsBTBudget := parsed.RPC.Enabled
+	if !needsBTBudget {
+		for _, r := range parsed.Requests {
+			if len(r.TorrentData) > 0 || (len(r.URIs) > 0 && bt.IsTorrentSource(r.URIs[0])) {
+				needsBTBudget = true
+				break
+			}
+		}
+	}
+	if needsBTBudget {
+		if os.Getenv("GOMAXPROCS") == "" && runtime.NumCPU() > 2 {
+			runtime.GOMAXPROCS(min(4, runtime.NumCPU()))
+		}
+		debug.SetMemoryLimit(32 << 20)
+	}
 	if parsed.Daemon && os.Getenv("GDL_DAEMONIZED") != "1" {
 		return daemonizeSelf()
 	}

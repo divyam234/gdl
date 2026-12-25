@@ -331,7 +331,7 @@ func newBaseSession(ih InfoHash, name string, cfg Config) *Session {
 		knownPeers:    make(map[string]time.Time),
 		dialing:       make(map[string]struct{}),
 		peerCh:        make(chan PeerAddr, 1024),
-		writeCh:       make(chan pieceWriteJob, 256),
+		writeCh:       make(chan pieceWriteJob, 16),
 		completeCh:    make(chan struct{}),
 		dlLimiter:     newTokenBucket(cfg.MaxDownloadSpeed),
 		ulLimiter:     newTokenBucket(cfg.MaxUploadSpeed),
@@ -999,10 +999,14 @@ func (s *Session) removePeer(p *peerConn) {
 	s.peersMu.Unlock()
 
 	if sched := s.getScheduler(); sched != nil {
-		p.mu.Lock()
-		bf := p.has
-		p.mu.Unlock()
-		sched.RemovePeerBitfield(p.key, bf)
+		isSeed := p.seeder.Load()
+		var bf []uint64
+		if !isSeed {
+			p.mu.Lock()
+			bf = p.has
+			p.mu.Unlock()
+		}
+		sched.removePeerBitset(p.key, isSeed, bf)
 	}
 }
 
@@ -1210,6 +1214,25 @@ func (s *Session) metricsLoop(ctx context.Context) {
 
 			// Periodically rotate out 0-speed peers when at MaxPeers and fresh candidates exist.
 			resumeTick++
+			if resumeTick%180 == 0 {
+				// 45s idle keep-alive check (replaces per-peer keep-alive goroutines/tickers).
+				s.peersMu.RLock()
+				var idlePeers []*peerConn
+				for _, p := range s.peers {
+					seq := p.sendSeq.Load()
+					if seq == p.lastKeepAliveSeq {
+						idlePeers = append(idlePeers, p)
+					} else {
+						p.lastKeepAliveSeq = seq
+					}
+				}
+				s.peersMu.RUnlock()
+				for _, p := range idlePeers {
+					if err := p.sendKeepAlive(); err != nil {
+						p.Close()
+					}
+				}
+			}
 			if resumeTick%20 == 0 && !s.seeder.Load() {
 				s.evictSlowPeers(now)
 				if st := s.getStorage(); st != nil {
