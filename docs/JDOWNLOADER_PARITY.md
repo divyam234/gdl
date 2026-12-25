@@ -73,9 +73,9 @@ Legend: `[x]` Done & tested · `[/]` In progress · `[ ]` Pending
 ---
 
 ## Phase 6 — OS Clipboard Monitor & Remote Access
-- [ ] Opt-in desktop clipboard observer (`--watch-clipboard`) feeding matched URLs into LinkGrabber
-- [ ] Remote access improvements & docs (reverse-relay / Tailscale / multi-profile UX)
-- [ ] End-to-end verification & full regression suite
+- [x] Opt-in desktop clipboard observer (`clipboard/`, `--watch-clipboard`) feeding matched URLs into LinkGrabber (zero-CGO: `wl-paste`/`xclip`/`xsel`/`pbpaste`/PowerShell) + `--cnl-listen` Click'n'Load v2 CLI listener
+- [x] Remote access documentation (`docs/REMOTE_ACCESS.md`: Tailscale/WireGuard, Caddy & Nginx reverse proxy with WebSockets, desktop convenience flags, multi-profile RPC)
+- [x] End-to-end verification & full regression suite (`go test -tags sqlite -race ./...`, `(cd ui && bun run build)`, `make build`)
 
 ---
 
@@ -98,3 +98,7 @@ Legend: `[x]` Done & tested · `[/]` In progress · `[ ]` Pending
 - **2026-12-25 — Phase 5 (Bandwidth Scheduler, Event Hooks & Proxy Pools)**
   - `go test -race -v ./scheduler ./events ./proxy ./rpc` — **PASS** (scheduler overnight/day/priority windows, events HTTP webhook + shell command + `TestHook`, proxy domain routing + round-robin + failover + password masking, 24/24 rpc including `TestAutomationRPC`)
   - `(cd ui && bun run build)` — **PASS** (`vite build`, exit 0)
+- **2026-12-25 — Phase 6 (OS Clipboard Monitor, Click'n'Load CLI, Remote Access & Final Verification)**
+  - `go test -tags sqlite -race ./...` — **ALL PACKAGES PASS** (`gdl`, `bt`, `checksum`, `clipboard`, `cmd/gdl`, `compat`, `engine`, `events`, `extract`, `hoster`, `linkgrabber`, `media`, `packagizer`, `protocol`, `proxy`, `ratelimit`, `rpc`, `scheduler`, `state`, `store`)
+  - `(cd ui && bun run build)` — **PASS** (`vite build`, exit 0)
+  - `make build` (`CGO_ENABLED=0 -tags sqlite`) — **PASS** (`bin/gdl` built & verified with `--watch-clipboard` and `--cnl-listen`)

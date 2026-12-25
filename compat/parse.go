@@ -82,6 +82,8 @@ type ParsedCLI struct {
 	DBPath                 string
 	NoPersist              bool
 	DirExplicit            bool
+	WatchClipboard         bool
+	CNLListen              string
 }
 
 // ParseArgs parses aria2c-compatible CLI flags, optional config file, -i input file, and metalink files.
@@ -941,6 +943,10 @@ func (p *ParsedCLI) applyOption(name, val string, cliOut *string, cliChecksum *c
 		p.RPC.Password = val
 	case "daemon":
 		p.Daemon = parseBool(val)
+	case "watch-clipboard":
+		p.WatchClipboard = parseBool(val)
+	case "cnl-listen":
+		p.CNLListen = strings.TrimSpace(val)
 	default:
 		return fmt.Errorf("unknown option: --%s", name)
 	}
@@ -1312,6 +1318,7 @@ func isBoolOption(name string) bool {
 		"realtime-chunk-checksum", "retry-on-400", "retry-on-403", "retry-on-406",
 		"retry-on-unknown", "save-not-found", "show-files", "stderr", "truncate-console-readout", "use-head",
 		"no-persist", "in-memory",
+		"watch-clipboard",
 		"enable-dht", "enable-dht6", "enable-peer-exchange", "bt-enable-lpd", "bt-sequential",
 		"bt-detach-seed-only", "bt-enable-hook-after-hash-check", "bt-force-encryption",
 		"bt-hash-check-seed", "bt-load-saved-metadata", "bt-metadata-only",

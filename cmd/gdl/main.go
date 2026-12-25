@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -17,6 +18,8 @@ import (
 
 	"github.com/divyam234/gdl"
 	"github.com/divyam234/gdl/bt"
+	"github.com/divyam234/gdl/clipboard"
+	"github.com/divyam234/gdl/linkgrabber"
 	"github.com/divyam234/gdl/compat"
 	"github.com/divyam234/gdl/protocol"
 	"github.com/divyam234/gdl/rpc"
@@ -63,6 +66,8 @@ Common Options:
   --rpc-secret=TOKEN                 RPC bearer token
   --db-path=FILE                     SQLite database path for server persistence
   --no-persist, --in-memory          Bypass SQLite persistence and keep state in memory only
+  --watch-clipboard[=true|false]     Poll OS clipboard and feed URLs to LinkGrabber (RPC mode)
+  --cnl-listen=ADDR                  Start Click'n'Load v2 listener (e.g. 127.0.0.1:9666)
   -q, --quiet                        Suppress console output
   -v, --version                      Print version and exit
   -h, --help                         Print this help and exit`
@@ -351,6 +356,34 @@ func run(args []string) int {
 		})
 		for _, req := range parsed.Requests {
 			_, _ = mgr.Add(req)
+		}
+		if parsed.WatchClipboard {
+			w := clipboard.NewWatcher(time.Second, nil, func(urls []string) {
+				grabCtx, cancel := context.WithTimeout(rpcCtx, 15*time.Second)
+				defer cancel()
+				_, _ = srv.Grabber().Grab(grabCtx, urls, linkgrabber.GrabOptions{SourceURL: "clipboard"})
+			})
+			go w.Run(rpcCtx)
+			if !parsed.Quiet {
+				fmt.Println("gdl clipboard watcher active -> LinkGrabber")
+			}
+		}
+		if parsed.CNLListen != "" {
+			cnlSrv := &http.Server{Addr: parsed.CNLListen, Handler: srv.ClickNLoadHandler()}
+			go func() {
+				<-rpcCtx.Done()
+				shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				_ = cnlSrv.Shutdown(shutCtx)
+			}()
+			go func() {
+				if err := cnlSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+					fmt.Fprintf(os.Stderr, "gdl click'n'load (%s): %v\n", parsed.CNLListen, err)
+				}
+			}()
+			if !parsed.Quiet {
+				fmt.Printf("gdl Click'n'Load v2 listener active on http://%s\n", parsed.CNLListen)
+			}
 		}
 		certFile, keyFile := "", ""
 		if parsed.RPC.Secure || (parsed.RPC.Certificate != "" && parsed.RPC.PrivateKey != "") {
