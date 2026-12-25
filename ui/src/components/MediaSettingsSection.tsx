@@ -63,6 +63,23 @@ export function MediaSettingsSection() {
     });
   };
 
+  const activeRuntime = status?.jsRuntime || (status?.quickjsFound ? "quickjs" : "");
+  const activeRuntimePath = status?.jsRuntimePath || status?.quickjsPath;
+  const activeRuntimeVersion = status?.jsRuntimeVersion || status?.quickjsVersion;
+  const activeRuntimeManaged = status?.jsRuntime
+    ? Boolean(status.jsRuntimeManaged)
+    : Boolean(status?.quickjsManaged);
+  const runtimeFound = Boolean(activeRuntime);
+  const runtimeDisplayName =
+    activeRuntime === "bun"
+      ? "Bun"
+      : activeRuntime === "node"
+        ? "Node.js"
+        : activeRuntime === "deno"
+          ? "Deno"
+          : activeRuntime === "quickjs"
+            ? "QuickJS-NG"
+            : "";
   return (
     <div className="space-y-4">
       <section className="gdl-card space-y-5 p-5">
@@ -157,18 +174,19 @@ export function MediaSettingsSection() {
             </div>
           </div>
 
-          {/* QuickJS-NG card */}
+          {/* JavaScript Runtime card (bun -> node -> deno -> QuickJS-NG fallback) */}
           <div className="flex flex-col justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-secondary)]/30 p-4">
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5 text-xs font-semibold">
                   <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  QuickJS-NG Runtime
+                  JavaScript Runtime
                 </span>
-                {status?.quickjsFound ? (
+                {runtimeFound ? (
                   <Chip size="sm" variant="soft" color="success">
                     <CheckCircle2 className="mr-1 h-3 w-3" />
-                    {status.quickjsVersion || "Installed"}
+                    {runtimeDisplayName}
+                    {activeRuntimeVersion ? ` · ${activeRuntimeVersion}` : ""}
                   </Chip>
                 ) : (
                   <Chip size="sm" variant="soft" color="warning">
@@ -177,29 +195,39 @@ export function MediaSettingsSection() {
                   </Chip>
                 )}
               </div>
-              <p className="truncate font-mono text-[11px] text-[var(--muted)]" title={status?.quickjsPath || status?.managedBinDir}>
-                {status?.quickjsFound
-                  ? `${status.quickjsPath} ${status.quickjsManaged ? "(managed)" : "(system)"}`
+              <p className="truncate font-mono text-[11px] text-[var(--muted)]" title={activeRuntimePath || status?.managedBinDir}>
+                {runtimeFound
+                  ? `${activeRuntimePath} ${activeRuntimeManaged ? "(managed)" : "(system)"}`
                   : `Managed path: ${status?.managedBinDir || "~/.local/share/gdl/bin"}`}
               </p>
               <p className="text-[11px] text-[var(--muted)]">
-                Lightweight JS runtime for yt-dlp YouTube/EJS challenges — no Node, Deno, or Bun needed.
+                {runtimeFound && activeRuntime !== "quickjs"
+                  ? `Using detected ${runtimeDisplayName} for yt-dlp YouTube/EJS challenges (priority: bun → node → deno → QuickJS).`
+                  : runtimeFound
+                    ? "Using QuickJS-NG for yt-dlp YouTube/EJS challenges (fallback when bun, node, or deno are not installed)."
+                    : "No bun, node, or deno found on PATH — install QuickJS-NG for yt-dlp YouTube/EJS challenges."}
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                size="sm"
-                variant="primary"
-                isPending={installQuickJS.isPending}
-                onPress={() => installQuickJS.mutate()}
-              >
-                <Download className="h-3.5 w-3.5" />
-                {status?.quickjsFound ? "Update QuickJS" : "Install QuickJS"}
-              </Button>
+            {!runtimeFound || activeRuntime === "quickjs" ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="primary"
+                  isPending={installQuickJS.isPending}
+                  onPress={() => installQuickJS.mutate()}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {status?.quickjsFound ? "Update QuickJS" : "Install QuickJS"}
+                </Button>
+                <span className="text-[10px] text-[var(--muted)]">
+                  quickjs-ng release from GitHub
+                </span>
+              </div>
+            ) : (
               <span className="text-[10px] text-[var(--muted)]">
-                quickjs-ng release from GitHub
+                Auto-detected from PATH · QuickJS setup not required
               </span>
-            </div>
+            )}
           </div>
         </div>
 

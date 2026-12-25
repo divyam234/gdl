@@ -13,4 +13,4 @@
 ## Go Backend Conventions
 - Build with `CGO_ENABLED=0` and `-tags sqlite`.
 - Primary JSON-RPC 2.0 namespace is `gdl.*`; keep `aria2.*` aliases strictly for aria2c-compatible methods.
-- Do not add `ffmpeg` or `node`/`deno`/`bun` runtime dependencies; media JS challenges use managed QuickJS-NG (`qjs`).
+- Do not add `ffmpeg` runtime dependencies; media JS challenges prefer `bun` → `node` → `deno` on PATH and fall back to managed QuickJS-NG (`qjs`).

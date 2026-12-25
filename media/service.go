@@ -41,20 +41,31 @@ type Config struct {
 	DefaultSplit int    `json:"defaultSplit"`
 }
 
-// Status reports live availability and version info for yt-dlp, QuickJS-NG, and the built-in pure-Go remuxer.
+// Status reports live availability and version info for yt-dlp, active JS runtime, and the built-in pure-Go remuxer.
 type Status struct {
-	Enabled        bool     `json:"enabled"`
-	YtdlpFound     bool     `json:"ytdlpFound"`
-	YtdlpPath      string   `json:"ytdlpPath,omitempty"`
-	YtdlpVersion   string   `json:"ytdlpVersion,omitempty"`
-	YtdlpManaged   bool     `json:"ytdlpManaged"`
-	QuickJSFound   bool     `json:"quickjsFound"`
-	QuickJSPath    string   `json:"quickjsPath,omitempty"`
-	QuickJSVersion string   `json:"quickjsVersion,omitempty"`
-	QuickJSManaged bool     `json:"quickjsManaged"`
-	ManagedBinDir  string   `json:"managedBinDir"`
-	PureGoRemux    []string `json:"pureGoRemux"`
-	DefaultSplit   int      `json:"defaultSplit"`
+	Enabled          bool     `json:"enabled"`
+	YtdlpFound       bool     `json:"ytdlpFound"`
+	YtdlpPath        string   `json:"ytdlpPath,omitempty"`
+	YtdlpVersion     string   `json:"ytdlpVersion,omitempty"`
+	YtdlpManaged     bool     `json:"ytdlpManaged"`
+	QuickJSFound     bool     `json:"quickjsFound"`
+	QuickJSPath      string   `json:"quickjsPath,omitempty"`
+	QuickJSVersion   string   `json:"quickjsVersion,omitempty"`
+	QuickJSManaged   bool     `json:"quickjsManaged"`
+	JSRuntime        string   `json:"jsRuntime,omitempty"`
+	JSRuntimePath    string   `json:"jsRuntimePath,omitempty"`
+	JSRuntimeVersion string   `json:"jsRuntimeVersion,omitempty"`
+	JSRuntimeManaged bool     `json:"jsRuntimeManaged"`
+	ManagedBinDir    string   `json:"managedBinDir"`
+	PureGoRemux      []string `json:"pureGoRemux"`
+	DefaultSplit     int      `json:"defaultSplit"`
+}
+
+// JSRuntimeInfo describes the active JavaScript runtime selected for yt-dlp.
+type JSRuntimeInfo struct {
+	Name    string
+	Path    string
+	Managed bool
 }
 
 // InstallResult describes the result of installing or updating the managed yt-dlp binary.
@@ -231,7 +242,39 @@ func (s *Service) ResolveQuickJS() (binPath string, managed bool, err error) {
 	if p, err := exec.LookPath("qjs"); err == nil {
 		return p, false, nil
 	}
+	if p, err := exec.LookPath("quickjs"); err == nil {
+		return p, false, nil
+	}
 	return "", false, errors.New("quickjs (qjs) not found; install it from Settings → Media Extractor or add qjs to PATH")
+}
+
+// ResolveJSRuntime selects the JavaScript runtime for yt-dlp using priority:
+// 1. User-configured custom QuickJS path (explicit override)
+// 2. System bun on PATH
+// 3. System node on PATH
+// 4. System deno on PATH
+// 5. Managed or system QuickJS-NG (qjs)
+func (s *Service) ResolveJSRuntime() (JSRuntimeInfo, error) {
+	cfg := s.Config()
+	if cfg.QuickJSPath != "" {
+		p, err := resolveExecutable(cfg.QuickJSPath)
+		if err != nil {
+			return JSRuntimeInfo{}, fmt.Errorf("configured quickjs path not found or not executable: %s", cfg.QuickJSPath)
+		}
+		return JSRuntimeInfo{Name: "quickjs", Path: p, Managed: false}, nil
+	}
+
+	for _, rt := range []string{"bun", "node", "deno"} {
+		if p, err := exec.LookPath(rt); err == nil && p != "" {
+			return JSRuntimeInfo{Name: rt, Path: p, Managed: false}, nil
+		}
+	}
+
+	if p, managed, err := s.ResolveQuickJS(); err == nil && p != "" {
+		return JSRuntimeInfo{Name: "quickjs", Path: p, Managed: managed}, nil
+	}
+
+	return JSRuntimeInfo{}, errors.New("no JavaScript runtime found (bun, node, deno, or quickjs); install QuickJS-NG from Settings → Media Extractor")
 }
 
 func resolveExecutable(p string) (string, error) {
@@ -282,6 +325,17 @@ func (s *Service) Status(ctx context.Context) Status {
 		st.QuickJSPath = p
 		st.QuickJSManaged = managed
 		st.QuickJSVersion = runVersionCommand(ctx, p, "--version")
+	}
+
+	if rt, err := s.ResolveJSRuntime(); err == nil {
+		st.JSRuntime = rt.Name
+		st.JSRuntimePath = rt.Path
+		st.JSRuntimeManaged = rt.Managed
+		if rt.Name == "quickjs" && st.QuickJSVersion != "" {
+			st.JSRuntimeVersion = st.QuickJSVersion
+		} else {
+			st.JSRuntimeVersion = runVersionCommand(ctx, rt.Path, "--version")
+		}
 	}
 
 	return st

@@ -228,6 +228,10 @@ export interface MediaStatus {
   quickjsPath?: string;
   quickjsVersion?: string;
   quickjsManaged: boolean;
+  jsRuntime?: string;
+  jsRuntimePath?: string;
+  jsRuntimeVersion?: string;
+  jsRuntimeManaged?: boolean;
   managedBinDir: string;
   pureGoRemux: string[];
   defaultSplit: number;

@@ -334,7 +334,10 @@ func TestInstallOrUpdateQuickJS_AndJSRuntimeArgs(t *testing.T) {
 		t.Fatalf("unexpected install result: %+v", res)
 	}
 
-	// Managed QuickJS should resolve and feed --js-runtimes quickjs:<path> exclusively.
+	// Isolate PATH so system bun/node/deno do not shadow the managed QuickJS fallback.
+	t.Setenv("PATH", t.TempDir())
+
+	// Managed QuickJS should resolve and feed --js-runtimes quickjs:<path> when no bun/node/deno is on PATH.
 	resolved, managed, err := svc.ResolveQuickJS()
 	if err != nil || !managed || resolved != res.Path {
 		t.Fatalf("ResolveQuickJS = (%q, %v, %v), want (%q, true, nil)", resolved, managed, err, res.Path)
@@ -351,5 +354,75 @@ func TestInstallOrUpdateQuickJS_AndJSRuntimeArgs(t *testing.T) {
 	}
 	if res2.Updated {
 		t.Fatalf("expected second install to be a no-op (Updated=false), got %+v", res2)
+	}
+}
+
+func TestResolveJSRuntime_Priority(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script stubs require POSIX")
+	}
+
+	makeBin := func(dir, name string) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\necho \"1.0.0\"\n"), 0o755); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
+	}
+
+	pathDir := t.TempDir()
+	binDir := t.TempDir()
+	svc := NewService(binDir)
+	t.Setenv("PATH", pathDir)
+
+	// 1. Nothing installed -> error and nil args.
+	if _, err := svc.ResolveJSRuntime(); err == nil {
+		t.Fatalf("expected error when no JS runtime exists")
+	}
+	if args := svc.jsRuntimeArgs(); args != nil {
+		t.Fatalf("expected nil args when no JS runtime exists, got %v", args)
+	}
+
+	// 2. Managed QuickJS only -> resolves to quickjs.
+	qjsPath := makeBin(binDir, "qjs")
+	rt, err := svc.ResolveJSRuntime()
+	if err != nil || rt.Name != "quickjs" || rt.Path != qjsPath || !rt.Managed {
+		t.Fatalf("got (%+v, %v), want quickjs managed at %s", rt, err, qjsPath)
+	}
+
+	// 3. Add deno -> deno beats managed QuickJS.
+	denoPath := makeBin(pathDir, "deno")
+	rt, err = svc.ResolveJSRuntime()
+	if err != nil || rt.Name != "deno" || rt.Path != denoPath || rt.Managed {
+		t.Fatalf("got (%+v, %v), want deno at %s", rt, err, denoPath)
+	}
+
+	// 4. Add node -> node beats deno.
+	nodePath := makeBin(pathDir, "node")
+	rt, err = svc.ResolveJSRuntime()
+	if err != nil || rt.Name != "node" || rt.Path != nodePath {
+		t.Fatalf("got (%+v, %v), want node at %s", rt, err, nodePath)
+	}
+
+	// 5. Add bun -> bun beats node and deno.
+	bunPath := makeBin(pathDir, "bun")
+	rt, err = svc.ResolveJSRuntime()
+	if err != nil || rt.Name != "bun" || rt.Path != bunPath {
+		t.Fatalf("got (%+v, %v), want bun at %s", rt, err, bunPath)
+	}
+	args := svc.jsRuntimeArgs()
+	if len(args) != 2 || args[0] != "--js-runtimes" || args[1] != "bun:"+bunPath {
+		t.Fatalf("unexpected jsRuntimeArgs: %v", args)
+	}
+
+	// 6. Explicit custom QuickJSPath override wins even when bun is on PATH.
+	customQjs := makeBin(t.TempDir(), "custom-qjs")
+	cfg := svc.Config()
+	cfg.QuickJSPath = customQjs
+	svc.SetConfig(cfg)
+	rt, err = svc.ResolveJSRuntime()
+	if err != nil || rt.Name != "quickjs" || rt.Path != customQjs || rt.Managed {
+		t.Fatalf("got (%+v, %v), want custom quickjs at %s", rt, err, customQjs)
 	}
 }

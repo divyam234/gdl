@@ -235,12 +235,12 @@ func (s *Service) Inspect(ctx context.Context, req InspectRequest) (*MediaInfo, 
 	return info, nil
 }
 
-// jsRuntimeArgs returns --js-runtimes arguments for QuickJS-NG when available
-// (custom path, managed <binDir>/qjs, or system PATH) so yt-dlp can solve
-// YouTube/EJS JavaScript challenges without requiring Node, Deno, or Bun.
+// jsRuntimeArgs returns --js-runtimes arguments for the highest-priority available
+// JavaScript runtime (custom QuickJS override, then bun -> node -> deno -> QuickJS-NG)
+// so yt-dlp can solve YouTube/EJS JavaScript challenges.
 func (s *Service) jsRuntimeArgs() []string {
-	if p, _, err := s.ResolveQuickJS(); err == nil && p != "" {
-		return []string{"--js-runtimes", "quickjs:" + p}
+	if rt, err := s.ResolveJSRuntime(); err == nil && rt.Name != "" && rt.Path != "" {
+		return []string{"--js-runtimes", rt.Name + ":" + rt.Path}
 	}
 	return nil
 }
