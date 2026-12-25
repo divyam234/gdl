@@ -14,6 +14,7 @@ Fast, lightweight download engine, Go library (`github.com/divyam234/gdl`), and 
 - **SQLite persistence (opt-out)**: Daemon state, queue history, settings, and download categories persist in SQLite by default (`-tags sqlite`), with `--no-persist` / `--in-memory` to run purely in memory and zero SQLite dependency for Go library consumers.
 - **Drop-in `aria2c` compatibility**: Supports `aria2c` CLI flags (including BitTorrent flags, `--select-file`, `--seed-ratio`, `--seed-time`, `--bt-max-peers`, `--listen-port`, `--enable-dht`), `aria2.conf`, `-i` batch files, `-P` parameterized URIs, `.gdl` / `.aria2` resume control files, lifecycle hooks, exit codes, and JSON-RPC 2.0 (`aria2.addTorrent`, `aria2.getPeers`, etc.) over HTTP & WebSocket.
 - **Cross-browser MV3 extension (Chromium & Firefox)**: Fail-open download interception, full cookie/CHIPS/`Authorization` header forwarding, native `gdl` category routing, batch link grabber, multi-server profiles, and a live queue popup pre-configured for `127.0.0.1:6800`.
+- **YouTube & 1,800+ media sites (`yt-dlp` + pure-Go remuxer)**: Inspect formats via `yt-dlp`, download video/audio tracks directly through `gdl`'s multi-connection engine, and remux MP4, fMP4, and WebM in pure Go with zero `ffmpeg` dependency — presented as a single unified download entry with one-click SHA-256-verified `yt-dlp` installation.
 
 ## Web UI Showcase
 
@@ -99,6 +100,19 @@ Pre-built extension bundles (`gdl-extension-*-chrome.zip` and `gdl-extension-*-f
    - **Chromium (Chrome, Brave, Edge, Vivaldi, Opera)**: Unzip `gdl-extension-*-chrome.zip` (or use `extension/.output/chrome-mv3`), open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the folder.
    - **Firefox**: Unzip `gdl-extension-*-firefox.zip` (or use `extension/.output/firefox-mv3`), open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on…**, and select `manifest.json`.
 3. **Optional settings**: Click the extension icon → gear button to configure `--rpc-secret`, Basic Auth, remote NAS/seedbox profiles, capture mode (**Instant** vs. **Prompt**), minimum file size threshold, or domain/extension filters. On Chromium, enable **Allow in Incognito** in `chrome://extensions` if you want private-window cookies forwarded.
+
+### Media Downloads (YouTube & 1,800+ Sites)
+
+`gdl` integrates with `yt-dlp` as a lightweight link/format extractor while handling all actual transfers and container remuxing itself:
+
+1. **Enable & install `yt-dlp`**: Open the Web UI → **Settings → Media Extractor**, toggle it on, and either click **Install / Update yt-dlp** (downloads the official standalone binary for Linux, macOS, or Windows with SHA-256 verification) or point it to an existing `yt-dlp` on your `PATH`.
+2. **Download from anywhere**:
+   - **Web UI**: Paste any YouTube or supported media URL into **Add Download** to inspect available video+audio and audio-only formats and pick a quality.
+   - **YouTube**: The browser extension injects a native-styled **gdl** download button and quality menu directly into YouTube's video action bar.
+   - **Other supported sites**: Opening the extension popup on any site supported by your installed `yt-dlp` automatically shows a **Grab Media** banner.
+3. **Single-entry pure-Go remuxing**: Adaptive streams (e.g. 1080p/1440p/4K video + audio) download concurrently through `gdl`, merge into a single `.mp4` or `.webm` file using the built-in pure-Go remuxer (MP4, fMP4, WebM — no `ffmpeg` required), and appear as one unified entry in Active and History.
+
+> **Tip for YouTube**: Having a JavaScript runtime (`deno`, `node`, `bun`, or `quickjs`) on your `PATH` is recommended so `yt-dlp` can solve YouTube's JS challenges for all HD/4K formats; `gdl` detects and passes it to `yt-dlp` automatically.
 
 ## Go Library
 
