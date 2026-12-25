@@ -233,12 +233,12 @@ func (s *Server) methodImportContainer(params []json.RawMessage) (any, error) {
 	} else {
 		raw = []byte(p.Data)
 	}
-	res, err := linkgrabber.DecodeContainer(raw, p.Format)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	res, err := linkgrabber.DecodeContainerContext(ctx, raw, p.Format, nil)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	added, err := s.grabber.Grab(ctx, res.URLs, linkgrabber.GrabOptions{
 		PackageName: res.PackageName,
 		SkipProbe:   p.SkipProbe,

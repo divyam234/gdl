@@ -2,15 +2,20 @@ package linkgrabber
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // Standard well-known public keys used by RSDF and CCF link container formats.
@@ -20,6 +25,13 @@ var (
 
 	ccfKeyHex = "12154572112583651833275645184567"
 	ccfIVHex  = "12154572112583651833275645184567"
+	// Well-known public client credentials for JDownloader's remote dlcrypt key-exchange service.
+	defaultDLCJDServiceURL = "https://service.jdownloader.org/dlcrypt/service.php"
+	defaultDLCDcryptURL    = "http://dcrypt.it/decrypt/paste"
+	defaultDLCDestType     = "pylo"
+	defaultDLCAppKey       = "cb99b5cbc24db398"
+	defaultDLCAppIV        = "9bc24cb995cb8db3"
+	dlcKeySuffixLen        = 88
 )
 
 // ContainerResult holds URLs and optional package metadata extracted from a link container.
@@ -29,9 +41,66 @@ type ContainerResult struct {
 	URLs        []string `json:"urls"`
 }
 
+// DLCDecryptConfig configures remote decryption for server-encrypted .dlc containers.
+type DLCDecryptConfig struct {
+	HTTPClient    *http.Client
+	JDServiceURL  string
+	DcryptURL     string
+	DestType      string
+	AppKey        []byte
+	AppIV         []byte
+	DisableRemote bool
+}
+
+// DefaultDLCDecryptConfig returns the default remote dlcrypt configuration
+// (JDownloader dlcrypt key-exchange primary with dcrypt.it fallback).
+func DefaultDLCDecryptConfig() DLCDecryptConfig {
+	return DLCDecryptConfig{
+		HTTPClient:   &http.Client{Timeout: 15 * time.Second},
+		JDServiceURL: defaultDLCJDServiceURL,
+		DcryptURL:    defaultDLCDcryptURL,
+		DestType:     defaultDLCDestType,
+		AppKey:       []byte(defaultDLCAppKey),
+		AppIV:        []byte(defaultDLCAppIV),
+	}
+}
+
+func resolveDLCConfig(cfg *DLCDecryptConfig) DLCDecryptConfig {
+	out := DefaultDLCDecryptConfig()
+	if cfg == nil {
+		return out
+	}
+	if cfg.HTTPClient != nil {
+		out.HTTPClient = cfg.HTTPClient
+	}
+	if strings.TrimSpace(cfg.JDServiceURL) != "" {
+		out.JDServiceURL = strings.TrimSpace(cfg.JDServiceURL)
+	}
+	if strings.TrimSpace(cfg.DcryptURL) != "" {
+		out.DcryptURL = strings.TrimSpace(cfg.DcryptURL)
+	}
+	if strings.TrimSpace(cfg.DestType) != "" {
+		out.DestType = strings.TrimSpace(cfg.DestType)
+	}
+	if len(cfg.AppKey) > 0 {
+		out.AppKey = cfg.AppKey
+	}
+	if len(cfg.AppIV) > 0 {
+		out.AppIV = cfg.AppIV
+	}
+	out.DisableRemote = cfg.DisableRemote
+	return out
+}
+
 // DecodeContainer decodes a .dlc, .ccf, .rsdf, or plain-text link list.
 // formatHint may be "dlc", "ccf", "rsdf", "txt", or empty (auto-detect).
 func DecodeContainer(data []byte, formatHint string) (*ContainerResult, error) {
+	return DecodeContainerContext(context.Background(), data, formatHint, nil)
+}
+
+// DecodeContainerContext decodes a .dlc, .ccf, .rsdf, or plain-text link list with context support
+// for remote dlcrypt decryption of server-encrypted .dlc containers.
+func DecodeContainerContext(ctx context.Context, data []byte, formatHint string, cfg *DLCDecryptConfig) (*ContainerResult, error) {
 	hint := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(formatHint), "."))
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
@@ -44,7 +113,7 @@ func DecodeContainer(data []byte, formatHint string) (*ContainerResult, error) {
 	case "ccf":
 		return DecodeCCF(trimmed)
 	case "dlc":
-		return DecodeDLC(trimmed)
+		return DecodeDLCContext(ctx, trimmed, cfg)
 	case "txt", "list":
 		urls := ExtractURLs(string(trimmed))
 		return &ContainerResult{Format: "txt", URLs: urls}, nil
@@ -57,7 +126,7 @@ func DecodeContainer(data []byte, formatHint string) (*ContainerResult, error) {
 	if res, err := DecodeCCF(trimmed); err == nil && len(res.URLs) > 0 {
 		return res, nil
 	}
-	if res, err := DecodeDLC(trimmed); err == nil && len(res.URLs) > 0 {
+	if res, err := DecodeDLCContext(ctx, trimmed, cfg); err == nil && len(res.URLs) > 0 {
 		return res, nil
 	}
 	urls := ExtractURLs(string(trimmed))
@@ -149,22 +218,304 @@ func DecodeCCF(data []byte) (*ContainerResult, error) {
 	return parseContainerXML("ccf", plain)
 }
 
-// DecodeDLC decodes a DLC container (XML or base64-wrapped DLC XML).
-// Note: Proprietary JDownloader server-encrypted DLCs require JD's remote key service,
-// while local/unencrypted DLC XML (or base64-encoded DLC XML) is decoded offline directly.
+// DecodeDLC decodes a DLC container (local XML, base64-wrapped XML, or server-encrypted DLC via remote dlcrypt).
 func DecodeDLC(data []byte) (*ContainerResult, error) {
+	return DecodeDLCContext(context.Background(), data, nil)
+}
+
+// DecodeDLCContext decodes a DLC container offline when possible, and falls back to remote
+// JDownloader dlcrypt key-exchange (with dcrypt.it fallback) for server-encrypted .dlc files.
+func DecodeDLCContext(ctx context.Context, data []byte, cfg *DLCDecryptConfig) (*ContainerResult, error) {
 	trimmed := bytes.TrimSpace(data)
-	// Direct XML
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("empty DLC container")
+	}
+	// 1. Direct unencrypted DLC XML
 	if bytes.Contains(trimmed, []byte("<dlc")) || bytes.Contains(trimmed, []byte("<package")) {
 		return parseContainerXML("dlc", trimmed)
 	}
-	// Base64-encoded XML
+	// 2. Base64-encoded unencrypted DLC XML
 	if dec, err := base64.StdEncoding.DecodeString(string(trimmed)); err == nil {
 		if res, xerr := parseContainerXML("dlc", dec); xerr == nil && len(res.URLs) > 0 {
 			return res, nil
 		}
 	}
-	return nil, fmt.Errorf("DLC container requires remote key decryption or is not valid DLC XML")
+
+	resolved := resolveDLCConfig(cfg)
+	if resolved.DisableRemote {
+		return nil, fmt.Errorf("DLC container requires remote dlcrypt decryption (disabled)")
+	}
+	if !looksLikeEncryptedDLC(trimmed) {
+		return nil, fmt.Errorf("payload is not a valid DLC container")
+	}
+
+	// 3. Remote JDownloader dlcrypt key-exchange (primary)
+	jdRes, jdErr := decryptDLCRemoteJD(ctx, string(trimmed), resolved)
+	if jdErr == nil && len(jdRes.URLs) > 0 {
+		return jdRes, nil
+	}
+
+	// 4. Fallback to dcrypt.it paste API
+	if resolved.DcryptURL != "" {
+		dcRes, dcErr := decryptDLCRemoteDcrypt(ctx, string(trimmed), resolved)
+		if dcErr == nil && len(dcRes.URLs) > 0 {
+			return dcRes, nil
+		}
+		return nil, fmt.Errorf("remote DLC decryption failed (dlcrypt: %v; dcrypt.it: %v)", jdErr, dcErr)
+	}
+	return nil, fmt.Errorf("remote DLC decryption failed: %w", jdErr)
+}
+
+var (
+	dlcRCTagRE      = regexp.MustCompile(`(?is)<rc>([\s\S]+?)</rc>`)
+	dlcTextareaRE   = regexp.MustCompile(`(?is)<textarea[^>]*>([\s\S]+?)</textarea>`)
+	dlcB64ChunkRE   = regexp.MustCompile(`[A-Za-z0-9+/=]{64,}`)
+	dlcEncryptedRE  = regexp.MustCompile(`^[A-Za-z0-9+/=_\-\r\n\t ]+$`)
+)
+
+func looksLikeEncryptedDLC(b []byte) bool {
+	s := strings.TrimSpace(string(b))
+	if len(s) < dlcKeySuffixLen+16 {
+		return false
+	}
+	if strings.Contains(s, "://") || strings.HasPrefix(s, "<") {
+		return false
+	}
+	return dlcEncryptedRE.MatchString(s)
+}
+
+func cleanDLCBase64(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=':
+			b.WriteByte(c)
+		case c == '-':
+			b.WriteByte('+')
+		case c == '_':
+			b.WriteByte('/')
+		}
+	}
+	cleaned := b.String()
+	if idx := strings.LastIndexByte(cleaned, '='); idx != -1 {
+		cleaned = cleaned[:idx+1]
+	}
+	for len(cleaned)%4 != 0 {
+		cleaned += "="
+	}
+	return cleaned
+}
+
+func decodeDLCBase64(s string) ([]byte, error) {
+	return base64.StdEncoding.DecodeString(cleanDLCBase64(s))
+}
+
+func decryptDLCRemoteJD(ctx context.Context, rawDLC string, cfg DLCDecryptConfig) (*ContainerResult, error) {
+	// Strip whitespace so the trailing 88-char DLC key is exact.
+	compact := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\r' || r == '\n' || r == '\t' {
+			return -1
+		}
+		return r
+	}, rawDLC)
+	if len(compact) < dlcKeySuffixLen+16 {
+		return nil, fmt.Errorf("DLC payload too short (%d chars)", len(compact))
+	}
+
+	dlcKey := compact[len(compact)-dlcKeySuffixLen:]
+	encPayload, err := decodeDLCBase64(compact[:len(compact)-dlcKeySuffixLen])
+	if err != nil {
+		return nil, fmt.Errorf("decode DLC ciphertext: %w", err)
+	}
+	if len(encPayload) == 0 || len(encPayload)%aes.BlockSize != 0 {
+		return nil, fmt.Errorf("invalid DLC ciphertext length %d", len(encPayload))
+	}
+
+	sep := "?"
+	if strings.Contains(cfg.JDServiceURL, "?") {
+		sep = "&"
+	}
+	reqURL := fmt.Sprintf("%s%ssrcType=dlc&destType=%s&data=%s",
+		cfg.JDServiceURL, sep, url.QueryEscape(cfg.DestType), url.QueryEscape(dlcKey))
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; gdl)")
+	req.Header.Set("Accept", "*/*")
+
+	resp, err := cfg.HTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("dlcrypt request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return nil, fmt.Errorf("read dlcrypt response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("dlcrypt HTTP %d", resp.StatusCode)
+	}
+
+	rcB64 := extractDLCRC(strings.TrimSpace(string(bodyBytes)))
+	if rcB64 == "" {
+		return nil, fmt.Errorf("dlcrypt response missing <rc> key")
+	}
+
+	rcBytes, err := decodeDLCBase64(rcB64)
+	if err != nil {
+		return nil, fmt.Errorf("decode dlcrypt rc: %w", err)
+	}
+	if len(rcBytes) == 0 || len(rcBytes)%aes.BlockSize != 0 {
+		return nil, fmt.Errorf("invalid dlcrypt rc length %d", len(rcBytes))
+	}
+
+	appBlock, err := aes.NewCipher(cfg.AppKey)
+	if err != nil {
+		return nil, fmt.Errorf("dlcrypt app cipher: %w", err)
+	}
+	decryptedRC := make([]byte, len(rcBytes))
+	cipher.NewCBCDecrypter(appBlock, cfg.AppIV).CryptBlocks(decryptedRC, rcBytes)
+
+	type keyIV struct {
+		key []byte
+		iv  []byte
+	}
+	var candidates []keyIV
+	switch len(decryptedRC) {
+	case 16:
+		candidates = append(candidates, keyIV{key: decryptedRC, iv: decryptedRC})
+	case 32:
+		candidates = append(candidates, keyIV{key: decryptedRC[:16], iv: decryptedRC[16:32]})
+		if hexKey, herr := hex.DecodeString(string(decryptedRC)); herr == nil && len(hexKey) == 16 {
+			candidates = append(candidates, keyIV{key: hexKey, iv: hexKey})
+		}
+	default:
+		trimmedRC := unpadBytes(decryptedRC)
+		if len(trimmedRC) == 16 {
+			candidates = append(candidates, keyIV{key: trimmedRC, iv: trimmedRC})
+		} else {
+			return nil, fmt.Errorf("unexpected decrypted dlcrypt key length %d", len(decryptedRC))
+		}
+	}
+
+	var lastErr error
+	for _, cand := range candidates {
+		dataBlock, cerr := aes.NewCipher(cand.key)
+		if cerr != nil {
+			lastErr = cerr
+			continue
+		}
+		plain := make([]byte, len(encPayload))
+		cipher.NewCBCDecrypter(dataBlock, cand.iv).CryptBlocks(plain, encPayload)
+		plain = bytes.TrimSpace(bytes.TrimRight(plain, "\x00"))
+		if len(plain) == 0 {
+			lastErr = fmt.Errorf("empty decrypted DLC payload")
+			continue
+		}
+
+		var xmlBytes []byte
+		if plain[0] == '<' {
+			xmlBytes = plain
+		} else if dec, derr := decodeDLCBase64(string(plain)); derr == nil && len(dec) > 0 {
+			xmlBytes = bytes.TrimRight(dec, "\x00")
+		} else if chunk := dlcB64ChunkRE.FindString(string(plain)); chunk != "" {
+			if dec, derr := decodeDLCBase64(chunk); derr == nil && len(dec) > 0 {
+				xmlBytes = bytes.TrimRight(dec, "\x00")
+			}
+		}
+		if len(xmlBytes) == 0 {
+			lastErr = fmt.Errorf("decrypted DLC payload is neither XML nor base64")
+			continue
+		}
+		res, perr := parseContainerXML("dlc", xmlBytes)
+		if perr == nil && len(res.URLs) > 0 {
+			return res, nil
+		}
+		lastErr = perr
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("could not decrypt DLC payload")
+	}
+	return nil, lastErr
+}
+
+func extractDLCRC(raw string) string {
+	if m := dlcRCTagRE.FindStringSubmatch(raw); len(m) == 2 {
+		return strings.TrimSpace(m[1])
+	}
+	if strings.HasPrefix(raw, "{") {
+		var obj struct {
+			RC string `json:"rc"`
+		}
+		if err := json.Unmarshal([]byte(raw), &obj); err == nil && strings.TrimSpace(obj.RC) != "" {
+			return strings.TrimSpace(obj.RC)
+		}
+	}
+	if len(raw) >= 20 && dlcEncryptedRE.MatchString(raw) && !strings.Contains(raw, "<") {
+		return raw
+	}
+	return ""
+}
+
+func decryptDLCRemoteDcrypt(ctx context.Context, rawDLC string, cfg DLCDecryptConfig) (*ContainerResult, error) {
+	form := url.Values{}
+	form.Set("content", strings.TrimSpace(rawDLC))
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.DcryptURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Referer", "http://dcrypt.it/")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; gdl)")
+
+	resp, err := cfg.HTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("dcrypt.it request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+	if err != nil {
+		return nil, fmt.Errorf("read dcrypt.it response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("dcrypt.it HTTP %d", resp.StatusCode)
+	}
+
+	payload := strings.TrimSpace(string(bodyBytes))
+	if m := dlcTextareaRE.FindStringSubmatch(payload); len(m) == 2 {
+		payload = strings.TrimSpace(m[1])
+	}
+
+	var parsed struct {
+		Success struct {
+			Links []string `json:"links"`
+		} `json:"success"`
+		FormErrors map[string][]string `json:"form_errors"`
+	}
+	if err := json.Unmarshal([]byte(payload), &parsed); err != nil {
+		return nil, fmt.Errorf("parse dcrypt.it JSON: %w", err)
+	}
+
+	seen := make(map[string]bool, len(parsed.Success.Links))
+	var urls []string
+	for _, u := range parsed.Success.Links {
+		u = strings.TrimSpace(u)
+		if (strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")) && !seen[u] {
+			seen[u] = true
+			urls = append(urls, u)
+		}
+	}
+	if len(urls) == 0 {
+		return nil, fmt.Errorf("dcrypt.it returned no links")
+	}
+	return &ContainerResult{Format: "dlc", URLs: urls}, nil
 }
 
 type xmlContainer struct {
@@ -195,6 +546,9 @@ func parseContainerXML(format string, raw []byte) (*ContainerResult, error) {
 	res := &ContainerResult{Format: format}
 	seen := make(map[string]bool)
 	addURL := func(u string) {
+		u = strings.TrimSpace(u)
+		u = strings.TrimPrefix(u, "<![CDATA[")
+		u = strings.TrimSuffix(u, "]]>")
 		u = strings.TrimSpace(u)
 		if decoded, err := base64.StdEncoding.DecodeString(u); err == nil {
 			cand := strings.TrimSpace(string(decoded))

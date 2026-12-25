@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/divyam234/gdl/packagizer"
@@ -143,5 +144,127 @@ func TestContainers_ClickNLoadAndRSDFAndDLC(t *testing.T) {
 	}
 	if resDLC.PackageName != "TestPkg" || len(resDLC.URLs) != 1 || resDLC.URLs[0] != "https://example.com/dlc1.mkv" {
 		t.Fatalf("unexpected DLC result: %+v", resDLC)
+	}
+}
+
+func buildEncryptedTestDLC(t *testing.T, xmlBody string, dataKey, dataIV []byte) (dlcPayload string, dlcKeySuffix string) {
+	t.Helper()
+	b64XML := []byte(base64.StdEncoding.EncodeToString([]byte(xmlBody)))
+	rem := len(b64XML) % aes.BlockSize
+	if rem != 0 {
+		b64XML = append(b64XML, make([]byte, aes.BlockSize-rem)...)
+	}
+	block, err := aes.NewCipher(dataKey)
+	if err != nil {
+		t.Fatalf("aes.NewCipher: %v", err)
+	}
+	enc := make([]byte, len(b64XML))
+	cipher.NewCBCEncrypter(block, dataIV).CryptBlocks(enc, b64XML)
+	dlcKeySuffix = strings.Repeat("K", dlcKeySuffixLen)
+	return base64.StdEncoding.EncodeToString(enc) + dlcKeySuffix, dlcKeySuffix
+}
+
+func encryptTestRC(t *testing.T, rawRC, appKey, appIV []byte) string {
+	t.Helper()
+	block, err := aes.NewCipher(appKey)
+	if err != nil {
+		t.Fatalf("aes.NewCipher(appKey): %v", err)
+	}
+	ct := make([]byte, len(rawRC))
+	cipher.NewCBCEncrypter(block, appIV).CryptBlocks(ct, rawRC)
+	return base64.StdEncoding.EncodeToString(ct)
+}
+
+func TestDecodeDLC_RemoteJDDlcryptAndFallback(t *testing.T) {
+	appKey := []byte(defaultDLCAppKey)
+	appIV := []byte(defaultDLCAppIV)
+
+	// Base64-obfuscated package name and URLs (standard real-world DLC XML format)
+	pkgB64 := base64.StdEncoding.EncodeToString([]byte("RemoteDLC Release"))
+	u1B64 := base64.StdEncoding.EncodeToString([]byte("https://files.example.com/archive.part1.rar"))
+	u2B64 := base64.StdEncoding.EncodeToString([]byte("https://files.example.com/archive.part2.rar"))
+	dlcXML := fmt.Sprintf(`<dlc><content><package name="%s"><file><url>%s</url></file><file><url>%s</url></file></package></content></dlc>`, pkgB64, u1B64, u2B64)
+
+	// 1. 16-byte key (IV = key) via JD dlcrypt service
+	key16 := []byte("0123456789abcdef")
+	dlc16, suffix16 := buildEncryptedTestDLC(t, dlcXML, key16, key16)
+	rc16 := encryptTestRC(t, key16, appKey, appIV)
+
+	jdSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("srcType") != "dlc" || r.URL.Query().Get("destType") != "pylo" {
+			http.Error(w, "bad params", http.StatusBadRequest)
+			return
+		}
+		if r.URL.Query().Get("data") != suffix16 {
+			http.Error(w, "unexpected dlcKey", http.StatusBadRequest)
+			return
+		}
+		_, _ = fmt.Fprintf(w, "<rc>%s</rc>", rc16)
+	}))
+	defer jdSrv.Close()
+
+	cfg := DefaultDLCDecryptConfig()
+	cfg.JDServiceURL = jdSrv.URL
+	cfg.DcryptURL = ""
+	res, err := DecodeDLCContext(context.Background(), []byte(dlc16), &cfg)
+	if err != nil {
+		t.Fatalf("DecodeDLCContext (16-byte JD): %v", err)
+	}
+	if res.PackageName != "RemoteDLC Release" || len(res.URLs) != 2 ||
+		res.URLs[0] != "https://files.example.com/archive.part1.rar" ||
+		res.URLs[1] != "https://files.example.com/archive.part2.rar" {
+		t.Fatalf("unexpected 16-byte JD result: %+v", res)
+	}
+
+	// 2. 32-byte (key || iv) variant via JD dlcrypt service
+	key32 := []byte("fedcba9876543210")
+	iv32 := []byte("1122334455667788")
+	dlc32, _ := buildEncryptedTestDLC(t, dlcXML, key32, iv32)
+	rc32 := encryptTestRC(t, append(append([]byte(nil), key32...), iv32...), appKey, appIV)
+
+	jdSrv32 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"rc":"%s"}`, rc32)
+	}))
+	defer jdSrv32.Close()
+
+	cfg32 := DefaultDLCDecryptConfig()
+	cfg32.JDServiceURL = jdSrv32.URL
+	cfg32.DcryptURL = ""
+	res32, err := DecodeContainerContext(context.Background(), []byte(dlc32), "dlc", &cfg32)
+	if err != nil {
+		t.Fatalf("DecodeContainerContext (32-byte JD): %v", err)
+	}
+	if len(res32.URLs) != 2 || res32.PackageName != "RemoteDLC Release" {
+		t.Fatalf("unexpected 32-byte JD result: %+v", res32)
+	}
+
+	// 3. Fallback to dcrypt.it when JD service fails
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+	}))
+	defer failSrv.Close()
+
+	dcryptSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := r.ParseForm(); err != nil || strings.TrimSpace(r.FormValue("content")) != dlc16 {
+			http.Error(w, "missing content", http.StatusBadRequest)
+			return
+		}
+		_, _ = fmt.Fprint(w, `<textarea>{"success":{"links":["https://fallback.example.com/file1.zip","https://fallback.example.com/file2.zip"]}}</textarea>`)
+	}))
+	defer dcryptSrv.Close()
+
+	cfgFB := DefaultDLCDecryptConfig()
+	cfgFB.JDServiceURL = failSrv.URL
+	cfgFB.DcryptURL = dcryptSrv.URL
+	resFB, err := DecodeDLCContext(context.Background(), []byte(dlc16), &cfgFB)
+	if err != nil {
+		t.Fatalf("DecodeDLCContext (dcrypt.it fallback): %v", err)
+	}
+	if len(resFB.URLs) != 2 || resFB.URLs[0] != "https://fallback.example.com/file1.zip" {
+		t.Fatalf("unexpected dcrypt.it fallback result: %+v", resFB)
 	}
 }
