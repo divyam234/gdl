@@ -878,6 +878,40 @@ export default defineBackground(() => {
             return { ok: false, error: err instanceof Error ? err.message : String(err) };
           }
         }
+        case "GET_MEDIA_EXTRACTORS": {
+          const settings = await getSettings();
+          const profile = getActiveProfile(settings);
+          const cacheKey = "gdl_media_extractors_cache_v1";
+          const version = msg.ytdlpVersion || "";
+          const now = Date.now();
+          const TTL_MS = 24 * 60 * 60 * 1000;
+          try {
+            const stored = await browser.storage.local.get(cacheKey);
+            const cached = stored[cacheKey] as
+              | { profileId: string; version: string; fetchedAt: number; items: string[] }
+              | undefined;
+            if (
+              cached &&
+              cached.profileId === profile.id &&
+              cached.version === version &&
+              now - cached.fetchedAt < TTL_MS &&
+              Array.isArray(cached.items) &&
+              cached.items.length > 0
+            ) {
+              return { ok: true, items: cached.items };
+            }
+            const res = await gdlRpc.listMediaExtractors(profile, { limit: 10000 });
+            const items = Array.isArray(res.items) ? res.items : [];
+            if (items.length > 0) {
+              await browser.storage.local.set({
+                [cacheKey]: { profileId: profile.id, version, fetchedAt: now, items },
+              });
+            }
+            return { ok: true, items };
+          } catch (err) {
+            return { ok: false, error: err instanceof Error ? err.message : String(err) };
+          }
+        }
 
         case "INSPECT_MEDIA": {
           const settings = await getSettings();

@@ -7,6 +7,7 @@ import type {
   AddMediaResult,
   MediaInfo,
   MediaStatus,
+  MediaExtractorListResult,
   ServerProfile,
 } from "./types";
 
@@ -132,6 +133,12 @@ export const gdlRpc = {
 
   getMediaStatus: (p: ServerProfile, timeoutMs = 2500) =>
     rpcCall<MediaStatus>(p, "gdl.getMediaStatus", [], timeoutMs),
+
+  listMediaExtractors: (
+    p: ServerProfile,
+    req: { query?: string; limit?: number; offset?: number } = { limit: 10000 },
+    timeoutMs = 15000,
+  ) => rpcCall<MediaExtractorListResult>(p, "gdl.listMediaExtractors", [req], timeoutMs),
 
   inspectMedia: (
     p: ServerProfile,

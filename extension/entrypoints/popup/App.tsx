@@ -20,6 +20,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import { formatBytes, formatEta, formatSpeed, getTaskDisplayName } from "../../lib/format";
+import { buildExtractorIndex, matchUrlAgainstExtractors } from "../../lib/mediaSites";
 import {
   getActiveProfile,
   getSettings,
@@ -52,6 +53,7 @@ export function App() {
   const [adding, setAdding] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [mediaStatus, setMediaStatus] = useState<MediaStatus | null>(null);
+  const [mediaExtractors, setMediaExtractors] = useState<string[]>([]);
   const [activeTabUrl, setActiveTabUrl] = useState<string>("");
   const [activeTabCookieStoreId, setActiveTabCookieStoreId] = useState<string | undefined>(undefined);
   const [mediaInfo, setMediaInfo] = useState<MediaInfo | null>(null);
@@ -82,6 +84,15 @@ export function App() {
     }
     if (mResp && "status" in mResp && mResp.ok && mResp.status) {
       setMediaStatus(mResp.status);
+      if (mResp.status.enabled && mResp.status.ytdlpFound) {
+        const extResp = await sendMsg<{ ok: boolean; items?: string[] }>({
+          type: "GET_MEDIA_EXTRACTORS",
+          ytdlpVersion: mResp.status.ytdlpVersion,
+        }).catch(() => ({ ok: false as const }));
+        if (extResp && "items" in extResp && extResp.ok && Array.isArray(extResp.items)) {
+          setMediaExtractors(extResp.items);
+        }
+      }
     }
   }, []);
 
@@ -99,6 +110,11 @@ export function App() {
   };
 
   const activeProfile = settings ? getActiveProfile(settings) : null;
+  const extractorIndex = useMemo(() => buildExtractorIndex(mediaExtractors), [mediaExtractors]);
+  const supportedMediaSite = useMemo(
+    () => matchUrlAgainstExtractors(activeTabUrl, extractorIndex),
+    [activeTabUrl, extractorIndex],
+  );
   const captureOn = settings ? isCaptureActive(settings) : false;
   const pausedMinsLeft =
     settings?.interception.pausedUntil && settings.interception.pausedUntil > Date.now()
@@ -445,8 +461,11 @@ export function App() {
         )}
       </form>
 
-      {/* Media Grabber (yt-dlp) for Current Tab */}
-      {snapshot?.online && mediaStatus?.enabled && mediaStatus.ytdlpFound && activeTabUrl && (
+      {/* Media Grabber (yt-dlp) for Current Tab (supported media sites only) */}
+      {snapshot?.online &&
+        mediaStatus?.enabled &&
+        mediaStatus.ytdlpFound &&
+        (supportedMediaSite || mediaInfo) && (
         <div
           className="px-3.5 py-2 border-b space-y-2"
           style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
@@ -456,9 +475,7 @@ export function App() {
               <div className="flex items-center gap-1.5 min-w-0 text-[11px]" style={{ color: "var(--muted)" }}>
                 <Film className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent)" }} />
                 <span className="truncate">
-                  {/youtube\.com|youtu\.be/i.test(activeTabUrl)
-                    ? "YouTube video detected"
-                    : "Grab video/audio from this tab"}
+                  {supportedMediaSite?.label ?? "Media detected on this tab"}
                 </span>
               </div>
               <button

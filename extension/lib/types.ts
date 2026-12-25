@@ -198,6 +198,12 @@ export interface AddMediaResult {
   filename: string;
 }
 
+export interface MediaExtractorListResult {
+  total: number;
+  filtered: number;
+  items: string[];
+}
+
 export type RuntimeMessage =
   | { type: "GET_SNAPSHOT" }
   | { type: "TEST_CONNECTION"; profile: ServerProfile }
@@ -237,5 +243,6 @@ export type RuntimeMessage =
   | { type: "REFRESH_MENUS" }
   | { type: "OPEN_BATCH_FOR_ACTIVE_TAB" }
   | { type: "GET_MEDIA_STATUS" }
+  | { type: "GET_MEDIA_EXTRACTORS"; ytdlpVersion?: string }
   | { type: "INSPECT_MEDIA"; url: string; cookieStoreId?: string }
   | { type: "ADD_MEDIA"; payload: AddMediaPayload; cookieStoreId?: string };
