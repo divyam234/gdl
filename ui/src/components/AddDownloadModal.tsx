@@ -16,6 +16,7 @@ import {
 import {
   Download,
   FileUp,
+  Film,
   FolderTree,
   Info,
   Layers,
@@ -32,10 +33,11 @@ import {
   useCategories,
   useDownloadMutations,
   useGlobalOptions,
+  useMediaStatus,
 } from "../hooks/useGdl";
 import { uiActions } from "../store/uiStore";
 import { formatBytes } from "../lib/format";
-import type { TorrentInspectResult } from "../lib/rpc";
+import type { MediaInfo, TorrentInspectResult } from "../lib/rpc";
 import { buildSelectFileSpec, TorrentFileTree } from "./TorrentFileTree";
 
 interface AddDownloadModalProps {
@@ -47,7 +49,8 @@ type ComposerMode = "urls" | "mirrors" | "file";
 export function AddDownloadModal({ open }: AddDownloadModalProps) {
   const { data: globalOpts } = useGlobalOptions();
   const { data: categories = [] } = useCategories();
-  const { addUri, addMetalink, addTorrent, inspectTorrent } = useDownloadMutations();
+  const { data: mediaStatus } = useMediaStatus();
+  const { addUri, addMetalink, addTorrent, inspectTorrent, inspectMedia, addMedia } = useDownloadMutations();
 
   const [mode, setMode] = useState<ComposerMode>("urls");
   const [urisText, setUrisText] = useState("");
@@ -60,6 +63,10 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
   const [inspectedSource, setInspectedSource] = useState<string | null>(null);
   const [selectedFileIndices, setSelectedFileIndices] = useState<Set<number>>(() => new Set());
   const [inspectError, setInspectError] = useState<string | null>(null);
+  const [inspectedMedia, setInspectedMedia] = useState<MediaInfo | null>(null);
+  const [inspectedMediaUrl, setInspectedMediaUrl] = useState<string | null>(null);
+  const [selectedFormatId, setSelectedFormatId] = useState<string>("");
+  const [mediaInspectError, setMediaInspectError] = useState<string | null>(null);
   const [dir, setDir] = useState("");
   const [out, setOut] = useState("");
   const [category, setCategory] = useState("");
@@ -139,6 +146,42 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
       ? inspectedTorrent
       : null;
 
+  const singleHttpUrl =
+    !pendingTorrent &&
+    parsedLines.length === 1 &&
+    !singleTorrentUrl &&
+    /^https?:\/\//i.test(parsedLines[0])
+      ? parsedLines[0]
+      : null;
+
+  const activeMedia =
+    inspectedMedia && singleHttpUrl && inspectedMediaUrl === singleHttpUrl
+      ? inspectedMedia
+      : null;
+
+  const selectedMediaFormat =
+    activeMedia?.formats.find((f) => f.id === selectedFormatId) ??
+    activeMedia?.formats[0] ??
+    null;
+
+  const runMediaInspect = async (targetUrl: string) => {
+    setMediaInspectError(null);
+    try {
+      const info = await inspectMedia.mutateAsync({ url: targetUrl });
+      setInspectedMedia(info);
+      setInspectedMediaUrl(targetUrl);
+      setSelectedFormatId(info.formats[0]?.id ?? "");
+      if (!out.trim() && info.filenameBase) {
+        setOut(info.filenameBase);
+      }
+    } catch (err) {
+      setInspectedMedia(null);
+      setInspectedMediaUrl(null);
+      setSelectedFormatId("");
+      setMediaInspectError(err instanceof Error ? err.message : "Failed to inspect media");
+    }
+  };
+
   const runInspect = async (source: string) => {
     setInspectError(null);
     try {
@@ -209,6 +252,32 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
         setOut("");
         setSelectFile("");
         setCategory("");
+        uiActions.setAddModalOpen(false);
+      } catch {
+        // toast handled by mutation
+      }
+      return;
+    }
+
+    if (activeMedia && selectedMediaFormat) {
+      try {
+        await addMedia.mutateAsync({
+          url: activeMedia.webpageUrl,
+          title: activeMedia.title,
+          filename: out.trim() || activeMedia.filenameBase,
+          dir: dir.trim() || undefined,
+          category: category.trim() || undefined,
+          formatId: selectedMediaFormat.id,
+          format: selectedMediaFormat,
+          paused: startPaused,
+        });
+        setUrisText("");
+        setOut("");
+        setCategory("");
+        setInspectedMedia(null);
+        setInspectedMediaUrl(null);
+        setSelectedFormatId("");
+        setMediaInspectError(null);
         uiActions.setAddModalOpen(false);
       } catch {
         // toast handled by mutation
@@ -513,6 +582,17 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
                       {activeInspection ? "Re-inspect Files" : "Inspect Files"}
                     </Button>
                   )}
+                  {mediaStatus?.enabled && mediaStatus.ytdlpFound && singleHttpUrl && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      isPending={inspectMedia.isPending}
+                      onPress={() => void runMediaInspect(singleHttpUrl)}
+                    >
+                      <Film className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      {activeMedia ? "Re-inspect Media" : "Inspect Media"}
+                    </Button>
+                  )}
                   <Button
                     size="sm"
                     variant="secondary"
@@ -566,6 +646,105 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
                     maxHeightClass="max-h-[280px]"
                     ariaLabel={`Files in ${activeInspection.name}`}
                   />
+                </div>
+              )}
+              {mediaInspectError && (
+                <div className="rounded-xl border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-3.5 py-2.5 text-xs text-[var(--danger)]">
+                  {mediaInspectError}
+                </div>
+              )}
+              {activeMedia && (
+                <div className="space-y-3 rounded-xl border border-[var(--accent)]/35 bg-[var(--accent)]/6 p-3.5">
+                  <div className="flex items-start gap-3">
+                    {activeMedia.thumbnail && (
+                      <img
+                        src={activeMedia.thumbnail}
+                        alt=""
+                        className="h-14 w-24 shrink-0 rounded-lg border border-[var(--border)] object-cover"
+                      />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="line-clamp-2 text-xs font-semibold text-[var(--foreground)]">
+                        {activeMedia.title}
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--muted)]">
+                        {activeMedia.uploader && <span>{activeMedia.uploader}</span>}
+                        {activeMedia.extractorKey && (
+                          <span className="rounded bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10px]">
+                            {activeMedia.extractorKey}
+                          </span>
+                        )}
+                        {activeMedia.duration ? (
+                          <span className="font-mono">
+                            {Math.floor(activeMedia.duration / 60)}:
+                            {String(Math.floor(activeMedia.duration % 60)).padStart(2, "0")}
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInspectedMedia(null);
+                        setInspectedMediaUrl(null);
+                        setSelectedFormatId("");
+                      }}
+                      className="text-[11px] text-[var(--muted)] hover:text-[var(--foreground)]"
+                    >
+                      Clear
+                    </button>
+                  </div>
+
+                  {activeMedia.formats.length > 0 ? (
+                    <div className="space-y-1.5">
+                      <Label
+                        htmlFor="gdl-media-format"
+                        className="text-[11px] font-medium text-[var(--muted)]"
+                      >
+                        Format (all video options include audio)
+                      </Label>
+                      <Select
+                        fullWidth
+                        variant="secondary"
+                        aria-label="Media format"
+                        value={selectedMediaFormat?.id ?? ""}
+                        onChange={(val) => {
+                          if (val != null) setSelectedFormatId(String(val));
+                        }}
+                      >
+                        <Select.Trigger id="gdl-media-format" className="font-mono text-xs">
+                          <Select.Value />
+                          <Select.Indicator />
+                        </Select.Trigger>
+                        <Select.Popover>
+                          <ListBox>
+                            {activeMedia.formats.map((f) => (
+                              <ListBox.Item
+                                key={f.id}
+                                id={f.id}
+                                textValue={f.label}
+                                className="font-mono text-xs"
+                              >
+                                {f.label}
+                                <ListBox.ItemIndicator />
+                              </ListBox.Item>
+                            ))}
+                          </ListBox>
+                        </Select.Popover>
+                      </Select>
+                      {selectedMediaFormat?.needsMerge && (
+                        <div className="text-[10px] text-[var(--muted)]">
+                          Downloads video &amp; audio via gdl and auto-merges into{" "}
+                          <code className="font-mono">.{selectedMediaFormat.ext}</code> (
+                          {selectedMediaFormat.remuxEngine || "pure-go"})
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="text-xs text-[var(--warning)]">
+                      No direct downloadable formats with audio were found for this URL.
+                    </div>
+                  )}
                 </div>
               )}
             </div>

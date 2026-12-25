@@ -30,6 +30,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   showBadge: true,
   showNotifications: true,
   defaultSplit: 16,
+  youtubeButton: true,
 };
 
 export async function getSettings(): Promise<ExtensionSettings> {

@@ -3,6 +3,10 @@ import type {
   Aria2TaskStatus,
   Aria2Version,
   GdlCategory,
+  AddMediaPayload,
+  AddMediaResult,
+  MediaInfo,
+  MediaStatus,
   ServerProfile,
 } from "./types";
 
@@ -125,4 +129,16 @@ export const gdlRpc = {
 
   purgeDownloadResult: (p: ServerProfile) =>
     rpcCall<string>(p, "aria2.purgeDownloadResult", []),
+
+  getMediaStatus: (p: ServerProfile, timeoutMs = 2500) =>
+    rpcCall<MediaStatus>(p, "gdl.getMediaStatus", [], timeoutMs),
+
+  inspectMedia: (
+    p: ServerProfile,
+    req: { url: string; cookies?: string; userAgent?: string },
+    timeoutMs = 45000,
+  ) => rpcCall<MediaInfo>(p, "gdl.inspectMedia", [req], timeoutMs),
+
+  addMedia: (p: ServerProfile, payload: AddMediaPayload, timeoutMs = 15000) =>
+    rpcCall<AddMediaResult>(p, "gdl.addMedia", [payload], timeoutMs),
 };

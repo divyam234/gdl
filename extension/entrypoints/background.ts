@@ -867,6 +867,65 @@ export default defineBackground(() => {
           }
           return { ok: false, error: "No active tab" };
         }
+
+        case "GET_MEDIA_STATUS": {
+          const settings = await getSettings();
+          const profile = getActiveProfile(settings);
+          try {
+            const status = await gdlRpc.getMediaStatus(profile);
+            return { ok: true, status };
+          } catch (err) {
+            return { ok: false, error: err instanceof Error ? err.message : String(err) };
+          }
+        }
+
+        case "INSPECT_MEDIA": {
+          const settings = await getSettings();
+          const profile = getActiveProfile(settings);
+          try {
+            let cookies: string | undefined;
+            if (settings.interception.forwardCookies) {
+              cookies = await buildCookieHeader(msg.url, msg.cookieStoreId, msg.url);
+            }
+            const info = await gdlRpc.inspectMedia(profile, {
+              url: msg.url,
+              cookies,
+              userAgent: navigator.userAgent,
+            });
+            return { ok: true, info };
+          } catch (err) {
+            return { ok: false, error: err instanceof Error ? err.message : String(err) };
+          }
+        }
+
+        case "ADD_MEDIA": {
+          const settings = await getSettings();
+          const profile = getActiveProfile(settings);
+          try {
+            const payload = { ...msg.payload };
+            if (settings.interception.forwardCookies && !payload.cookies && payload.url) {
+              payload.cookies = await buildCookieHeader(payload.url, msg.cookieStoreId, payload.url);
+            }
+            if (!payload.userAgent) {
+              payload.userAgent = navigator.userAgent;
+            }
+            const result = await gdlRpc.addMedia(profile, payload);
+            if (settings.showNotifications) {
+              browser.notifications.create({
+                type: "basic",
+                iconUrl: browser.runtime.getURL("/icon/128.png"),
+                title: "Sent media to gdl",
+                message: result.merged
+                  ? `${result.filename} (auto-merging audio + video)`
+                  : result.filename,
+              });
+            }
+            await refreshBadge();
+            return { ok: true, result };
+          } catch (err) {
+            return { ok: false, error: err instanceof Error ? err.message : String(err) };
+          }
+        }
       }
     })();
   });

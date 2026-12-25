@@ -6,6 +6,8 @@ import {
   gdlRpc,
   type GdlCategory,
   type GdlTaskEditPayload,
+  type AddMediaPayload,
+  type MediaConfigPatch,
   type RpcConfig,
 } from "../lib/rpc";
 import { uiActions, uiStore } from "../store/uiStore";
@@ -137,6 +139,28 @@ export function useCategories() {
     queryKey: ["gdl", "categories", cfg.url, cfg.secret],
     queryFn: ({ signal }) => gdlRpc.listCategories(cfg, signal),
     staleTime: 10_000,
+    retry: 1,
+  });
+}
+
+export function useMediaStatus() {
+  const cfg = useRpcConfig();
+  return useQuery({
+    queryKey: ["gdl", "mediaStatus", cfg.url, cfg.secret],
+    queryFn: ({ signal }) => gdlRpc.getMediaStatus(cfg, signal),
+    staleTime: 10_000,
+    retry: 1,
+  });
+}
+
+export function useMediaExtractors(query: string, enabled: boolean) {
+  const cfg = useRpcConfig();
+  return useQuery({
+    queryKey: ["gdl", "mediaExtractors", query, cfg.url, cfg.secret],
+    queryFn: ({ signal }) =>
+      gdlRpc.listMediaExtractors(cfg, { query, limit: 300, offset: 0 }, signal),
+    enabled,
+    staleTime: 60_000,
     retry: 1,
   });
 }
@@ -387,6 +411,58 @@ export function useDownloadMutations() {
     onError: (err: Error) => toast.error(err.message),
   });
 
+  const setMediaConfig = useMutation({
+    mutationFn: (patch: MediaConfigPatch) => gdlRpc.setMediaConfig(cfg, patch),
+    onSuccess: () => {
+      toast.success("Media extractor settings saved");
+      void qc.invalidateQueries({ queryKey: ["gdl", "mediaStatus"] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const installYtdlp = useMutation({
+    mutationFn: () => gdlRpc.installYtdlp(cfg),
+    onSuccess: (res) => {
+      toast.success(
+        res.install.updated
+          ? `yt-dlp ${res.install.version || "latest"} installed & verified`
+          : `yt-dlp ${res.install.version || ""} is already up to date`,
+      );
+      void qc.invalidateQueries({ queryKey: ["gdl", "mediaStatus"] });
+      void qc.invalidateQueries({ queryKey: ["gdl", "mediaExtractors"] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const inspectMedia = useMutation({
+    mutationFn: (req: {
+      url: string;
+      cookies?: string;
+      userAgent?: string;
+      headers?: Record<string, string>;
+    }) => gdlRpc.inspectMedia(cfg, req),
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const addMedia = useMutation({
+    mutationFn: (payload: AddMediaPayload) => gdlRpc.addMedia(cfg, payload),
+    onSuccess: (res) => {
+      uiActions.pushEngineEvent(
+        "QUEUE",
+        res.merged
+          ? `Queued media ${res.filename} (auto-remux via ${res.remuxEngine || "pure-go"})`
+          : `Queued media ${res.filename}`,
+      );
+      toast.success(
+        res.merged
+          ? `Queued ${res.filename} (will auto-merge audio + video)`
+          : `Queued ${res.filename}`,
+      );
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
   return {
     addUri,
     addMetalink,
@@ -409,5 +485,9 @@ export function useDownloadMutations() {
     deleteTask,
     pruneMissing,
     retryTask,
+    setMediaConfig,
+    installYtdlp,
+    inspectMedia,
+    addMedia,
   };
 }

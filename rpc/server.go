@@ -24,6 +24,7 @@ import (
 	"github.com/divyam234/gdl/checksum"
 	"github.com/divyam234/gdl/compat"
 	"github.com/divyam234/gdl/engine"
+	"github.com/divyam234/gdl/media"
 	"github.com/divyam234/gdl/protocol"
 )
 
@@ -43,6 +44,9 @@ type Server struct {
 
 	wsMu      sync.Mutex
 	wsClients map[*wsClient]struct{}
+	media       *media.Service
+	mediaMu     sync.Mutex
+	mediaMerges map[string]*pendingMediaMerge
 }
 
 type wsClient struct {
@@ -87,8 +91,16 @@ func NewServer(mgr *gdl.Manager, opts Options) *Server {
 		uiHandler:       opts.UIHandler,
 		version:         ver,
 		wsClients:       make(map[*wsClient]struct{}),
+		media:           media.NewService(""),
+		mediaMerges:     make(map[string]*pendingMediaMerge),
 	}
 	mgr.AddEventListener(s.BroadcastNotification)
+	if st := mgr.Store(); st != nil {
+		if opts, err := st.GetOptions(); err == nil {
+			s.media.LoadFromOptions(opts)
+		}
+	}
+	mgr.AddEventListener(s.onMediaTrackEvent)
 	return s
 }
 
@@ -305,6 +317,7 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 			"system.multicall", "system.listMethods", "system.listNotifications",
 			"gdl.getTelemetry", "gdl.tellTaskDetail", "gdl.exportConfig",
 			"gdl.listCategories", "gdl.saveCategory", "gdl.deleteCategory", "gdl.editTask", "gdl.deleteTask", "gdl.pruneMissing", "gdl.selectFiles", "gdl.inspectTorrent", "gdl.retryTask",
+			"gdl.getMediaStatus", "gdl.setMediaConfig", "gdl.installYtdlp", "gdl.listMediaExtractors", "gdl.inspectMedia", "gdl.addMedia",
 		}
 	case "system.listNotifications":
 		result = []string{
@@ -337,6 +350,18 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 		result, err = s.methodInspectTorrent(params)
 	case "gdl.retryTask":
 		result, err = s.methodRetryTask(params)
+	case "gdl.getMediaStatus":
+		result = s.methodGetMediaStatus()
+	case "gdl.setMediaConfig":
+		result, err = s.methodSetMediaConfig(params)
+	case "gdl.installYtdlp":
+		result, err = s.methodInstallYtdlp()
+	case "gdl.listMediaExtractors":
+		result, err = s.methodListMediaExtractors(params)
+	case "gdl.inspectMedia":
+		result, err = s.methodInspectMedia(params)
+	case "gdl.addMedia":
+		result, err = s.methodAddMedia(params)
 	default:
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "Method not found: " + req.Method}}
 	}

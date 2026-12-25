@@ -216,6 +216,106 @@ export interface GdlTaskEditPayload {
   seedTime?: string;
   btSequential?: boolean;
 }
+export interface MediaStatus {
+  enabled: boolean;
+  ytdlpFound: boolean;
+  ytdlpPath?: string;
+  ytdlpVersion?: string;
+  ytdlpManaged: boolean;
+  managedBinDir: string;
+  pureGoRemux: string[];
+  defaultSplit: number;
+}
+
+export interface MediaConfigPatch {
+  enabled?: boolean;
+  ytdlpPath?: string;
+  defaultSplit?: number;
+}
+
+export interface MediaInstallResponse {
+  install: {
+    path: string;
+    version: string;
+    asset: string;
+    sha256: string;
+    updated: boolean;
+  };
+  status: MediaStatus;
+}
+
+export interface MediaExtractorListResult {
+  total: number;
+  filtered: number;
+  items: string[];
+}
+
+export interface MediaTrackSpec {
+  formatId: string;
+  url: string;
+  ext: string;
+  filesize?: number;
+  headers?: Record<string, string>;
+}
+
+export interface MediaFormatOption {
+  id: string;
+  label: string;
+  kind: "video+audio" | "audio";
+  ext: string;
+  width?: number;
+  height?: number;
+  fps?: number;
+  vcodec?: string;
+  acodec?: string;
+  filesize?: number;
+  filesizeApprox?: boolean;
+  tbr?: number;
+  abr?: number;
+  needsMerge: boolean;
+  remuxEngine?: string;
+  videoTrack?: MediaTrackSpec;
+  audioTrack?: MediaTrackSpec;
+}
+
+export interface MediaInfo {
+  id: string;
+  title: string;
+  uploader?: string;
+  channel?: string;
+  duration?: number;
+  thumbnail?: string;
+  webpageUrl: string;
+  extractor?: string;
+  extractorKey?: string;
+  isLive?: boolean;
+  filenameBase: string;
+  formats: MediaFormatOption[];
+}
+
+export interface AddMediaPayload {
+  url?: string;
+  title?: string;
+  filename?: string;
+  dir?: string;
+  category?: string;
+  formatId?: string;
+  format?: MediaFormatOption;
+  cookies?: string;
+  userAgent?: string;
+  headers?: Record<string, string>;
+  split?: number;
+  paused?: boolean;
+}
+
+export interface AddMediaResult {
+  gid: string;
+  videoGid?: string;
+  audioGid?: string;
+  merged: boolean;
+  remuxEngine?: string;
+  filename: string;
+}
 
 export interface RpcConfig {
   url: string;
@@ -375,4 +475,28 @@ export const gdlRpc = {
 
   retryTask: (cfg: RpcConfig, gid: string) =>
     rpcCall<string>(cfg, "gdl.retryTask", [gid]),
+
+  getMediaStatus: (cfg: RpcConfig, signal?: AbortSignal) =>
+    rpcCall<MediaStatus>(cfg, "gdl.getMediaStatus", [], signal),
+
+  setMediaConfig: (cfg: RpcConfig, patch: MediaConfigPatch) =>
+    rpcCall<MediaStatus>(cfg, "gdl.setMediaConfig", [patch]),
+
+  installYtdlp: (cfg: RpcConfig) =>
+    rpcCall<MediaInstallResponse>(cfg, "gdl.installYtdlp", []),
+
+  listMediaExtractors: (
+    cfg: RpcConfig,
+    params: { query?: string; limit?: number; offset?: number } = {},
+    signal?: AbortSignal,
+  ) => rpcCall<MediaExtractorListResult>(cfg, "gdl.listMediaExtractors", [params], signal),
+
+  inspectMedia: (
+    cfg: RpcConfig,
+    req: { url: string; cookies?: string; userAgent?: string; headers?: Record<string, string> },
+    signal?: AbortSignal,
+  ) => rpcCall<MediaInfo>(cfg, "gdl.inspectMedia", [req], signal),
+
+  addMedia: (cfg: RpcConfig, payload: AddMediaPayload) =>
+    rpcCall<AddMediaResult>(cfg, "gdl.addMedia", [payload]),
 };

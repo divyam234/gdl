@@ -616,6 +616,18 @@ export function App() {
                     />
                     <span>Show desktop notification when downloads are sent to gdl</span>
                   </label>
+
+                  <label className="flex items-center gap-2.5 text-xs cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={settings.youtubeButton}
+                      onChange={(e) =>
+                        setSettings({ ...settings, youtubeButton: e.target.checked })
+                      }
+                      className="accent-blue-500"
+                    />
+                    <span>Show gdl download button &amp; format picker on YouTube video pages</span>
+                  </label>
                 </div>
               </div>
             )}

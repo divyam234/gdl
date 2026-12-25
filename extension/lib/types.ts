@@ -89,6 +89,7 @@ export interface ExtensionSettings {
   showBadge: boolean;
   showNotifications: boolean;
   defaultSplit: number;
+  youtubeButton: boolean;
 }
 
 export interface PendingCapture {
@@ -124,6 +125,77 @@ export interface QueueSnapshot {
   waiting: Aria2TaskStatus[];
   stopped: Aria2TaskStatus[];
   categories: GdlCategory[];
+}
+
+export interface MediaStatus {
+  enabled: boolean;
+  ytdlpFound: boolean;
+  ytdlpPath?: string;
+  ytdlpVersion?: string;
+  ytdlpManaged: boolean;
+  defaultSplit: number;
+}
+
+export interface MediaTrackSpec {
+  formatId: string;
+  url: string;
+  ext: string;
+  filesize?: number;
+  headers?: Record<string, string>;
+}
+
+export interface MediaFormatOption {
+  id: string;
+  label: string;
+  kind: "video+audio" | "audio";
+  ext: string;
+  width?: number;
+  height?: number;
+  fps?: number;
+  vcodec?: string;
+  acodec?: string;
+  filesize?: number;
+  filesizeApprox?: boolean;
+  needsMerge: boolean;
+  remuxEngine?: string;
+  videoTrack?: MediaTrackSpec;
+  audioTrack?: MediaTrackSpec;
+}
+
+export interface MediaInfo {
+  id: string;
+  title: string;
+  uploader?: string;
+  duration?: number;
+  thumbnail?: string;
+  webpageUrl: string;
+  extractor?: string;
+  extractorKey?: string;
+  filenameBase: string;
+  formats: MediaFormatOption[];
+}
+
+export interface AddMediaPayload {
+  url?: string;
+  title?: string;
+  filename?: string;
+  dir?: string;
+  category?: string;
+  formatId?: string;
+  format?: MediaFormatOption;
+  cookies?: string;
+  userAgent?: string;
+  split?: number;
+  paused?: boolean;
+}
+
+export interface AddMediaResult {
+  gid: string;
+  videoGid?: string;
+  audioGid?: string;
+  merged: boolean;
+  remuxEngine?: string;
+  filename: string;
 }
 
 export type RuntimeMessage =
@@ -163,4 +235,7 @@ export type RuntimeMessage =
   | { type: "GET_BATCH_SESSION"; id: string }
   | { type: "SET_CAPTURE_ENABLED"; enabled: boolean; pauseMinutes?: number | null }
   | { type: "REFRESH_MENUS" }
-  | { type: "OPEN_BATCH_FOR_ACTIVE_TAB" };
+  | { type: "OPEN_BATCH_FOR_ACTIVE_TAB" }
+  | { type: "GET_MEDIA_STATUS" }
+  | { type: "INSPECT_MEDIA"; url: string; cookieStoreId?: string }
+  | { type: "ADD_MEDIA"; payload: AddMediaPayload; cookieStoreId?: string };

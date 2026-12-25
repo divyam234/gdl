@@ -16,6 +16,7 @@ import {
   Cpu,
   Database,
   Download,
+  Film,
   Gauge,
   Globe,
   HardDrive,
@@ -40,12 +41,14 @@ import {
 } from "../hooks/useGdl";
 import { parseAria2Conf } from "../lib/format";
 import { PALETTES, uiActions, uiStore } from "../store/uiStore";
+import { MediaSettingsSection } from "../components/MediaSettingsSection";
 
 export type SettingsCategory =
   | "appearance"
   | "categories"
   | "engine"
   | "bittorrent"
+  | "media"
   | "bandwidth"
   | "network"
   | "rpc"
@@ -57,6 +60,7 @@ const VALID_CATEGORIES = new Set<SettingsCategory>([
   "categories",
   "engine",
   "bittorrent",
+  "media",
   "bandwidth",
   "network",
   "rpc",
@@ -88,7 +92,7 @@ interface OptionField {
 }
 
 const CATEGORY_FIELDS: Record<
-  Exclude<SettingsCategory, "appearance" | "rpc" | "categories">,
+  Exclude<SettingsCategory, "appearance" | "rpc" | "categories" | "media">,
   OptionField[]
 > = {
   engine: [
@@ -296,6 +300,7 @@ const CATEGORIES: Array<{
   { id: "categories", label: "Categories", icon: Tag },
   { id: "engine", label: "Engine & Conns", icon: Cpu },
   { id: "bittorrent", label: "BitTorrent", icon: Magnet },
+  { id: "media", label: "Media Extractor", icon: Film },
   { id: "bandwidth", label: "Bandwidth & Queue", icon: Gauge },
   { id: "network", label: "Network, TLS & Proxy", icon: Globe },
   { id: "rpc", label: "RPC & Auth", icon: Server },
@@ -804,7 +809,9 @@ export function SettingsSectionPage() {
             </section>
           )}
 
-          {activeCat !== "appearance" && activeCat !== "rpc" && activeCat !== "categories" && (
+          {activeCat === "media" && <MediaSettingsSection />}
+
+          {activeCat !== "appearance" && activeCat !== "rpc" && activeCat !== "categories" && activeCat !== "media" && (
             <section className="gdl-card space-y-4 p-5">
               <div>
                 <h2 className="text-sm font-semibold">

@@ -5,6 +5,8 @@ import {
   ClipboardPaste,
   Clock,
   ExternalLink,
+  Download,
+  Film,
   Layers,
   Pause,
   Play,
@@ -28,6 +30,9 @@ import { applyTheme } from "../../lib/theme";
 import type {
   Aria2TaskStatus,
   ExtensionSettings,
+  AddMediaResult,
+  MediaInfo,
+  MediaStatus,
   QueueSnapshot,
   RuntimeMessage,
 } from "../../lib/types";
@@ -46,6 +51,13 @@ export function App() {
   const [selectedCategory, setSelectedCategory] = useState("");
   const [adding, setAdding] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [mediaStatus, setMediaStatus] = useState<MediaStatus | null>(null);
+  const [activeTabUrl, setActiveTabUrl] = useState<string>("");
+  const [activeTabCookieStoreId, setActiveTabCookieStoreId] = useState<string | undefined>(undefined);
+  const [mediaInfo, setMediaInfo] = useState<MediaInfo | null>(null);
+  const [selectedMediaFormatId, setSelectedMediaFormatId] = useState<string>("");
+  const [mediaLoading, setMediaLoading] = useState(false);
+  const [mediaDownloading, setMediaDownloading] = useState(false);
 
   const loadAll = useCallback(async () => {
     const [cfg, snap] = await Promise.all([
@@ -55,6 +67,22 @@ export function App() {
     setSettings(cfg);
     applyTheme(cfg.theme);
     setSnapshot(snap);
+    const [tabs, mResp] = await Promise.all([
+      browser.tabs.query({ active: true, currentWindow: true }),
+      sendMsg<{ ok: boolean; status?: MediaStatus }>({ type: "GET_MEDIA_STATUS" }).catch(() => ({
+        ok: false,
+      })),
+    ]);
+    const currentTab = tabs[0];
+    if (currentTab?.url && /^https?:\/\//i.test(currentTab.url)) {
+      setActiveTabUrl(currentTab.url);
+      setActiveTabCookieStoreId(
+        (currentTab as { cookieStoreId?: string }).cookieStoreId,
+      );
+    }
+    if (mResp && "status" in mResp && mResp.ok && mResp.status) {
+      setMediaStatus(mResp.status);
+    }
   }, []);
 
   useEffect(() => {
@@ -125,6 +153,67 @@ export function App() {
       if (text) setUrlInput(text);
     } catch {
       showToast("err", "Clipboard access blocked");
+    }
+  };
+
+  const handleGrabCurrentTab = async () => {
+    if (!activeTabUrl) return;
+    setMediaLoading(true);
+    try {
+      const resp = await sendMsg<{ ok: boolean; info?: MediaInfo; error?: string }>({
+        type: "INSPECT_MEDIA",
+        url: activeTabUrl,
+        cookieStoreId: activeTabCookieStoreId,
+      });
+      if (!resp.ok || !resp.info) {
+        showToast("err", resp.error || "Could not extract media from this tab");
+        return;
+      }
+      setMediaInfo(resp.info);
+      setSelectedMediaFormatId(resp.info.formats[0]?.id ?? "");
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : "Media inspect failed");
+    } finally {
+      setMediaLoading(false);
+    }
+  };
+
+  const handleDownloadMedia = async () => {
+    if (!mediaInfo) return;
+    const chosen =
+      mediaInfo.formats.find((f) => f.id === selectedMediaFormatId) ?? mediaInfo.formats[0];
+    if (!chosen) return;
+    setMediaDownloading(true);
+    try {
+      const resp = await sendMsg<{ ok: boolean; result?: AddMediaResult; error?: string }>({
+        type: "ADD_MEDIA",
+        payload: {
+          url: mediaInfo.webpageUrl || activeTabUrl,
+          title: mediaInfo.title,
+          filename: mediaInfo.filenameBase,
+          category: selectedCategory || undefined,
+          formatId: chosen.id,
+          format: chosen,
+        },
+        cookieStoreId: activeTabCookieStoreId,
+      });
+      if (!resp.ok) {
+        showToast("err", resp.error || "Failed to queue media");
+        return;
+      }
+      showToast(
+        "ok",
+        resp.result?.merged
+          ? `Queued ${resp.result.filename} (auto-merging)`
+          : `Queued ${resp.result?.filename ?? "media"}`,
+      );
+      setMediaInfo(null);
+      const snap = await sendMsg<QueueSnapshot>({ type: "GET_SNAPSHOT" });
+      setSnapshot(snap);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : "Failed to queue media");
+    } finally {
+      setMediaDownloading(false);
     }
   };
 
@@ -360,6 +449,99 @@ export function App() {
           </div>
         )}
       </form>
+
+      {/* Media Grabber (yt-dlp) for Current Tab */}
+      {snapshot?.online && mediaStatus?.enabled && mediaStatus.ytdlpFound && activeTabUrl && (
+        <div
+          className="px-3.5 py-2 border-b space-y-2"
+          style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+        >
+          {!mediaInfo ? (
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0 text-[11px]" style={{ color: "var(--muted)" }}>
+                <Film className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                <span className="truncate">
+                  {/youtube\.com|youtu\.be/i.test(activeTabUrl)
+                    ? "YouTube video detected"
+                    : "Grab video/audio from this tab"}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={mediaLoading}
+                onClick={() => void handleGrabCurrentTab()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer disabled:opacity-50 shrink-0"
+                style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+              >
+                {mediaLoading ? "Inspecting…" : "Grab Media"}
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              <div className="flex items-start gap-2">
+                {mediaInfo.thumbnail && (
+                  <img
+                    src={mediaInfo.thumbnail}
+                    alt=""
+                    className="w-14 h-9 rounded object-cover shrink-0 border"
+                    style={{ borderColor: "var(--border)" }}
+                  />
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="text-[11px] font-semibold truncate" title={mediaInfo.title}>
+                    {mediaInfo.title}
+                  </div>
+                  <div className="text-[10px]" style={{ color: "var(--muted)" }}>
+                    {mediaInfo.extractorKey || "Media"} · Valid formats with audio
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMediaInfo(null)}
+                  className="text-[10px] px-1 cursor-pointer"
+                  style={{ color: "var(--muted)" }}
+                >
+                  ✕
+                </button>
+              </div>
+              {mediaInfo.formats.length > 0 ? (
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={selectedMediaFormatId}
+                    onChange={(e) => setSelectedMediaFormatId(e.target.value)}
+                    className="flex-1 min-w-0 rounded-md border px-2 py-1 text-[11px] font-mono outline-none"
+                    style={{
+                      backgroundColor: "var(--field)",
+                      borderColor: "var(--border)",
+                      color: "var(--fg)",
+                    }}
+                  >
+                    {mediaInfo.formats.map((f) => (
+                      <option key={f.id} value={f.id} style={{ backgroundColor: "var(--surface)" }}>
+                        {f.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={mediaDownloading}
+                    onClick={() => void handleDownloadMedia()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer disabled:opacity-50 shrink-0"
+                    style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+                  >
+                    <Download className="w-3 h-3" />
+                    {mediaDownloading ? "…" : "Save"}
+                  </button>
+                </div>
+              ) : (
+                <div className="text-[11px]" style={{ color: "var(--muted)" }}>
+                  No downloadable formats with audio found.
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Tabs + Global Queue Actions */}
       <div
