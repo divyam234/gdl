@@ -8,6 +8,8 @@ import {
   type GdlTaskEditPayload,
   type AddMediaPayload,
   type MediaConfigPatch,
+  type ExtractConfigPatch,
+  type ExtractTaskPayload,
   type RpcConfig,
 } from "../lib/rpc";
 import { uiActions, uiStore } from "../store/uiStore";
@@ -161,6 +163,16 @@ export function useMediaExtractors(query: string, enabled: boolean) {
       gdlRpc.listMediaExtractors(cfg, { query, limit: 300, offset: 0 }, signal),
     enabled,
     staleTime: 60_000,
+    retry: 1,
+  });
+}
+
+export function useExtractConfig() {
+  const cfg = useRpcConfig();
+  return useQuery({
+    queryKey: ["gdl", "extractConfig", cfg.url, cfg.secret],
+    queryFn: ({ signal }) => gdlRpc.getExtractConfig(cfg, signal),
+    staleTime: 10_000,
     retry: 1,
   });
 }
@@ -463,6 +475,30 @@ export function useDownloadMutations() {
     onError: (err: Error) => toast.error(err.message),
   });
 
+  const setExtractConfig = useMutation({
+    mutationFn: (patch: ExtractConfigPatch) => gdlRpc.setExtractConfig(cfg, patch),
+    onSuccess: () => {
+      toast.success("Archive extractor settings saved");
+      void qc.invalidateQueries({ queryKey: ["gdl", "extractConfig"] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const extractTask = useMutation({
+    mutationFn: (payload: ExtractTaskPayload) => gdlRpc.extractTask(cfg, payload),
+    onSuccess: (res) => {
+      uiActions.pushEngineEvent(
+        "OPT",
+        `Extracted ${res.filesExtracted} file(s) from ${res.format} into ${res.destDir}`,
+      );
+      toast.success(
+        `Extracted ${res.filesExtracted} file${res.filesExtracted === 1 ? "" : "s"} to ${res.destDir}`,
+      );
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
   return {
     addUri,
     addMetalink,
@@ -489,5 +525,7 @@ export function useDownloadMutations() {
     installYtdlp,
     inspectMedia,
     addMedia,
+    setExtractConfig,
+    extractTask,
   };
 }

@@ -13,6 +13,7 @@ import {
 } from "@heroui/react";
 import {
   Check,
+  Archive,
   Cpu,
   Database,
   Download,
@@ -42,6 +43,7 @@ import {
 import { parseAria2Conf } from "../lib/format";
 import { PALETTES, uiActions, uiStore } from "../store/uiStore";
 import { MediaSettingsSection } from "../components/MediaSettingsSection";
+import { ExtractSettingsSection } from "../components/ExtractSettingsSection";
 
 export type SettingsCategory =
   | "appearance"
@@ -49,6 +51,7 @@ export type SettingsCategory =
   | "engine"
   | "bittorrent"
   | "media"
+  | "extract"
   | "bandwidth"
   | "network"
   | "rpc"
@@ -61,6 +64,7 @@ const VALID_CATEGORIES = new Set<SettingsCategory>([
   "engine",
   "bittorrent",
   "media",
+  "extract",
   "bandwidth",
   "network",
   "rpc",
@@ -92,7 +96,7 @@ interface OptionField {
 }
 
 const CATEGORY_FIELDS: Record<
-  Exclude<SettingsCategory, "appearance" | "rpc" | "categories" | "media">,
+  Exclude<SettingsCategory, "appearance" | "rpc" | "categories" | "media" | "extract">,
   OptionField[]
 > = {
   engine: [
@@ -301,6 +305,7 @@ const CATEGORIES: Array<{
   { id: "engine", label: "Engine & Conns", icon: Cpu },
   { id: "bittorrent", label: "BitTorrent", icon: Magnet },
   { id: "media", label: "Media Extractor", icon: Film },
+  { id: "extract", label: "Archive Extractor", icon: Archive },
   { id: "bandwidth", label: "Bandwidth & Queue", icon: Gauge },
   { id: "network", label: "Network, TLS & Proxy", icon: Globe },
   { id: "rpc", label: "RPC & Auth", icon: Server },
@@ -811,7 +816,9 @@ export function SettingsSectionPage() {
 
           {activeCat === "media" && <MediaSettingsSection />}
 
-          {activeCat !== "appearance" && activeCat !== "rpc" && activeCat !== "categories" && activeCat !== "media" && (
+          {activeCat === "extract" && <ExtractSettingsSection />}
+
+          {activeCat !== "appearance" && activeCat !== "rpc" && activeCat !== "categories" && activeCat !== "media" && activeCat !== "extract" && (
             <section className="gdl-card space-y-4 p-5">
               <div>
                 <h2 className="text-sm font-semibold">

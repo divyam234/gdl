@@ -24,6 +24,7 @@ import (
 	"github.com/divyam234/gdl/checksum"
 	"github.com/divyam234/gdl/compat"
 	"github.com/divyam234/gdl/engine"
+	"github.com/divyam234/gdl/extract"
 	"github.com/divyam234/gdl/media"
 	"github.com/divyam234/gdl/protocol"
 )
@@ -45,6 +46,7 @@ type Server struct {
 	wsMu      sync.Mutex
 	wsClients map[*wsClient]struct{}
 	media *media.Service
+	extract *extract.Service
 }
 
 type wsClient struct {
@@ -90,11 +92,14 @@ func NewServer(mgr *gdl.Manager, opts Options) *Server {
 		version:         ver,
 		wsClients:       make(map[*wsClient]struct{}),
 		media:           media.NewService(""),
+		extract:         extract.NewService(),
 	}
 	mgr.AddEventListener(s.BroadcastNotification)
+	mgr.AddEventListener(s.onExtractTaskEvent)
 	if st := mgr.Store(); st != nil {
 		if opts, err := st.GetOptions(); err == nil {
 			s.media.LoadFromOptions(opts)
+			s.extract.LoadFromOptions(opts)
 		}
 	}
 	return s
@@ -314,6 +319,7 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 			"gdl.getTelemetry", "gdl.tellTaskDetail", "gdl.exportConfig",
 			"gdl.listCategories", "gdl.saveCategory", "gdl.deleteCategory", "gdl.editTask", "gdl.deleteTask", "gdl.pruneMissing", "gdl.selectFiles", "gdl.inspectTorrent", "gdl.retryTask",
 			"gdl.getMediaStatus", "gdl.setMediaConfig", "gdl.installYtdlp", "gdl.listMediaExtractors", "gdl.inspectMedia", "gdl.addMedia",
+			"gdl.getExtractConfig", "gdl.setExtractConfig", "gdl.extractTask",
 		}
 	case "system.listNotifications":
 		result = []string{
@@ -358,6 +364,12 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 		result, err = s.methodInspectMedia(params)
 	case "gdl.addMedia":
 		result, err = s.methodAddMedia(params)
+	case "gdl.getExtractConfig":
+		result = s.methodGetExtractConfig()
+	case "gdl.setExtractConfig":
+		result, err = s.methodSetExtractConfig(params)
+	case "gdl.extractTask":
+		result, err = s.methodExtractTask(params)
 	default:
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "Method not found: " + req.Method}}
 	}

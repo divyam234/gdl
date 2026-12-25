@@ -1,0 +1,88 @@
+# gdl — JDownloader Parity Roadmap & Progress Tracker
+
+Living tracker for replacing JDownloader 2 with `gdl` (everything except CAPTCHA solving), keeping `gdl` fast, lean, `CGO_ENABLED=0`, and fully tested at every milestone.
+
+Legend: `[x]` Done & tested · `[/]` In progress · `[ ]` Pending
+
+---
+
+## Phase 1 — Post-Download Auto-Extraction (`extract/`)
+- [x] Pure-Go archive extractor package (`extract/`, powered by `github.com/mholt/archives` + `github.com/yeka/zip` fallback for encrypted ZIPs):
+  - [x] `.zip` (standard + AES-256/ZipCrypto encrypted/password-protected)
+  - [x] `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2`, `.tar.xz`/`.txz`, `.tar.zst`/`.tzst`, `.tar.lz4`/`.tlz4`, `.tar.br`/`.tbr`
+  - [x] `.7z` (pure-Go, password-aware) & `.rar` (pure-Go, password-aware + multi-part `.part1.rar` / `.r00` support)
+  - [x] Single-file decompression (`.gz`, `.bz2`, `.xz`, `.zst`, `.lz4`, `.br`)
+  - [x] Split-file joining (`.001`, `.002`, ...) with automatic chained archive extraction
+  - [x] Zip-slip / path-traversal protection (`SafeJoin`) & symlink skipping on all formats
+  - [x] Saved password list auto-try + per-task password override
+  - [x] Options: auto-extract on complete, extract into subfolder, delete archive files after verified extraction, overwrite policy
+- [x] Daemon & RPC integration (`rpc/extract.go`, `rpc/server.go`):
+  - [x] `gdl.getExtractConfig`, `gdl.setExtractConfig`, `gdl.extractTask`
+  - [x] Automatic hook on download completion + WebSocket events (`gdl.onExtractStart`, `gdl.onExtractComplete`, `gdl.onExtractError`)
+  - [x] SQLite persistence of extractor settings & password list
+- [x] Web UI integration (`ui/`):
+  - [x] Settings → **Archive Extractor** panel (toggle, subfolder, delete-after-extract, overwrite, password list)
+  - [x] Manual "Extract" action on completed archive tasks
+- [x] Tests: `go test -race ./extract ./rpc`, `go test -race .`, `bun run build`, `make build`
+
+---
+
+## Phase 2 — Media Playlists, Channels & Subtitles (`media/`, `rpc/`, `ui/`, `extension/`)
+- [ ] Playlist & channel inspection (`--flat-playlist` via `yt-dlp`) returning selectable item list with titles, durations, thumbnails
+- [ ] Batch-queue selected playlist items as a grouped download package
+- [ ] Subtitle track discovery & sidecar `.srt` / `.vtt` download + optional thumbnail download
+- [ ] Web UI & Extension playlist/subtitle picker UI
+- [ ] Tests: `go test -race ./media ./rpc` + extension tests
+
+---
+
+## Phase 3 — Packages, LinkGrabber Staging, Packagizer & Containers (`linkgrabber/`, `packagizer/`)
+- [ ] **Packages**: `packageId` / `packageName` grouping in `Manager` + SQLite + collapsible Package rows in Web UI (pause/resume/delete/extract whole package)
+- [ ] **LinkGrabber staging area**:
+  - [ ] `gdl.grabLinks`, `gdl.listGrabbed`, `gdl.updateGrabbed`, `gdl.confirmGrabbed`, `gdl.clearGrabbed`
+  - [ ] Pre-queue online/offline check + `HEAD` size/filename probe + deduplication + regex/size/extension filter
+  - [ ] Link-protector / pastebin / redirect-chain unwrapper
+  - [ ] Web UI **LinkGrabber** tab
+- [ ] **Packagizer rules**: Regex rules on URL / source URL / filename → auto-set dir, package name, priority, split, filename rewrite
+- [ ] **Link containers & Click'n'Load**:
+  - [ ] `.dlc`, `.ccf`, `.rsdf` container import
+  - [ ] Optional Click'n'Load HTTP endpoint (`127.0.0.1:9666/flash/addcrypted2`)
+- [ ] Tests: unit & race tests for packages, LinkGrabber, Packagizer, containers, and UI
+
+---
+
+## Phase 4 — Filehoster Plugins, Debrid & Account Manager (`hoster/`)
+- [ ] Pluggable pure-Go hoster resolver registry (`hoster.Resolve`)
+- [ ] Built-in hosters:
+  - [ ] Mega.nz (public files & folders + pure-Go AES-128-CTR decryption)
+  - [ ] MediaFire, Gofile, Pixeldrain, Buzzheavier, 1Fichier
+  - [ ] Google Drive (large-file virus-scan confirm bypass + folder listing)
+  - [ ] Dropbox, GitHub Releases
+- [ ] **Debrid / Multi-Hoster APIs**: Real-Debrid, AllDebrid, TorBox, Premiumize (link unrestrict + cached torrent lookup)
+- [ ] **Account Manager**: Per-host credentials / API keys / cookies stored in SQLite (masked over RPC), account verification & quota status, Web UI Accounts settings tab
+- [ ] Tests: httptest-backed resolver, Mega decryption, Debrid API, and Account Manager tests
+
+---
+
+## Phase 5 — Bandwidth Scheduler, Event Hooks & Proxy Pools (`scheduler/`, `events/`, `proxy/`)
+- [ ] **Bandwidth & Queue Scheduler**: Time-of-day / day-of-week speed limits and scheduled pause/resume windows (SQLite persisted + Web UI schedule editor)
+- [ ] **Event Hooks & Webhooks**: Configurable shell commands & HTTP webhooks on `onTaskComplete`, `onPackageComplete`, `onExtractComplete`, `onError` + opt-in queue-empty power action
+- [ ] **Proxy Pools & Rotation**: Named HTTP/HTTPS/SOCKS5 proxies with per-domain routing and automatic failover
+- [ ] Tests: scheduler tick/window tests, event hook tests, proxy routing tests
+
+---
+
+## Phase 6 — OS Clipboard Monitor & Remote Access
+- [ ] Opt-in desktop clipboard observer (`--watch-clipboard`) feeding matched URLs into LinkGrabber
+- [ ] Remote access improvements & docs (reverse-relay / Tailscale / multi-profile UX)
+- [ ] End-to-end verification & full regression suite
+
+---
+
+## Verification Log
+- **2026-12-25 — Phase 1 (Post-Download Auto-Extraction)**
+  - `go test -race -v ./extract` — **8/8 PASS** (zip + delete-after-extract, AES-256 encrypted zip + password list auto-try, Zip-Slip rejection, `.tar.gz`/`.tar.xz`/`.tar.zst`, single-file `.gz`/`.zst` decompression, `.001` split-file chained zip extraction, options round-trip, format/secondary-part detection)
+  - `go test -race -v ./rpc` — **20/20 PASS** (including `TestExtractRPC_ConfigRoundTrip` and `TestExtractRPC_AutoAndManualExtract`)
+  - `go test -race .` — **PASS**
+  - `(cd ui && bun run build)` — **PASS** (`vite build`, exit 0)
+  - `make build` (`CGO_ENABLED=0 -tags sqlite`) — **PASS** (`bin/gdl`, exit 0)

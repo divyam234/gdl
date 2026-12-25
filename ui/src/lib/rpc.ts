@@ -317,6 +317,50 @@ export interface AddMediaResult {
   filename: string;
 }
 
+export interface ExtractConfig {
+  enabled: boolean;
+  createSubdir: boolean;
+  deleteArchive: boolean;
+  overwrite: boolean;
+  passwords: string[];
+}
+
+export interface ExtractConfigPatch {
+  enabled?: boolean;
+  createSubdir?: boolean;
+  deleteArchive?: boolean;
+  overwrite?: boolean;
+  passwords?: string[];
+}
+
+export interface ExtractTaskPayload {
+  gid?: string;
+  path?: string;
+  destDir?: string;
+  createSubdir?: boolean;
+  deleteArchive?: boolean;
+  overwrite?: boolean;
+  password?: string;
+}
+
+export interface ExtractResult {
+  archivePath: string;
+  format: string;
+  destDir: string;
+  filesExtracted: number;
+  totalBytes: number;
+  archiveParts: string[];
+  deletedArchive: boolean;
+  passwordUsed: boolean;
+  durationMs: number;
+}
+
+const ARCHIVE_EXT_RE = /\.(zip|tar|tgz|tbz2|txz|tzst|tlz4|tbr|tar\.gz|tar\.bz2|tar\.xz|tar\.zst|tar\.lz4|tar\.br|7z|rar|gz|bz2|xz|zst|lz4|br|001)$/i;
+
+export function isArchiveFilename(name: string): boolean {
+  return ARCHIVE_EXT_RE.test(name.trim());
+}
+
 export interface RpcConfig {
   url: string;
   secret: string;
@@ -499,4 +543,13 @@ export const gdlRpc = {
 
   addMedia: (cfg: RpcConfig, payload: AddMediaPayload) =>
     rpcCall<AddMediaResult>(cfg, "gdl.addMedia", [payload]),
+
+  getExtractConfig: (cfg: RpcConfig, signal?: AbortSignal) =>
+    rpcCall<ExtractConfig>(cfg, "gdl.getExtractConfig", [], signal),
+
+  setExtractConfig: (cfg: RpcConfig, patch: ExtractConfigPatch) =>
+    rpcCall<ExtractConfig>(cfg, "gdl.setExtractConfig", [patch]),
+
+  extractTask: (cfg: RpcConfig, payload: ExtractTaskPayload) =>
+    rpcCall<ExtractResult>(cfg, "gdl.extractTask", [payload]),
 };

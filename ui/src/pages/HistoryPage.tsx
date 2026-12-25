@@ -4,6 +4,7 @@ import { useStore } from "@tanstack/react-store";
 import { Button, Chip, Tabs } from "@heroui/react";
 import {
   AlertTriangle,
+  Archive,
   CheckCircle2,
   Copy,
   History,
@@ -18,6 +19,7 @@ import {
   useStoppedDownloads,
 } from "../hooks/useGdl";
 import { extractFilename, extractHost, formatBytes } from "../lib/format";
+import { isArchiveFilename } from "../lib/rpc";
 import { uiActions, uiStore } from "../store/uiStore";
 
 type FilterMode = "all" | "complete" | "error";
@@ -25,7 +27,7 @@ type FilterMode = "all" | "complete" | "error";
 export function HistoryPage() {
   const navigate = useNavigate();
   const { data: stopped = [] } = useStoppedDownloads();
-  const { retryTask, purgeStopped, pruneMissing } = useDownloadMutations();
+  const { retryTask, purgeStopped, pruneMissing, extractTask } = useDownloadMutations();
   const searchQuery = useStore(uiStore, (s) => s.searchQuery);
   const [filter, setFilter] = useState<FilterMode>("all");
   const { data: categories = [] } = useCategories();
@@ -273,6 +275,18 @@ export function HistoryPage() {
                               }}
                             >
                               <Copy className="h-3.5 w-3.5" />
+                            </Button>
+                          )}
+                          {isOk && !isMissing && isArchiveFilename(name) && (
+                            <Button
+                              isIconOnly
+                              size="sm"
+                              variant="ghost"
+                              aria-label="Extract archive"
+                              isPending={extractTask.isPending}
+                              onPress={() => extractTask.mutate({ gid: task.gid })}
+                            >
+                              <Archive className="h-3.5 w-3.5 text-[var(--accent)]" />
                             </Button>
                           )}
                           <Button
