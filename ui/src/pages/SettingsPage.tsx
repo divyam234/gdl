@@ -33,6 +33,7 @@ import {
   Upload,
   Webhook,
   Wand2,
+  KeyRound,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -46,6 +47,7 @@ import { PALETTES, uiActions, uiStore } from "../store/uiStore";
 import { MediaSettingsSection } from "../components/MediaSettingsSection";
 import { ExtractSettingsSection } from "../components/ExtractSettingsSection";
 import { PackagizerSettingsSection } from "../components/PackagizerSettingsSection";
+import { AccountsSettingsSection } from "../components/AccountsSettingsSection";
 
 export type SettingsCategory =
   | "appearance"
@@ -55,6 +57,7 @@ export type SettingsCategory =
   | "media"
   | "extract"
   | "packagizer"
+  | "accounts"
   | "bandwidth"
   | "network"
   | "rpc"
@@ -69,6 +72,7 @@ const VALID_CATEGORIES = new Set<SettingsCategory>([
   "media",
   "extract",
   "packagizer",
+  "accounts",
   "bandwidth",
   "network",
   "rpc",
@@ -100,7 +104,7 @@ interface OptionField {
 }
 
 const CATEGORY_FIELDS: Record<
-  Exclude<SettingsCategory, "appearance" | "rpc" | "categories" | "media" | "extract" | "packagizer">,
+  Exclude<SettingsCategory, "appearance" | "rpc" | "categories" | "media" | "extract" | "packagizer" | "accounts">,
   OptionField[]
 > = {
   engine: [
@@ -311,6 +315,7 @@ const CATEGORIES: Array<{
   { id: "media", label: "Media Extractor", icon: Film },
   { id: "extract", label: "Archive Extractor", icon: Archive },
   { id: "packagizer", label: "Packagizer Rules", icon: Wand2 },
+  { id: "accounts", label: "Accounts & Debrid", icon: KeyRound },
   { id: "bandwidth", label: "Bandwidth & Queue", icon: Gauge },
   { id: "network", label: "Network, TLS & Proxy", icon: Globe },
   { id: "rpc", label: "RPC & Auth", icon: Server },
@@ -825,7 +830,9 @@ export function SettingsSectionPage() {
 
           {activeCat === "packagizer" && <PackagizerSettingsSection />}
 
-          {activeCat !== "appearance" && activeCat !== "rpc" && activeCat !== "categories" && activeCat !== "media" && activeCat !== "extract" && activeCat !== "packagizer" && (
+          {activeCat === "accounts" && <AccountsSettingsSection />}
+
+          {activeCat !== "appearance" && activeCat !== "rpc" && activeCat !== "categories" && activeCat !== "media" && activeCat !== "extract" && activeCat !== "packagizer" && activeCat !== "accounts" && (
             <section className="gdl-card space-y-4 p-5">
               <div>
                 <h2 className="text-sm font-semibold">

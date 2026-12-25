@@ -449,6 +449,25 @@ export interface PackagizerRule {
   autoExtract?: boolean;
 }
 
+export interface HosterInfo {
+  name: string;
+  domains: string[];
+}
+
+export interface HosterAccount {
+  id?: string;
+  provider: string;
+  label: string;
+  username?: string;
+  password?: string;
+  apiKey?: string;
+  cookies?: string;
+  enabled: boolean;
+  status?: string;
+  quotaInfo?: string;
+  lastChecked?: number;
+}
+
 const ARCHIVE_EXT_RE = /\.(zip|tar|tgz|tbz2|txz|tzst|tlz4|tbr|tar\.gz|tar\.bz2|tar\.xz|tar\.zst|tar\.lz4|tar\.br|7z|rar|gz|bz2|xz|zst|lz4|br|001)$/i;
 
 export function isArchiveFilename(name: string): boolean {
@@ -694,4 +713,19 @@ export const gdlRpc = {
 
   removePackage: (cfg: RpcConfig, packageId: string) =>
     rpcCall<{ affected: number }>(cfg, "gdl.removePackage", [packageId]),
+
+  listHosters: (cfg: RpcConfig, signal?: AbortSignal) =>
+    rpcCall<HosterInfo[]>(cfg, "gdl.listHosters", [], signal),
+
+  listAccounts: (cfg: RpcConfig, signal?: AbortSignal) =>
+    rpcCall<HosterAccount[]>(cfg, "gdl.listAccounts", [], signal),
+
+  saveAccount: (cfg: RpcConfig, account: HosterAccount) =>
+    rpcCall<HosterAccount>(cfg, "gdl.saveAccount", [account]),
+
+  deleteAccount: (cfg: RpcConfig, id: string) =>
+    rpcCall<{ deleted: boolean }>(cfg, "gdl.deleteAccount", [id]),
+
+  verifyAccount: (cfg: RpcConfig, id: string) =>
+    rpcCall<HosterAccount>(cfg, "gdl.verifyAccount", [id]),
 };

@@ -25,6 +25,7 @@ import (
 	"github.com/divyam234/gdl/compat"
 	"github.com/divyam234/gdl/engine"
 	"github.com/divyam234/gdl/extract"
+	"github.com/divyam234/gdl/hoster"
 	"github.com/divyam234/gdl/linkgrabber"
 	"github.com/divyam234/gdl/packagizer"
 	"github.com/divyam234/gdl/media"
@@ -51,6 +52,7 @@ type Server struct {
 	extract *extract.Service
 	packagizer *packagizer.Service
 	grabber    *linkgrabber.Service
+	hoster     *hoster.Service
 }
 
 type wsClient struct {
@@ -98,6 +100,7 @@ func NewServer(mgr *gdl.Manager, opts Options) *Server {
 		media:           media.NewService(""),
 		extract:         extract.NewService(),
 		packagizer:      packagizer.NewService(),
+		hoster:          hoster.NewService(),
 	}
 	s.grabber = linkgrabber.NewService(s.packagizer)
 	mgr.AddEventListener(s.BroadcastNotification)
@@ -107,6 +110,7 @@ func NewServer(mgr *gdl.Manager, opts Options) *Server {
 			s.media.LoadFromOptions(opts)
 			s.extract.LoadFromOptions(opts)
 			s.packagizer.LoadFromOptions(opts)
+			s.hoster.Accounts.LoadFromOptions(opts)
 		}
 	}
 	return s
@@ -330,6 +334,7 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 			"gdl.grabLinks", "gdl.listGrabbed", "gdl.updateGrabbed", "gdl.removeGrabbed", "gdl.confirmGrabbed", "gdl.clearGrabbed", "gdl.importContainer",
 			"gdl.listPackagizerRules", "gdl.savePackagizerRule", "gdl.deletePackagizerRule",
 			"gdl.pausePackage", "gdl.resumePackage", "gdl.removePackage",
+			"gdl.listHosters", "gdl.resolveHoster", "gdl.listAccounts", "gdl.saveAccount", "gdl.deleteAccount", "gdl.verifyAccount",
 		}
 	case "system.listNotifications":
 		result = []string{
@@ -410,6 +415,18 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 		result, err = s.methodResumePackage(params)
 	case "gdl.removePackage":
 		result, err = s.methodRemovePackage(params)
+	case "gdl.listHosters":
+		result = s.methodListHosters()
+	case "gdl.resolveHoster":
+		result, err = s.methodResolveHoster(params)
+	case "gdl.listAccounts":
+		result = s.methodListAccounts()
+	case "gdl.saveAccount":
+		result, err = s.methodSaveAccount(params)
+	case "gdl.deleteAccount":
+		result, err = s.methodDeleteAccount(params)
+	case "gdl.verifyAccount":
+		result, err = s.methodVerifyAccount(params)
 	default:
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "Method not found: " + req.Method}}
 	}

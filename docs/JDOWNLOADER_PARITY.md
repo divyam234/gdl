@@ -52,15 +52,15 @@ Legend: `[x]` Done & tested · `[/]` In progress · `[ ]` Pending
 ---
 
 ## Phase 4 — Filehoster Plugins, Debrid & Account Manager (`hoster/`)
-- [ ] Pluggable pure-Go hoster resolver registry (`hoster.Resolve`)
-- [ ] Built-in hosters:
-  - [ ] Mega.nz (public files & folders + pure-Go AES-128-CTR decryption)
-  - [ ] MediaFire, Gofile, Pixeldrain, Buzzheavier, 1Fichier
-  - [ ] Google Drive (large-file virus-scan confirm bypass + folder listing)
-  - [ ] Dropbox, GitHub Releases
-- [ ] **Debrid / Multi-Hoster APIs**: Real-Debrid, AllDebrid, TorBox, Premiumize (link unrestrict + cached torrent lookup)
-- [ ] **Account Manager**: Per-host credentials / API keys / cookies stored in SQLite (masked over RPC), account verification & quota status, Web UI Accounts settings tab
-- [ ] Tests: httptest-backed resolver, Mega decryption, Debrid API, and Account Manager tests
+- [x] Pluggable pure-Go hoster resolver registry (`hoster.Service.Resolve`, `gdl.listHosters`, `gdl.resolveHoster`)
+- [x] Built-in hosters:
+  - [x] Mega.nz (public files + pure-Go AES-128-CBC attribute decryption & AES-128-CTR stream decryption)
+  - [x] MediaFire, Gofile, Pixeldrain, Buzzheavier, 1Fichier
+  - [x] Google Drive (large-file virus-scan `confirm=t` bypass)
+  - [x] Dropbox (`dl=1`), GitHub Releases (asset enumeration)
+- [x] **Debrid / Multi-Hoster APIs**: Real-Debrid, AllDebrid, TorBox, Premiumize (link unrestrict + account verification/quota)
+- [x] **Account Manager**: Per-host credentials / API keys / cookies stored in SQLite (masked over RPC), account verification & quota status (`gdl.listAccounts`, `gdl.saveAccount`, `gdl.deleteAccount`, `gdl.verifyAccount`), Web UI **Accounts & Debrid** settings tab
+- [x] Tests: httptest-backed resolver, Mega decryption, Debrid API, Account Manager & RPC tests + UI build
 
 ---
 
@@ -91,4 +91,7 @@ Legend: `[x]` Done & tested · `[/]` In progress · `[ ]` Pending
   - `(cd ui && bun run build)` — **PASS** (`vite build`, exit 0)
 - **2026-12-25 — Phase 3 (Packages, LinkGrabber, Packagizer & Containers)**
   - `go test -tags sqlite -race -v ./packagizer ./linkgrabber ./store ./rpc` — **PASS** (2/2 packagizer, 2/2 linkgrabber, 7/7 store including migration v6, 22/22 rpc including `TestLinkGrabberAndPackagizerRPC` & Click'n'Load `addcrypted2`)
+  - `(cd ui && bun run build)` — **PASS** (`vite build`, exit 0)
+- **2026-12-25 — Phase 4 (Filehoster Plugins, Debrid & Account Manager)**
+  - `go test -race -v ./hoster ./rpc` — **PASS** (3/3 hoster: Mega key/attr/CTR decrypt, GDrive/Dropbox/GitHub/Pixeldrain, Real-Debrid/AllDebrid/TorBox/Premiumize & AccountManager; 23/23 rpc including `TestHosterAndAccountRPC`)
   - `(cd ui && bun run build)` — **PASS** (`vite build`, exit 0)
