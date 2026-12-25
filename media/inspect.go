@@ -130,11 +130,12 @@ func (s *Service) Inspect(ctx context.Context, req InspectRequest) (*MediaInfo, 
 		return nil, err
 	}
 
-	args := []string{
+	baseArgs := []string{
 		"--dump-single-json",
 		"--no-warnings",
 		"--no-playlist",
 		"--skip-download",
+		"--ignore-no-formats-error",
 	}
 
 	var cookieFile string
@@ -143,12 +144,12 @@ func (s *Service) Inspect(ctx context.Context, req InspectRequest) (*MediaInfo, 
 		if cerr == nil && cf != "" {
 			cookieFile = cf
 			defer os.Remove(cookieFile)
-			args = append(args, "--cookies", cookieFile)
+			baseArgs = append(baseArgs, "--cookies", cookieFile)
 		}
 	}
 
 	if ua := strings.TrimSpace(req.UserAgent); ua != "" {
-		args = append(args, "--user-agent", ua)
+		baseArgs = append(baseArgs, "--user-agent", ua)
 	}
 	for k, v := range req.Headers {
 		k = strings.TrimSpace(k)
@@ -156,31 +157,91 @@ func (s *Service) Inspect(ctx context.Context, req InspectRequest) (*MediaInfo, 
 		if k == "" || v == "" || strings.EqualFold(k, "cookie") {
 			continue
 		}
-		args = append(args, "--add-header", k+":"+v)
+		baseArgs = append(baseArgs, "--add-header", k+":"+v)
 	}
-	args = append(args, "--", rawURL)
 
-	cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
+	jsArgs := detectJSRuntimeArgs()
 
-	cmd := exec.CommandContext(cctx, binPath, args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	runInspect := func(extraArgs []string) (*MediaInfo, string, error) {
+		args := make([]string, 0, len(baseArgs)+len(extraArgs)+2)
+		args = append(args, baseArgs...)
+		args = append(args, extraArgs...)
+		args = append(args, "--", rawURL)
 
-	if err := cmd.Run(); err != nil {
-		errMsg := strings.TrimSpace(stderr.String())
-		if errMsg == "" {
-			errMsg = err.Error()
+		cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+
+		cmd := exec.CommandContext(cctx, binPath, args...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+
+		err := cmd.Run()
+		errText := strings.TrimSpace(stderr.String())
+		if err != nil {
+			if errText == "" {
+				errText = err.Error()
+			}
+			return nil, errText, err
 		}
+		info, perr := ParseInspectJSON(stdout.Bytes(), rawURL)
+		return info, errText, perr
+	}
+
+	info, errText, err := runInspect(jsArgs)
+	// Older yt-dlp builds do not support --js-runtimes; retry cleanly without it.
+	if err != nil && len(jsArgs) > 0 && isUnknownOptionError(errText) {
+		jsArgs = nil
+		info, errText, err = runInspect(nil)
+	}
+
+	// For YouTube URLs, if the default web client failed format selection or returned
+	// zero direct streams (e.g., missing JS challenge solver), fall back to mobile/TV
+	// player clients that expose direct progressive/DASH streams without JS challenges.
+	if isYouTubeHost(parsedURL.Hostname()) && (err != nil || (info != nil && len(info.Formats) == 0)) {
+		fallbackExtra := append([]string{}, jsArgs...)
+		fallbackExtra = append(fallbackExtra, "--extractor-args", "youtube:player_client=android_vr,ios,tv_downgraded,web")
+		if fbInfo, _, fbErr := runInspect(fallbackExtra); fbErr == nil && fbInfo != nil && (info == nil || len(fbInfo.Formats) > len(info.Formats)) {
+			return fbInfo, nil
+		}
+	}
+
+	if err != nil {
 		// Trim noisy multiline stderr to the most informative error line.
-		if idx := strings.LastIndex(errMsg, "ERROR:"); idx >= 0 {
-			errMsg = strings.TrimSpace(errMsg[idx:])
+		if idx := strings.LastIndex(errText, "ERROR:"); idx >= 0 {
+			errText = strings.TrimSpace(errText[idx:])
 		}
-		return nil, fmt.Errorf("yt-dlp failed: %s", errMsg)
+		return nil, fmt.Errorf("yt-dlp failed: %s", errText)
 	}
 
-	return ParseInspectJSON(stdout.Bytes(), rawURL)
+	return info, nil
+}
+
+// detectJSRuntimeArgs returns --js-runtimes arguments for installed JavaScript runtimes
+// (deno, node, bun, quickjs) so yt-dlp can solve YouTube JS challenges even when deno
+// is not installed.
+func detectJSRuntimeArgs() []string {
+	var args []string
+	for _, rt := range []string{"deno", "node", "bun", "quickjs"} {
+		if p, err := exec.LookPath(rt); err == nil && p != "" {
+			args = append(args, "--js-runtimes", rt+":"+p)
+		}
+	}
+	return args
+}
+
+func isUnknownOptionError(stderr string) bool {
+	lower := strings.ToLower(stderr)
+	return strings.Contains(lower, "no such option") || strings.Contains(lower, "unrecognized arguments")
+}
+
+func isYouTubeHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "youtu.be" ||
+		h == "youtube.com" ||
+		strings.HasSuffix(h, ".youtube.com") ||
+		h == "youtube-nocookie.com" ||
+		strings.HasSuffix(h, ".youtube-nocookie.com")
 }
 
 // ParseInspectJSON parses yt-dlp's JSON output and builds validated Format+Audio options.
