@@ -10,6 +10,7 @@ import {
 } from "@heroui/react";
 import {
   CheckCircle2,
+  Cpu,
   Download,
   Film,
   Globe,
@@ -28,10 +29,11 @@ import {
 
 export function MediaSettingsSection() {
   const { data: status, isLoading, refetch } = useMediaStatus();
-  const { setMediaConfig, installYtdlp } = useDownloadMutations();
+  const { setMediaConfig, installYtdlp, installQuickJS } = useDownloadMutations();
 
   const [enabled, setEnabled] = useState(false);
   const [ytdlpPath, setYtdlpPath] = useState("");
+  const [quickjsPath, setQuickjsPath] = useState("");
   const [defaultSplit, setDefaultSplit] = useState("4");
   const [showSites, setShowSites] = useState(false);
   const [siteQuery, setSiteQuery] = useState("");
@@ -57,6 +59,7 @@ export function MediaSettingsSection() {
     setMediaConfig.mutate({
       enabled,
       ytdlpPath: ytdlpPath.trim(),
+      quickjsPath: quickjsPath.trim(),
       defaultSplit: splitNum,
     });
   };
@@ -155,8 +158,53 @@ export function MediaSettingsSection() {
             </div>
           </div>
 
-          {/* Built-in pure-Go remuxer card */}
+          {/* QuickJS-NG card */}
           <div className="flex flex-col justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-secondary)]/30 p-4">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-xs font-semibold">
+                  <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  QuickJS-NG Runtime
+                </span>
+                {status?.quickjsFound ? (
+                  <Chip size="sm" variant="soft" color="success">
+                    <CheckCircle2 className="mr-1 h-3 w-3" />
+                    {status.quickjsVersion || "Installed"}
+                  </Chip>
+                ) : (
+                  <Chip size="sm" variant="soft" color="warning">
+                    <XCircle className="mr-1 h-3 w-3" />
+                    Not Installed
+                  </Chip>
+                )}
+              </div>
+              <p className="truncate font-mono text-[11px] text-[var(--muted)]" title={status?.quickjsPath || status?.managedBinDir}>
+                {status?.quickjsFound
+                  ? `${status.quickjsPath} ${status.quickjsManaged ? "(managed)" : "(system)"}`
+                  : `Managed path: ${status?.managedBinDir || "~/.local/share/gdl/bin"}`}
+              </p>
+              <p className="text-[11px] text-[var(--muted)]">
+                Lightweight JS runtime for yt-dlp YouTube/EJS challenges — no Node, Deno, or Bun needed.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="primary"
+                isPending={installQuickJS.isPending}
+                onPress={() => installQuickJS.mutate()}
+              >
+                <Download className="h-3.5 w-3.5" />
+                {status?.quickjsFound ? "Update QuickJS" : "Install QuickJS"}
+              </Button>
+              <span className="text-[10px] text-[var(--muted)]">
+                quickjs-ng release from GitHub
+              </span>
+            </div>
+          </div>
+
+          {/* Built-in pure-Go remuxer card */}
+          <div className="flex flex-col justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-secondary)]/30 p-4 sm:col-span-2">
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5 text-xs font-semibold">
@@ -175,13 +223,24 @@ export function MediaSettingsSection() {
         </div>
 
         {/* Custom Binary Override & Default Split */}
-        <div className="grid grid-cols-1 gap-3 border-t border-[var(--separator)] pt-4 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 border-t border-[var(--separator)] pt-4 sm:grid-cols-3">
           <TextField fullWidth variant="secondary" value={ytdlpPath} onChange={setYtdlpPath}>
             <Label htmlFor="media-ytdlp-path" className="text-xs font-medium text-[var(--muted)]">
               Custom yt-dlp Path (optional)
             </Label>
             <Input
               id="media-ytdlp-path"
+              placeholder="Auto-detect / managed"
+              className="font-mono text-xs"
+            />
+          </TextField>
+
+          <TextField fullWidth variant="secondary" value={quickjsPath} onChange={setQuickjsPath}>
+            <Label htmlFor="media-quickjs-path" className="text-xs font-medium text-[var(--muted)]">
+              Custom QuickJS Path (optional)
+            </Label>
+            <Input
+              id="media-quickjs-path"
               placeholder="Auto-detect / managed"
               className="font-mono text-xs"
             />

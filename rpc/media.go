@@ -36,6 +36,7 @@ func (s *Server) methodSetMediaConfig(params []json.RawMessage) (media.Status, e
 	var patch struct {
 		Enabled      *bool   `json:"enabled"`
 		YtdlpPath    *string `json:"ytdlpPath"`
+		QuickJSPath  *string `json:"quickjsPath"`
 		DefaultSplit *int    `json:"defaultSplit"`
 	}
 	if err := json.Unmarshal(params[0], &patch); err != nil {
@@ -49,6 +50,9 @@ func (s *Server) methodSetMediaConfig(params []json.RawMessage) (media.Status, e
 	if patch.YtdlpPath != nil {
 		cfg.YtdlpPath = strings.TrimSpace(*patch.YtdlpPath)
 	}
+	if patch.QuickJSPath != nil {
+		cfg.QuickJSPath = strings.TrimSpace(*patch.QuickJSPath)
+	}
 	if patch.DefaultSplit != nil {
 		cfg.DefaultSplit = *patch.DefaultSplit
 	}
@@ -61,11 +65,8 @@ func (s *Server) methodSetMediaConfig(params []json.RawMessage) (media.Status, e
 	return s.methodGetMediaStatus(), nil
 }
 
-func (s *Server) methodInstallYtdlp() (map[string]any, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	dl := func(dctx context.Context, rawURL, destPath string) error {
+func (s *Server) mediaInstallerDownloadFunc() media.DownloadFunc {
+	return func(dctx context.Context, rawURL, destPath string) error {
 		allow := true
 		noRename := false
 		_, err := s.mgr.Client().Do(dctx, gdl.Request{
@@ -78,8 +79,28 @@ func (s *Server) methodInstallYtdlp() (map[string]any, error) {
 		})
 		return err
 	}
+}
 
-	res, err := s.media.InstallOrUpdateYtdlp(ctx, dl)
+func (s *Server) methodInstallYtdlp() (map[string]any, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	res, err := s.media.InstallOrUpdateYtdlp(ctx, s.mediaInstallerDownloadFunc())
+	if err != nil {
+		return nil, err
+	}
+	status := s.media.Status(ctx)
+	return map[string]any{
+		"install": res,
+		"status":  status,
+	}, nil
+}
+
+func (s *Server) methodInstallQuickJS() (map[string]any, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	res, err := s.media.InstallOrUpdateQuickJS(ctx, s.mediaInstallerDownloadFunc())
 	if err != nil {
 		return nil, err
 	}

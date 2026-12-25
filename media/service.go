@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,27 +25,36 @@ const (
 	// DefaultMediaSplit is the conservative default connection split for media CDNs
 	// (such as YouTube/googlevideo) that throttle or 403 high connection counts.
 	DefaultMediaSplit = 4
+)
 
-	ytdlpReleaseBaseURL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download"
+var (
+	ytdlpReleaseBaseURL   = "https://github.com/yt-dlp/yt-dlp/releases/latest/download"
+	quickjsReleaseAPIURL  = "https://api.github.com/repos/quickjs-ng/quickjs/releases/latest"
+	quickjsReleaseBaseURL = "https://github.com/quickjs-ng/quickjs/releases/latest/download"
 )
 
 // Config holds persisted media extractor settings.
 type Config struct {
 	Enabled      bool   `json:"enabled"`
 	YtdlpPath    string `json:"ytdlpPath"`
+	QuickJSPath  string `json:"quickjsPath"`
 	DefaultSplit int    `json:"defaultSplit"`
 }
 
-// Status reports live availability and version info for yt-dlp and the built-in pure-Go remuxer.
+// Status reports live availability and version info for yt-dlp, QuickJS-NG, and the built-in pure-Go remuxer.
 type Status struct {
-	Enabled       bool     `json:"enabled"`
-	YtdlpFound    bool     `json:"ytdlpFound"`
-	YtdlpPath     string   `json:"ytdlpPath,omitempty"`
-	YtdlpVersion  string   `json:"ytdlpVersion,omitempty"`
-	YtdlpManaged  bool     `json:"ytdlpManaged"`
-	ManagedBinDir string   `json:"managedBinDir"`
-	PureGoRemux   []string `json:"pureGoRemux"`
-	DefaultSplit  int      `json:"defaultSplit"`
+	Enabled        bool     `json:"enabled"`
+	YtdlpFound     bool     `json:"ytdlpFound"`
+	YtdlpPath      string   `json:"ytdlpPath,omitempty"`
+	YtdlpVersion   string   `json:"ytdlpVersion,omitempty"`
+	YtdlpManaged   bool     `json:"ytdlpManaged"`
+	QuickJSFound   bool     `json:"quickjsFound"`
+	QuickJSPath    string   `json:"quickjsPath,omitempty"`
+	QuickJSVersion string   `json:"quickjsVersion,omitempty"`
+	QuickJSManaged bool     `json:"quickjsManaged"`
+	ManagedBinDir  string   `json:"managedBinDir"`
+	PureGoRemux    []string `json:"pureGoRemux"`
+	DefaultSplit   int      `json:"defaultSplit"`
 }
 
 // InstallResult describes the result of installing or updating the managed yt-dlp binary.
@@ -123,6 +133,7 @@ func (s *Service) SetConfig(cfg Config) {
 		cfg.DefaultSplit = 16
 	}
 	cfg.YtdlpPath = strings.TrimSpace(cfg.YtdlpPath)
+	cfg.QuickJSPath = strings.TrimSpace(cfg.QuickJSPath)
 
 	s.mu.Lock()
 	s.cfg = cfg
@@ -140,6 +151,9 @@ func (s *Service) LoadFromOptions(opts map[string]string) {
 	}
 	if v, ok := opts["ytdlp-path"]; ok {
 		cfg.YtdlpPath = strings.TrimSpace(v)
+	}
+	if v, ok := opts["quickjs-path"]; ok {
+		cfg.QuickJSPath = strings.TrimSpace(v)
 	}
 	if v, ok := opts["ytdlp-split"]; ok {
 		var n int
@@ -160,6 +174,7 @@ func (s *Service) ToOptionsMap() map[string]string {
 	return map[string]string{
 		"ytdlp-enabled": enabled,
 		"ytdlp-path":    cfg.YtdlpPath,
+		"quickjs-path":  cfg.QuickJSPath,
 		"ytdlp-split":   fmt.Sprintf("%d", cfg.DefaultSplit),
 	}
 }
@@ -193,6 +208,30 @@ func (s *Service) ResolveYtdlp() (binPath string, managed bool, err error) {
 		return p, false, nil
 	}
 	return "", false, errors.New("yt-dlp not found; install it from Settings → Media Extractor or add it to PATH")
+}
+
+// ResolveQuickJS locates the QuickJS-NG (qjs) executable using precedence:
+// 1. User-configured custom path
+// 2. Managed binary inside <binDir>/qjs[.exe]
+// 3. System PATH
+func (s *Service) ResolveQuickJS() (binPath string, managed bool, err error) {
+	cfg := s.Config()
+	if cfg.QuickJSPath != "" {
+		if p, err := resolveExecutable(cfg.QuickJSPath); err == nil {
+			return p, false, nil
+		}
+		return "", false, fmt.Errorf("configured quickjs path not found or not executable: %s", cfg.QuickJSPath)
+	}
+
+	managedPath := filepath.Join(s.BinDir(), managedBinaryName("qjs"))
+	if p, err := resolveExecutable(managedPath); err == nil {
+		return p, true, nil
+	}
+
+	if p, err := exec.LookPath("qjs"); err == nil {
+		return p, false, nil
+	}
+	return "", false, errors.New("quickjs (qjs) not found; install it from Settings → Media Extractor or add qjs to PATH")
 }
 
 func resolveExecutable(p string) (string, error) {
@@ -236,6 +275,13 @@ func (s *Service) Status(ctx context.Context) Status {
 		st.YtdlpPath = p
 		st.YtdlpManaged = managed
 		st.YtdlpVersion = runVersionCommand(ctx, p, "--version")
+	}
+
+	if p, managed, err := s.ResolveQuickJS(); err == nil {
+		st.QuickJSFound = true
+		st.QuickJSPath = p
+		st.QuickJSManaged = managed
+		st.QuickJSVersion = runVersionCommand(ctx, p, "--version")
 	}
 
 	return st
@@ -285,6 +331,34 @@ func YtdlpReleaseAsset(goos, goarch string) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported platform for standalone yt-dlp binary: %s/%s", goos, goarch)
 	}
+}
+
+// QuickJSReleaseAsset returns the official standalone quickjs-ng release asset name for goos/goarch.
+func QuickJSReleaseAsset(goos, goarch string) (string, error) {
+	switch goos {
+	case "linux":
+		switch goarch {
+		case "amd64":
+			return "qjs-linux-x86_64", nil
+		case "arm64":
+			return "qjs-linux-aarch64", nil
+		}
+	case "darwin":
+		switch goarch {
+		case "arm64":
+			return "qjs-darwin-arm64", nil
+		case "amd64":
+			return "qjs-darwin-x86_64", nil
+		}
+	case "windows":
+		switch goarch {
+		case "amd64":
+			return "qjs-windows-x86_64.exe", nil
+		case "386":
+			return "qjs-windows-x86.exe", nil
+		}
+	}
+	return "", fmt.Errorf("unsupported platform for standalone QuickJS-NG binary: %s/%s", goos, goarch)
 }
 
 // ParseSHA256Sums parses a yt-dlp SHA2-256SUMS file and returns the expected hex digest for asset.
@@ -394,6 +468,127 @@ func (s *Service) InstallOrUpdateYtdlp(ctx context.Context, dl DownloadFunc) (In
 	s.extMu.Unlock()
 
 	ver := runVersionCommand(ctx, destPath, "--version")
+	return InstallResult{
+		Path:    destPath,
+		Version: ver,
+		Asset:   asset,
+		SHA256:  actualHash,
+		Updated: true,
+	}, nil
+}
+
+type quickjsReleaseMeta struct {
+	TagName string `json:"tag_name"`
+	Assets  []struct {
+		Name               string `json:"name"`
+		BrowserDownloadURL string `json:"browser_download_url"`
+		Digest             string `json:"digest"`
+	} `json:"assets"`
+}
+
+func fetchQuickJSReleaseAsset(ctx context.Context, asset string) (downloadURL, expectedHash, tagName string) {
+	downloadURL = quickjsReleaseBaseURL + "/" + asset
+	raw, err := fetchText(ctx, quickjsReleaseAPIURL)
+	if err != nil {
+		return downloadURL, "", ""
+	}
+	var rel quickjsReleaseMeta
+	if err := json.Unmarshal([]byte(raw), &rel); err != nil {
+		return downloadURL, "", ""
+	}
+	tagName = strings.TrimSpace(rel.TagName)
+	for _, a := range rel.Assets {
+		if a.Name != asset {
+			continue
+		}
+		if u := strings.TrimSpace(a.BrowserDownloadURL); u != "" {
+			downloadURL = u
+		}
+		d := strings.TrimSpace(a.Digest)
+		if strings.HasPrefix(strings.ToLower(d), "sha256:") {
+			expectedHash = strings.ToLower(strings.TrimSpace(d[len("sha256:"):]))
+		}
+		break
+	}
+	return downloadURL, expectedHash, tagName
+}
+
+// InstallOrUpdateQuickJS downloads the latest official quickjs-ng standalone release binary
+// into <binDir>/qjs[.exe], verifies its SHA-256 digest when published by GitHub, and sets +x.
+// If dl is non-nil, it is used to download the binary (so gdl itself can fetch QuickJS-NG).
+func (s *Service) InstallOrUpdateQuickJS(ctx context.Context, dl DownloadFunc) (InstallResult, error) {
+	s.installMu.Lock()
+	defer s.installMu.Unlock()
+
+	asset, err := QuickJSReleaseAsset(runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		return InstallResult{}, err
+	}
+
+	binDir := s.BinDir()
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		return InstallResult{}, fmt.Errorf("create bin dir: %w", err)
+	}
+
+	destPath := filepath.Join(binDir, managedBinaryName("qjs"))
+	_, prevErr := os.Stat(destPath)
+	hadPrev := prevErr == nil
+
+	assetURL, expectedHash, tagName := fetchQuickJSReleaseAsset(ctx, asset)
+
+	// If existing binary already matches the latest SHA-256 digest, skip re-downloading.
+	if hadPrev && expectedHash != "" {
+		if curHash, herr := fileSHA256(destPath); herr == nil && curHash == expectedHash {
+			ver := runVersionCommand(ctx, destPath, "--version")
+			if ver == "" {
+				ver = tagName
+			}
+			return InstallResult{
+				Path:    destPath,
+				Version: ver,
+				Asset:   asset,
+				SHA256:  curHash,
+				Updated: false,
+			}, nil
+		}
+	}
+
+	tmpPath := destPath + ".download.tmp"
+	_ = os.Remove(tmpPath)
+	defer os.Remove(tmpPath)
+
+	if dl != nil {
+		if err := dl(ctx, assetURL, tmpPath); err != nil {
+			return InstallResult{}, fmt.Errorf("download %s: %w", asset, err)
+		}
+	} else {
+		if err := downloadFileHTTP(ctx, assetURL, tmpPath); err != nil {
+			return InstallResult{}, fmt.Errorf("download %s: %w", asset, err)
+		}
+	}
+
+	actualHash, err := fileSHA256(tmpPath)
+	if err != nil {
+		return InstallResult{}, fmt.Errorf("hash downloaded quickjs: %w", err)
+	}
+	if expectedHash != "" && actualHash != expectedHash {
+		return InstallResult{}, fmt.Errorf("SHA-256 mismatch for %s: got %s, want %s", asset, actualHash, expectedHash)
+	}
+
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(tmpPath, 0o755); err != nil {
+			return InstallResult{}, fmt.Errorf("chmod quickjs: %w", err)
+		}
+	}
+
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return InstallResult{}, fmt.Errorf("install quickjs binary: %w", err)
+	}
+
+	ver := runVersionCommand(ctx, destPath, "--version")
+	if ver == "" {
+		ver = tagName
+	}
 	return InstallResult{
 		Path:    destPath,
 		Version: ver,

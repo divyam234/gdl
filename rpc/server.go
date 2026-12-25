@@ -358,7 +358,7 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 			"gdl.shutdown", "gdl.forceShutdown",
 			"gdl.getTelemetry", "gdl.tellTaskDetail", "gdl.exportConfig",
 			"gdl.listCategories", "gdl.saveCategory", "gdl.deleteCategory", "gdl.editTask", "gdl.deleteTask", "gdl.pruneMissing", "gdl.selectFiles", "gdl.inspectTorrent", "gdl.retryTask",
-			"gdl.getMediaStatus", "gdl.setMediaConfig", "gdl.installYtdlp", "gdl.listMediaExtractors", "gdl.inspectMedia", "gdl.inspectPlaylist", "gdl.addMedia", "gdl.addPlaylist",
+			"gdl.getMediaStatus", "gdl.setMediaConfig", "gdl.installYtdlp", "gdl.installQuickJS", "gdl.listMediaExtractors", "gdl.inspectMedia", "gdl.inspectPlaylist", "gdl.addMedia", "gdl.addPlaylist",
 			"gdl.getExtractConfig", "gdl.setExtractConfig", "gdl.extractTask",
 			"gdl.grabLinks", "gdl.listGrabbed", "gdl.updateGrabbed", "gdl.removeGrabbed", "gdl.confirmGrabbed", "gdl.clearGrabbed", "gdl.importContainer",
 			"gdl.listPackagizerRules", "gdl.savePackagizerRule", "gdl.deletePackagizerRule",
@@ -424,6 +424,8 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 		result, err = s.methodSetMediaConfig(params)
 	case "gdl.installYtdlp":
 		result, err = s.methodInstallYtdlp()
+	case "gdl.installQuickJS":
+		result, err = s.methodInstallQuickJS()
 	case "gdl.listMediaExtractors":
 		result, err = s.methodListMediaExtractors(params)
 	case "gdl.inspectMedia":

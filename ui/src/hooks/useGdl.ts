@@ -447,6 +447,19 @@ export function useDownloadMutations() {
     onError: (err: Error) => toast.error(err.message),
   });
 
+  const installQuickJS = useMutation({
+    mutationFn: () => gdlRpc.installQuickJS(cfg),
+    onSuccess: (res) => {
+      toast.success(
+        res.install.updated
+          ? `QuickJS-NG ${res.install.version || "latest"} installed & verified`
+          : `QuickJS-NG ${res.install.version || ""} is already up to date`,
+      );
+      void qc.invalidateQueries({ queryKey: ["gdl", "mediaStatus"] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
   const inspectMedia = useMutation({
     mutationFn: (req: {
       url: string;
@@ -576,6 +589,7 @@ export function useDownloadMutations() {
     retryTask,
     setMediaConfig,
     installYtdlp,
+    installQuickJS,
     inspectMedia,
     addMedia,
     inspectPlaylist,

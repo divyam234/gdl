@@ -224,6 +224,10 @@ export interface MediaStatus {
   ytdlpPath?: string;
   ytdlpVersion?: string;
   ytdlpManaged: boolean;
+  quickjsFound: boolean;
+  quickjsPath?: string;
+  quickjsVersion?: string;
+  quickjsManaged: boolean;
   managedBinDir: string;
   pureGoRemux: string[];
   defaultSplit: number;
@@ -232,6 +236,7 @@ export interface MediaStatus {
 export interface MediaConfigPatch {
   enabled?: boolean;
   ytdlpPath?: string;
+  quickjsPath?: string;
   defaultSplit?: number;
 }
 
@@ -681,6 +686,9 @@ export const gdlRpc = {
 
   installYtdlp: (cfg: RpcConfig) =>
     rpcCall<MediaInstallResponse>(cfg, "gdl.installYtdlp", []),
+
+  installQuickJS: (cfg: RpcConfig) =>
+    rpcCall<MediaInstallResponse>(cfg, "gdl.installQuickJS", []),
 
   listMediaExtractors: (
     cfg: RpcConfig,

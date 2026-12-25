@@ -110,7 +110,7 @@ func (s *Service) InspectPlaylist(ctx context.Context, req InspectRequest) (*Pla
 		}
 		args = append(args, "--add-header", k+":"+v)
 	}
-	args = append(args, detectJSRuntimeArgs()...)
+	args = append(args, s.jsRuntimeArgs()...)
 	args = append(args, "--", rawURL)
 
 	cctx, cancel := context.WithTimeout(ctx, 60*time.Second)

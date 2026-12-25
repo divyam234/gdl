@@ -2,10 +2,15 @@ package media
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -232,17 +237,119 @@ func TestServiceOptionsRoundTrip(t *testing.T) {
 	svc.LoadFromOptions(map[string]string{
 		"ytdlp-enabled": "true",
 		"ytdlp-path":    "/custom/yt-dlp",
+		"quickjs-path":  "/custom/qjs",
 		"ytdlp-split":   "6",
 	})
 	cfg := svc.Config()
-	if !cfg.Enabled || cfg.YtdlpPath != "/custom/yt-dlp" || cfg.DefaultSplit != 6 {
+	if !cfg.Enabled || cfg.YtdlpPath != "/custom/yt-dlp" || cfg.QuickJSPath != "/custom/qjs" || cfg.DefaultSplit != 6 {
 		t.Fatalf("unexpected loaded config: %+v", cfg)
 	}
 	m := svc.ToOptionsMap()
-	if m["ytdlp-enabled"] != "true" || m["ytdlp-split"] != "6" {
+	if m["ytdlp-enabled"] != "true" || m["ytdlp-split"] != "6" || m["quickjs-path"] != "/custom/qjs" {
 		t.Fatalf("unexpected options map: %+v", m)
 	}
 	if _, err := os.Stat(svc.BinDir()); err == nil {
 		t.Fatalf("binDir should not be created until install")
+	}
+}
+
+func TestQuickJSReleaseAsset(t *testing.T) {
+	cases := []struct {
+		goos, goarch string
+		want         string
+		wantErr      bool
+	}{
+		{"linux", "amd64", "qjs-linux-x86_64", false},
+		{"linux", "arm64", "qjs-linux-aarch64", false},
+		{"darwin", "arm64", "qjs-darwin-arm64", false},
+		{"darwin", "amd64", "qjs-darwin-x86_64", false},
+		{"windows", "amd64", "qjs-windows-x86_64.exe", false},
+		{"windows", "386", "qjs-windows-x86.exe", false},
+		{"plan9", "amd64", "", true},
+	}
+	for _, tc := range cases {
+		got, err := QuickJSReleaseAsset(tc.goos, tc.goarch)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("QuickJSReleaseAsset(%s,%s): expected error, got %q", tc.goos, tc.goarch, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Fatalf("QuickJSReleaseAsset(%s,%s) = (%q, %v), want (%q, nil)", tc.goos, tc.goarch, got, err, tc.want)
+		}
+	}
+}
+
+func TestInstallOrUpdateQuickJS_AndJSRuntimeArgs(t *testing.T) {
+	asset, err := QuickJSReleaseAsset(runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		t.Skipf("unsupported test platform: %v", err)
+	}
+
+	payload := []byte("#!/bin/sh\necho \"quickjs version 0.18.0\"\n")
+	sum := sha256.Sum256(payload)
+	hexSum := hex.EncodeToString(sum[:])
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/latest":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v0.18.0",
+				"assets": []map[string]any{
+					{
+						"name":                 asset,
+						"browser_download_url": srv.URL + "/download/" + asset,
+						"digest":               "sha256:" + hexSum,
+					},
+				},
+			})
+		case "/download/" + asset:
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	origAPI := quickjsReleaseAPIURL
+	origBase := quickjsReleaseBaseURL
+	quickjsReleaseAPIURL = srv.URL + "/api/latest"
+	quickjsReleaseBaseURL = srv.URL + "/download"
+	t.Cleanup(func() {
+		quickjsReleaseAPIURL = origAPI
+		quickjsReleaseBaseURL = origBase
+	})
+
+	svc := NewService(filepath.Join(t.TempDir(), "bin"))
+
+	// First install downloads, verifies SHA-256, and sets +x.
+	res, err := svc.InstallOrUpdateQuickJS(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("InstallOrUpdateQuickJS failed: %v", err)
+	}
+	if !res.Updated || res.SHA256 != hexSum || res.Asset != asset {
+		t.Fatalf("unexpected install result: %+v", res)
+	}
+
+	// Managed QuickJS should resolve and feed --js-runtimes quickjs:<path> exclusively.
+	resolved, managed, err := svc.ResolveQuickJS()
+	if err != nil || !managed || resolved != res.Path {
+		t.Fatalf("ResolveQuickJS = (%q, %v, %v), want (%q, true, nil)", resolved, managed, err, res.Path)
+	}
+	args := svc.jsRuntimeArgs()
+	if len(args) != 2 || args[0] != "--js-runtimes" || args[1] != "quickjs:"+res.Path {
+		t.Fatalf("unexpected jsRuntimeArgs: %v", args)
+	}
+
+	// Second install should skip download when SHA-256 matches.
+	res2, err := svc.InstallOrUpdateQuickJS(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("second InstallOrUpdateQuickJS failed: %v", err)
+	}
+	if res2.Updated {
+		t.Fatalf("expected second install to be a no-op (Updated=false), got %+v", res2)
 	}
 }

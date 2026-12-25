@@ -178,7 +178,7 @@ func (s *Service) Inspect(ctx context.Context, req InspectRequest) (*MediaInfo, 
 		baseArgs = append(baseArgs, "--add-header", k+":"+v)
 	}
 
-	jsArgs := detectJSRuntimeArgs()
+	jsArgs := s.jsRuntimeArgs()
 
 	runInspect := func(extraArgs []string) (*MediaInfo, string, error) {
 		args := make([]string, 0, len(baseArgs)+len(extraArgs)+2)
@@ -235,17 +235,14 @@ func (s *Service) Inspect(ctx context.Context, req InspectRequest) (*MediaInfo, 
 	return info, nil
 }
 
-// detectJSRuntimeArgs returns --js-runtimes arguments for installed JavaScript runtimes
-// (deno, node, bun, quickjs) so yt-dlp can solve YouTube JS challenges even when deno
-// is not installed.
-func detectJSRuntimeArgs() []string {
-	var args []string
-	for _, rt := range []string{"deno", "node", "bun", "quickjs"} {
-		if p, err := exec.LookPath(rt); err == nil && p != "" {
-			args = append(args, "--js-runtimes", rt+":"+p)
-		}
+// jsRuntimeArgs returns --js-runtimes arguments for QuickJS-NG when available
+// (custom path, managed <binDir>/qjs, or system PATH) so yt-dlp can solve
+// YouTube/EJS JavaScript challenges without requiring Node, Deno, or Bun.
+func (s *Service) jsRuntimeArgs() []string {
+	if p, _, err := s.ResolveQuickJS(); err == nil && p != "" {
+		return []string{"--js-runtimes", "quickjs:" + p}
 	}
-	return args
+	return nil
 }
 
 func isUnknownOptionError(stderr string) bool {
