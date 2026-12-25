@@ -22,7 +22,9 @@ Fast, lightweight download engine, Go library (`github.com/divyam234/gdl`), and 
 
 ## Benchmarks (`make bench-large`, 1.24 GiB – 6.20 GiB)
 
-Head-to-head on live multi-gigabyte Linux ISOs (`-x16 -s16 -k1M --file-allocation=falloc`, Linux/arm64, resolved to identical mirrors, alternating rounds, SHA-256 verified):
+Head-to-head on live multi-gigabyte Linux ISOs (`-x16 -s16 -k1M --file-allocation=falloc`, resolved to identical mirrors, alternating rounds, SHA-256 verified):
+
+> **Test Environment:** 12-core ARM64 (Neoverse-N1), 24 GiB RAM, ext4, Linux 7.3.9 (NixOS), 2.5 Gbps network, Go 1.27.4 (`linux/arm64`) vs. `aria2c 1.37.0`.
 
 | Benchmark | `aria2c 1.37.0` | `gdl` | Speedup | Peak RSS (`aria2c` / `gdl`) | CPU Time (`aria2c` / `gdl`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
