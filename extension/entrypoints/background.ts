@@ -235,6 +235,12 @@ async function rebuildContextMenus(): Promise<void> {
     contexts: ["link", "image", "video", "audio"],
   });
 
+  browser.contextMenus.create({
+    id: "gdl-grab-link",
+    title: "Send to gdl LinkGrabber",
+    contexts: ["link", "selection", "page", "image", "video", "audio"],
+  });
+
   const settings = await getSettings();
   const profile = getActiveProfile(settings);
   const categories = await fetchCategoriesSafe(profile);
@@ -663,6 +669,41 @@ export default defineBackground(() => {
       return;
     }
 
+    if (info.menuItemId === "gdl-grab-link") {
+      const settings = await getSettings();
+      const profile = getActiveProfile(settings);
+      const urls: string[] = [];
+      if (info.linkUrl) urls.push(info.linkUrl);
+      else if (info.srcUrl) urls.push(info.srcUrl);
+      else if (!info.selectionText && (info.pageUrl || tab?.url)) {
+        urls.push((info.pageUrl || tab?.url)!);
+      }
+      try {
+        const res = await gdlRpc.grabLinks(profile, {
+          urls: urls.length > 0 ? urls : undefined,
+          text: info.selectionText || undefined,
+        });
+        if (settings.showNotifications) {
+          browser.notifications.create({
+            type: "basic",
+            iconUrl: browser.runtime.getURL("/icon/128.png"),
+            title: "Sent to gdl LinkGrabber",
+            message: `Staged ${res.added.length} link${res.added.length === 1 ? "" : "s"} (${res.total} total)`,
+          });
+        }
+      } catch (err) {
+        if (settings.showNotifications) {
+          browser.notifications.create({
+            type: "basic",
+            iconUrl: browser.runtime.getURL("/icon/128.png"),
+            title: "LinkGrabber failed",
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      return;
+    }
+
     const targetUrl = info.linkUrl || info.srcUrl;
     if (!targetUrl) return;
 
@@ -950,6 +991,72 @@ export default defineBackground(() => {
                 iconUrl: browser.runtime.getURL("/icon/128.png"),
                 title: "Sent media to gdl",
                 message: result.filename,
+              });
+            }
+            await refreshBadge();
+            return { ok: true, result };
+          } catch (err) {
+            return { ok: false, error: err instanceof Error ? err.message : String(err) };
+          }
+        }
+
+        case "GRAB_LINKS": {
+          const settings = await getSettings();
+          const profile = getActiveProfile(settings);
+          try {
+            const result = await gdlRpc.grabLinks(profile, msg.payload);
+            if (settings.showNotifications && result.added.length > 0) {
+              browser.notifications.create({
+                type: "basic",
+                iconUrl: browser.runtime.getURL("/icon/128.png"),
+                title: "Sent to gdl LinkGrabber",
+                message: `Staged ${result.added.length} link${result.added.length === 1 ? "" : "s"}`,
+              });
+            }
+            return { ok: true, result };
+          } catch (err) {
+            return { ok: false, error: err instanceof Error ? err.message : String(err) };
+          }
+        }
+
+        case "INSPECT_PLAYLIST": {
+          const settings = await getSettings();
+          const profile = getActiveProfile(settings);
+          try {
+            let cookies: string | undefined;
+            if (settings.interception.forwardCookies) {
+              cookies = await buildCookieHeader(msg.url, msg.cookieStoreId, msg.url);
+            }
+            const info = await gdlRpc.inspectPlaylist(profile, {
+              url: msg.url,
+              cookies,
+              userAgent: navigator.userAgent,
+            });
+            return { ok: true, info };
+          } catch (err) {
+            return { ok: false, error: err instanceof Error ? err.message : String(err) };
+          }
+        }
+
+        case "ADD_PLAYLIST": {
+          const settings = await getSettings();
+          const profile = getActiveProfile(settings);
+          try {
+            const payload = { ...msg.payload };
+            const firstUrl = payload.entries[0]?.url;
+            if (settings.interception.forwardCookies && !payload.cookies && firstUrl) {
+              payload.cookies = await buildCookieHeader(firstUrl, msg.cookieStoreId, firstUrl);
+            }
+            if (!payload.userAgent) {
+              payload.userAgent = navigator.userAgent;
+            }
+            const result = await gdlRpc.addPlaylist(profile, payload);
+            if (settings.showNotifications) {
+              browser.notifications.create({
+                type: "basic",
+                iconUrl: browser.runtime.getURL("/icon/128.png"),
+                title: "Queued playlist in gdl",
+                message: `${result.queued.length} item${result.queued.length === 1 ? "" : "s"} queued`,
               });
             }
             await refreshBadge();

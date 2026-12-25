@@ -23,6 +23,8 @@ export interface Aria2TaskStatus {
   connections: string;
   dir: string;
   category?: string;
+  packageId?: string;
+  packageName?: string;
   files?: Aria2File[];
   errorCode?: string;
   errorMessage?: string;
@@ -204,6 +206,74 @@ export interface MediaExtractorListResult {
   items: string[];
 }
 
+export interface GrabbedItem {
+  id: string;
+  url: string;
+  filename: string;
+  packageName: string;
+  dir?: string;
+  category?: string;
+  split?: number;
+  size?: number;
+  status: string;
+  selected: boolean;
+}
+
+export interface GrabLinksPayload {
+  text?: string;
+  urls?: string[];
+  packageName?: string;
+  dir?: string;
+  category?: string;
+}
+
+export interface GrabLinksResult {
+  added: GrabbedItem[];
+  total: number;
+}
+
+export interface PlaylistEntry {
+  index: number;
+  id: string;
+  title: string;
+  url: string;
+  duration?: number;
+  thumbnail?: string;
+  uploader?: string;
+  channel?: string;
+}
+
+export interface PlaylistInfo {
+  id: string;
+  title: string;
+  uploader?: string;
+  channel?: string;
+  webpageUrl: string;
+  extractor?: string;
+  isPlaylist: boolean;
+  entries: PlaylistEntry[];
+}
+
+export interface AddPlaylistPayload {
+  playlistTitle?: string;
+  entries: Array<{ url: string; title?: string }>;
+  dir?: string;
+  createSubdir?: boolean;
+  category?: string;
+  formatId?: string;
+  cookies?: string;
+  userAgent?: string;
+  headers?: Record<string, string>;
+  split?: number;
+  paused?: boolean;
+}
+
+export interface AddPlaylistResult {
+  queued: AddMediaResult[];
+  failed: Array<{ url: string; title?: string; error: string }>;
+  dir: string;
+}
+
 export type RuntimeMessage =
   | { type: "GET_SNAPSHOT" }
   | { type: "TEST_CONNECTION"; profile: ServerProfile }
@@ -245,4 +315,7 @@ export type RuntimeMessage =
   | { type: "GET_MEDIA_STATUS" }
   | { type: "GET_MEDIA_EXTRACTORS"; ytdlpVersion?: string }
   | { type: "INSPECT_MEDIA"; url: string; cookieStoreId?: string }
-  | { type: "ADD_MEDIA"; payload: AddMediaPayload; cookieStoreId?: string };
+  | { type: "ADD_MEDIA"; payload: AddMediaPayload; cookieStoreId?: string }
+  | { type: "GRAB_LINKS"; payload: GrabLinksPayload }
+  | { type: "INSPECT_PLAYLIST"; url: string; cookieStoreId?: string }
+  | { type: "ADD_PLAYLIST"; payload: AddPlaylistPayload; cookieStoreId?: string };

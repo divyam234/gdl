@@ -7,6 +7,8 @@ import {
   ExternalLink,
   Download,
   Film,
+  Inbox,
+  ListVideo,
   Layers,
   Pause,
   Play,
@@ -32,6 +34,9 @@ import type {
   Aria2TaskStatus,
   ExtensionSettings,
   AddMediaResult,
+  AddPlaylistResult,
+  GrabLinksResult,
+  PlaylistInfo,
   MediaInfo,
   MediaStatus,
   QueueSnapshot,
@@ -60,6 +65,10 @@ export function App() {
   const [selectedMediaFormatId, setSelectedMediaFormatId] = useState<string>("");
   const [mediaLoading, setMediaLoading] = useState(false);
   const [mediaDownloading, setMediaDownloading] = useState(false);
+  const [grabbing, setGrabbing] = useState(false);
+  const [playlistInfo, setPlaylistInfo] = useState<PlaylistInfo | null>(null);
+  const [playlistLoading, setPlaylistLoading] = useState(false);
+  const [playlistQueueing, setPlaylistQueueing] = useState(false);
 
   const loadAll = useCallback(async () => {
     const [cfg, snap] = await Promise.all([
@@ -115,6 +124,10 @@ export function App() {
     () => matchUrlAgainstExtractors(activeTabUrl, extractorIndex),
     [activeTabUrl, extractorIndex],
   );
+  const isPlaylistUrl = useMemo(
+    () => /[?&]list=|\/playlist\b|\/sets\/|\/album\//i.test(activeTabUrl),
+    [activeTabUrl],
+  );
   const captureOn = settings ? isCaptureActive(settings) : false;
   const pausedMinsLeft =
     settings?.interception.pausedUntil && settings.interception.pausedUntil > Date.now()
@@ -160,6 +173,86 @@ export function App() {
       showToast("err", err instanceof Error ? err.message : "Failed to add");
     } finally {
       setAdding(false);
+    }
+  };
+
+  const handleGrabToLinkGrabber = async () => {
+    const trimmed = urlInput.trim();
+    if (!trimmed) return;
+    setGrabbing(true);
+    try {
+      const resp = await sendMsg<{ ok: boolean; result?: GrabLinksResult; error?: string }>({
+        type: "GRAB_LINKS",
+        payload: {
+          text: trimmed,
+          category: selectedCategory || undefined,
+        },
+      });
+      if (!resp.ok || !resp.result) {
+        showToast("err", resp.error || "Failed to send to LinkGrabber");
+        return;
+      }
+      setUrlInput("");
+      const count = resp.result.added.length;
+      showToast("ok", `Staged ${count} link${count === 1 ? "" : "s"} in LinkGrabber`);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : "LinkGrabber failed");
+    } finally {
+      setGrabbing(false);
+    }
+  };
+
+  const handleInspectPlaylist = async () => {
+    if (!activeTabUrl) return;
+    setPlaylistLoading(true);
+    try {
+      const resp = await sendMsg<{ ok: boolean; info?: PlaylistInfo; error?: string }>({
+        type: "INSPECT_PLAYLIST",
+        url: activeTabUrl,
+        cookieStoreId: activeTabCookieStoreId,
+      });
+      if (!resp.ok || !resp.info || resp.info.entries.length === 0) {
+        showToast("err", resp.error || "No playlist items found on this tab");
+        return;
+      }
+      setMediaInfo(null);
+      setPlaylistInfo(resp.info);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : "Playlist inspect failed");
+    } finally {
+      setPlaylistLoading(false);
+    }
+  };
+
+  const handleQueuePlaylist = async () => {
+    if (!playlistInfo || playlistInfo.entries.length === 0) return;
+    setPlaylistQueueing(true);
+    try {
+      const resp = await sendMsg<{ ok: boolean; result?: AddPlaylistResult; error?: string }>({
+        type: "ADD_PLAYLIST",
+        payload: {
+          playlistTitle: playlistInfo.title,
+          entries: playlistInfo.entries.map((e) => ({ url: e.url, title: e.title })),
+          createSubdir: true,
+          category: selectedCategory || undefined,
+        },
+        cookieStoreId: activeTabCookieStoreId,
+      });
+      if (!resp.ok || !resp.result) {
+        showToast("err", resp.error || "Failed to queue playlist");
+        return;
+      }
+      showToast(
+        "ok",
+        `Queued ${resp.result.queued.length} item${resp.result.queued.length === 1 ? "" : "s"}`,
+      );
+      setPlaylistInfo(null);
+      const snap = await sendMsg<QueueSnapshot>({ type: "GET_SNAPSHOT" });
+      setSnapshot(snap);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : "Failed to queue playlist");
+    } finally {
+      setPlaylistQueueing(false);
     }
   };
 
@@ -423,6 +516,21 @@ export function App() {
             <Plus className="w-3.5 h-3.5" />
             Add
           </button>
+          <button
+            type="button"
+            disabled={grabbing || !urlInput.trim() || !snapshot?.online}
+            onClick={() => void handleGrabToLinkGrabber()}
+            title="Send to LinkGrabber"
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium border disabled:opacity-40 cursor-pointer shrink-0"
+            style={{
+              backgroundColor: "var(--surface-2)",
+              borderColor: "var(--border)",
+              color: "var(--fg)",
+            }}
+          >
+            <Inbox className="w-3.5 h-3.5" />
+            Grab
+          </button>
         </div>
 
         {snapshot?.categories && snapshot.categories.length > 0 && (
@@ -465,12 +573,46 @@ export function App() {
       {snapshot?.online &&
         mediaStatus?.enabled &&
         mediaStatus.ytdlpFound &&
-        (supportedMediaSite || mediaInfo) && (
+        (supportedMediaSite || mediaInfo || playlistInfo) && (
         <div
           className="px-3.5 py-2 border-b space-y-2"
           style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
         >
-          {!mediaInfo ? (
+          {playlistInfo ? (
+            <div className="space-y-1.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <div className="text-[11px] font-semibold truncate" title={playlistInfo.title}>
+                    {playlistInfo.title || "Playlist"}
+                  </div>
+                  <div className="text-[10px]" style={{ color: "var(--muted)" }}>
+                    {playlistInfo.entries.length} item{playlistInfo.entries.length === 1 ? "" : "s"} ·{" "}
+                    {playlistInfo.extractor || "Playlist"}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPlaylistInfo(null)}
+                  className="text-[10px] px-1 cursor-pointer"
+                  style={{ color: "var(--muted)" }}
+                >
+                  ✕
+                </button>
+              </div>
+              <div className="flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  disabled={playlistQueueing}
+                  onClick={() => void handleQueuePlaylist()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                  style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+                >
+                  <Download className="w-3 h-3" />
+                  {playlistQueueing ? "Queueing…" : `Queue All (${playlistInfo.entries.length})`}
+                </button>
+              </div>
+            </div>
+          ) : !mediaInfo ? (
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 min-w-0 text-[11px]" style={{ color: "var(--muted)" }}>
                 <Film className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent)" }} />
@@ -478,15 +620,33 @@ export function App() {
                   {supportedMediaSite?.label ?? "Media detected on this tab"}
                 </span>
               </div>
-              <button
-                type="button"
-                disabled={mediaLoading}
-                onClick={() => void handleGrabCurrentTab()}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer disabled:opacity-50 shrink-0"
-                style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
-              >
-                {mediaLoading ? "Inspecting…" : "Grab Media"}
-              </button>
+              <div className="flex items-center gap-1 shrink-0">
+                {isPlaylistUrl && (
+                  <button
+                    type="button"
+                    disabled={playlistLoading}
+                    onClick={() => void handleInspectPlaylist()}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border cursor-pointer disabled:opacity-50"
+                    style={{
+                      backgroundColor: "var(--surface)",
+                      borderColor: "var(--border)",
+                      color: "var(--fg)",
+                    }}
+                  >
+                    <ListVideo className="w-3 h-3" />
+                    {playlistLoading ? "…" : "Playlist"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={mediaLoading}
+                  onClick={() => void handleGrabCurrentTab()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                  style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+                >
+                  {mediaLoading ? "Inspecting…" : "Grab Media"}
+                </button>
+              </div>
             </div>
           ) : (
             <div className="space-y-1.5">

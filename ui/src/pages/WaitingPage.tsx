@@ -3,7 +3,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useStore } from "@tanstack/react-store";
 import { Button } from "@heroui/react";
 import { Clock, Play, Plus } from "lucide-react";
-import { DownloadRow } from "../components/DownloadRow";
+import { PackageGroupList } from "../components/PackageGroupList";
 import {
   useCategories,
   useDownloadMutations,
@@ -15,7 +15,8 @@ import { uiActions, uiStore } from "../store/uiStore";
 export function WaitingPage() {
   const { data: waiting = [] } = useWaitingDownloads();
   const { data: categories = [] } = useCategories();
-  const { pause, unpause, unpauseAll } = useDownloadMutations();
+  const { pause, unpause, unpauseAll, pausePackage, resumePackage, removePackage } =
+    useDownloadMutations();
 
   const navigate = useNavigate();
   const searchQuery = useStore(uiStore, (s) => s.searchQuery);
@@ -39,7 +40,8 @@ export function WaitingPage() {
         name.includes(q) ||
         host.includes(q) ||
         t.gid.toLowerCase().includes(q) ||
-        (t.category || "").toLowerCase().includes(q)
+        (t.category || "").toLowerCase().includes(q) ||
+        (t.packageName || "").toLowerCase().includes(q)
       );
     });
   }, [waiting, searchQuery]);
@@ -89,39 +91,37 @@ export function WaitingPage() {
           </p>
         </div>
       ) : (
-        <div className="space-y-3">
-          {filtered.map((task) => (
-            <DownloadRow
-              key={task.gid}
-              task={task}
-              categoryColor={task.category ? categoryColors[task.category] : undefined}
-              onSelect={(gid) =>
-                void navigate({ to: "/downloads/$gid", params: { gid } })
-              }
-              onPause={(gid) => pause.mutate(gid)}
-              onResume={(gid) => unpause.mutate(gid)}
-              onRemove={() => {
-                const f = task.files?.[0];
-                const isTorrent = Boolean(
-                  task.isTorrent ||
-                    task.infoHash ||
-                    task.bittorrent ||
-                    f?.uris?.[0]?.uri?.startsWith("magnet:"),
-                );
-                uiActions.openDeleteModal({
-                  gid: task.gid,
-                  filename:
-                    task.bittorrent?.info?.name ||
-                    extractFilename(f?.path || f?.uris?.[0]?.uri, task.gid),
-                  status: task.status,
-                  path: f?.path,
-                  fileMissing: task.fileMissing,
-                  isTorrent,
-                });
-              }}
-            />
-          ))}
-        </div>
+        <PackageGroupList
+          tasks={filtered}
+          categoryColors={categoryColors}
+          onSelect={(gid) =>
+            void navigate({ to: "/downloads/$gid", params: { gid } })
+          }
+          onPause={(gid) => pause.mutate(gid)}
+          onResume={(gid) => unpause.mutate(gid)}
+          onPausePackage={(pkgId) => pausePackage.mutate(pkgId)}
+          onResumePackage={(pkgId) => resumePackage.mutate(pkgId)}
+          onRemovePackage={(pkgId) => removePackage.mutate(pkgId)}
+          onRemove={(task) => {
+            const f = task.files?.[0];
+            const isTorrent = Boolean(
+              task.isTorrent ||
+                task.infoHash ||
+                task.bittorrent ||
+                f?.uris?.[0]?.uri?.startsWith("magnet:"),
+            );
+            uiActions.openDeleteModal({
+              gid: task.gid,
+              filename:
+                task.bittorrent?.info?.name ||
+                extractFilename(f?.path || f?.uris?.[0]?.uri, task.gid),
+              status: task.status,
+              path: f?.path,
+              fileMissing: task.fileMissing,
+              isTorrent,
+            });
+          }}
+        />
       )}
     </div>
   );

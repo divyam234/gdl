@@ -525,6 +525,33 @@ export function useDownloadMutations() {
     onError: (err: Error) => toast.error(err.message),
   });
 
+  const pausePackage = useMutation({
+    mutationFn: (packageId: string) => gdlRpc.pausePackage(packageId),
+    onSuccess: () => {
+      toast.success("Package paused");
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const resumePackage = useMutation({
+    mutationFn: (packageId: string) => gdlRpc.resumePackage(packageId),
+    onSuccess: () => {
+      toast.success("Package resumed");
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const removePackage = useMutation({
+    mutationFn: (packageId: string) => gdlRpc.removePackage(packageId),
+    onSuccess: () => {
+      toast.success("Package removed");
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
   return {
     addUri,
     addMetalink,
@@ -555,5 +582,8 @@ export function useDownloadMutations() {
     addPlaylist,
     setExtractConfig,
     extractTask,
+    pausePackage,
+    resumePackage,
+    removePackage,
   };
 }

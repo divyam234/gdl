@@ -46,6 +46,18 @@ func (s *Server) ApplyScheduleRule(active *scheduler.Rule) {
 }
 
 func (s *Server) onAutomationTaskEvent(method, gid string) {
+	if s.proxies != nil {
+		switch method {
+		case "aria2.onDownloadComplete":
+			if proxyID, ok := s.takeTaskProxy(gid); ok {
+				s.proxies.ReportSuccess(proxyID)
+			}
+		case "aria2.onDownloadError":
+			if proxyID, ok := s.takeTaskProxy(gid); ok {
+				s.proxies.ReportFailure(proxyID)
+			}
+		}
+	}
 	if s.events == nil {
 		return
 	}

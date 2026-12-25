@@ -83,6 +83,36 @@ func (s *Service) SetHTTPClient(c *http.Client) {
 	}
 }
 
+// AddResolver prepends a custom or test resolver so it takes precedence over built-ins.
+func (s *Service) AddResolver(r Resolver) {
+	if r != nil {
+		s.resolvers = append([]Resolver{r}, s.resolvers...)
+	}
+}
+
+// MatchHoster reports whether rawURL matches any registered built-in hoster plugin.
+func (s *Service) MatchHoster(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	for _, r := range s.resolvers {
+		if r.Match(u) {
+			return true
+		}
+	}
+	return false
+}
+
+// ShouldAutoResolve reports whether rawURL should be passed through Resolve before downloading
+// (either because a built-in hoster plugin matches or at least one Debrid account is enabled).
+func (s *Service) ShouldAutoResolve(rawURL string) bool {
+	if s.MatchHoster(rawURL) {
+		return true
+	}
+	return s.Accounts != nil && len(s.Accounts.EnabledDebridAccounts()) > 0
+}
+
 // ListHosters returns metadata for all registered built-in hoster plugins.
 func (s *Service) ListHosters() []HosterInfo {
 	out := make([]HosterInfo, 0, len(s.resolvers))

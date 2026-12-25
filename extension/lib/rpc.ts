@@ -5,6 +5,12 @@ import type {
   GdlCategory,
   AddMediaPayload,
   AddMediaResult,
+  AddPlaylistPayload,
+  AddPlaylistResult,
+  GrabbedItem,
+  GrabLinksPayload,
+  GrabLinksResult,
+  PlaylistInfo,
   MediaInfo,
   MediaStatus,
   MediaExtractorListResult,
@@ -148,4 +154,19 @@ export const gdlRpc = {
 
   addMedia: (p: ServerProfile, payload: AddMediaPayload, timeoutMs = 15000) =>
     rpcCall<AddMediaResult>(p, "gdl.addMedia", [payload], timeoutMs),
+
+  grabLinks: (p: ServerProfile, payload: GrabLinksPayload, timeoutMs = 15000) =>
+    rpcCall<GrabLinksResult>(p, "gdl.grabLinks", [payload], timeoutMs),
+
+  listGrabbed: (p: ServerProfile, timeoutMs = 5000) =>
+    rpcCall<GrabbedItem[]>(p, "gdl.listGrabbed", [], timeoutMs),
+
+  inspectPlaylist: (
+    p: ServerProfile,
+    req: { url: string; cookies?: string; userAgent?: string },
+    timeoutMs = 60000,
+  ) => rpcCall<PlaylistInfo>(p, "gdl.inspectPlaylist", [req], timeoutMs),
+
+  addPlaylist: (p: ServerProfile, payload: AddPlaylistPayload, timeoutMs = 60000) =>
+    rpcCall<AddPlaylistResult>(p, "gdl.addPlaylist", [payload], timeoutMs),
 };

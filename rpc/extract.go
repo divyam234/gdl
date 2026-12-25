@@ -12,6 +12,8 @@ import (
 
 	"github.com/divyam234/gdl/extract"
 	"github.com/divyam234/gdl/events"
+	"github.com/divyam234/gdl"
+	"github.com/divyam234/gdl/hoster"
 )
 
 // ExtractService returns the server's archive extraction service (useful for tests or CLI wiring).
@@ -165,13 +167,15 @@ func (s *Server) methodExtractTask(params []json.RawMessage) (*extract.Result, e
 	return &res, nil
 }
 
-// onExtractTaskEvent runs automatic archive extraction when a download completes
-// and auto-extract is enabled.
+// onExtractTaskEvent runs post-download Mega.nz decryption (if applicable) followed by
+// automatic archive extraction (including waiting for all sibling parts of a package).
 func (s *Server) onExtractTaskEvent(method, gid string) {
 	if method != "aria2.onDownloadComplete" {
 		return
 	}
-	if !s.extract.Config().Enabled {
+	megaSpec, hasMega := s.takeMegaDecrypt(gid)
+	autoExtract := s.extract.Config().Enabled
+	if !hasMega && !autoExtract {
 		return
 	}
 	snap, ok := s.mgr.Get(gid)
@@ -179,23 +183,58 @@ func (s *Server) onExtractTaskEvent(method, gid string) {
 		return
 	}
 
-	var targets []string
-	outPath := s.mgr.ResolveOutPath(snap)
-	if extract.IsSupported(outPath) && !extract.IsSecondaryPart(outPath) {
-		targets = append(targets, outPath)
-	} else if snap.BTSnapshot != nil {
-		for _, f := range snap.BTSnapshot.Files {
-			if f.Selected && extract.IsSupported(f.Path) && !extract.IsSecondaryPart(f.Path) {
-				targets = append(targets, f.Path)
+	go func() {
+		outPath := s.mgr.ResolveOutPath(snap)
+
+		// Step 1: Decrypt Mega.nz AES-128-CTR payload in place BEFORE any archive extraction.
+		if hasMega && outPath != "" {
+			if err := hoster.DecryptMegaFile(outPath, megaSpec.KeyHex, megaSpec.NonceHex); err != nil {
+				s.broadcastCustomEvent("gdl.onExtractError", map[string]any{
+					"gid":         gid,
+					"archivePath": outPath,
+					"error":       "mega decrypt: " + err.Error(),
+				})
+				return
 			}
 		}
-	}
-	if len(targets) == 0 {
-		return
-	}
 
-	go func() {
+		if !autoExtract {
+			return
+		}
+
+		// Step 2: Determine extraction targets, waiting for all sibling parts in a package.
+		var targets []string
+		if snap.PackageID != "" && (extract.IsSupported(outPath) || extract.IsSecondaryPart(outPath)) {
+			siblings := s.tasksByPackage(snap.PackageID)
+			for _, sib := range siblings {
+				if sib.Status != gdl.StatusComplete {
+					// Still waiting for remaining archive parts in this package.
+					return
+				}
+			}
+			for _, sib := range siblings {
+				sibPath := s.mgr.ResolveOutPath(sib)
+				if extract.IsSupported(sibPath) && !extract.IsSecondaryPart(sibPath) {
+					targets = append(targets, sibPath)
+				}
+			}
+		} else if extract.IsSupported(outPath) && !extract.IsSecondaryPart(outPath) {
+			targets = append(targets, outPath)
+		} else if snap.BTSnapshot != nil {
+			for _, f := range snap.BTSnapshot.Files {
+				if f.Selected && extract.IsSupported(f.Path) && !extract.IsSecondaryPart(f.Path) {
+					targets = append(targets, f.Path)
+				}
+			}
+		}
+		if len(targets) == 0 {
+			return
+		}
+
 		for _, archivePath := range targets {
+			if !s.markArchiveExtracted(archivePath) {
+				continue
+			}
 			format := extract.DetectFormat(archivePath)
 			s.broadcastCustomEvent("gdl.onExtractStart", map[string]any{
 				"gid":         gid,

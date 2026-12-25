@@ -23,6 +23,8 @@ export interface Aria2TaskStatus {
   connections: string;
   dir: string;
   category?: string;
+  packageId?: string;
+  packageName?: string;
   files?: Aria2File[];
   errorCode?: string;
   errorMessage?: string;

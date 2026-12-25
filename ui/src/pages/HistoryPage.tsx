@@ -9,6 +9,7 @@ import {
   Copy,
   History,
   Magnet,
+  Package,
   RotateCcw,
   Trash2,
 } from "lucide-react";
@@ -58,7 +59,8 @@ export function HistoryPage() {
         name.includes(q) ||
         host.includes(q) ||
         t.gid.toLowerCase().includes(q) ||
-        (t.category || "").toLowerCase().includes(q)
+        (t.category || "").toLowerCase().includes(q) ||
+        (t.packageName || "").toLowerCase().includes(q)
       );
     });
   }, [stopped, filter, searchQuery]);
@@ -205,6 +207,12 @@ export function HistoryPage() {
                                 }}
                               />
                               {task.category}
+                            </span>
+                          )}
+                          {task.packageName && (
+                            <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-secondary)] px-2 py-0.5 text-[10px] font-medium text-[var(--muted)]">
+                              <Package className="h-2.5 w-2.5 text-[var(--accent)]" />
+                              <span className="max-w-[110px] truncate">{task.packageName}</span>
                             </span>
                           )}
                         </div>

@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 )
@@ -95,6 +96,51 @@ func DecryptMegaStream(src io.Reader, aesKey, nonce []byte) (io.Reader, error) {
 		S: cipher.NewCTR(block, iv),
 		R: src,
 	}, nil
+}
+
+// DecryptMegaFile decrypts a downloaded Mega.nz file in place using AES-128-CTR
+// (streaming via a sibling temp file followed by an atomic rename).
+func DecryptMegaFile(filePath, keyHex, nonceHex string) error {
+	aesKey, err := hex.DecodeString(strings.TrimSpace(keyHex))
+	if err != nil {
+		return fmt.Errorf("decode mega key hex: %w", err)
+	}
+	nonce, err := hex.DecodeString(strings.TrimSpace(nonceHex))
+	if err != nil {
+		return fmt.Errorf("decode mega nonce hex: %w", err)
+	}
+	src, err := os.Open(filePath)
+	if err != nil {
+		return fmt.Errorf("open mega file: %w", err)
+	}
+	dec, err := DecryptMegaStream(src, aesKey, nonce)
+	if err != nil {
+		_ = src.Close()
+		return err
+	}
+	tmpPath := filePath + ".mega.tmp"
+	dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		_ = src.Close()
+		return fmt.Errorf("create mega temp file: %w", err)
+	}
+	if _, err := io.Copy(dst, dec); err != nil {
+		_ = dst.Close()
+		_ = src.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("decrypt mega file: %w", err)
+	}
+	if err := dst.Close(); err != nil {
+		_ = src.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("close mega temp file: %w", err)
+	}
+	_ = src.Close()
+	if err := os.Rename(tmpPath, filePath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("replace mega file: %w", err)
+	}
+	return nil
 }
 
 func (r *MegaResolver) Resolve(ctx context.Context, client *http.Client, rawURL string, _ *Account) (*ResolvedResult, error) {

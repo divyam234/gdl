@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha1"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -59,6 +60,16 @@ type Server struct {
 	scheduler  *scheduler.Service
 	events     *events.Service
 	proxies    *proxy.Pool
+
+	taskMetaMu        sync.Mutex
+	megaDecrypt       map[string]megaDecryptSpec
+	taskProxy         map[string]string
+	extractedArchives map[string]struct{}
+}
+
+type megaDecryptSpec struct {
+	KeyHex   string
+	NonceHex string
 }
 
 type wsClient struct {
@@ -110,6 +121,9 @@ func NewServer(mgr *gdl.Manager, opts Options) *Server {
 		scheduler:       scheduler.NewService(),
 		events:          events.NewService(),
 		proxies:         proxy.NewPool(),
+		megaDecrypt:       make(map[string]megaDecryptSpec),
+		taskProxy:         make(map[string]string),
+		extractedArchives: make(map[string]struct{}),
 	}
 	s.grabber = linkgrabber.NewService(s.packagizer)
 	mgr.AddEventListener(s.BroadcastNotification)
@@ -494,6 +508,138 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 	return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: result}
 }
 
+func newPackageID() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return "pkg-" + hex.EncodeToString(b[:])
+}
+
+func (s *Server) trackMegaDecrypt(gid, keyHex, nonceHex string) {
+	if gid == "" || keyHex == "" || nonceHex == "" {
+		return
+	}
+	s.taskMetaMu.Lock()
+	s.megaDecrypt[gid] = megaDecryptSpec{KeyHex: keyHex, NonceHex: nonceHex}
+	s.taskMetaMu.Unlock()
+}
+
+func (s *Server) takeMegaDecrypt(gid string) (megaDecryptSpec, bool) {
+	s.taskMetaMu.Lock()
+	defer s.taskMetaMu.Unlock()
+	spec, ok := s.megaDecrypt[gid]
+	if ok {
+		delete(s.megaDecrypt, gid)
+	}
+	return spec, ok
+}
+
+func (s *Server) trackTaskProxy(gid, proxyID string) {
+	if gid == "" || proxyID == "" {
+		return
+	}
+	s.taskMetaMu.Lock()
+	s.taskProxy[gid] = proxyID
+	s.taskMetaMu.Unlock()
+}
+
+func (s *Server) takeTaskProxy(gid string) (string, bool) {
+	s.taskMetaMu.Lock()
+	defer s.taskMetaMu.Unlock()
+	id, ok := s.taskProxy[gid]
+	if ok {
+		delete(s.taskProxy, gid)
+	}
+	return id, ok
+}
+
+func (s *Server) markArchiveExtracted(archivePath string) bool {
+	s.taskMetaMu.Lock()
+	defer s.taskMetaMu.Unlock()
+	if _, exists := s.extractedArchives[archivePath]; exists {
+		return false
+	}
+	s.extractedArchives[archivePath] = struct{}{}
+	return true
+}
+
+func (s *Server) resolveHosterFiles(rawURL string) *hoster.ResolvedResult {
+	if s.hoster == nil || !s.hoster.ShouldAutoResolve(rawURL) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	res, err := s.hoster.Resolve(ctx, rawURL, false)
+	if err != nil || res == nil || len(res.Files) == 0 {
+		return nil
+	}
+	return res
+}
+
+func (s *Server) applyPackagizerToRequest(req *gdl.Request, sourceURL string) {
+	if s.packagizer == nil || len(req.URIs) == 0 {
+		return
+	}
+	out := s.packagizer.Apply(packagizer.Input{
+		URL:         req.URIs[0],
+		SourceURL:   sourceURL,
+		Filename:    req.Out,
+		Dir:         req.Dir,
+		PackageName: req.PackageName,
+		Category:    req.Category,
+		Split:       req.Split,
+	})
+	if len(out.MatchedRules) > 0 {
+		if out.Dir != "" {
+			req.Dir = out.Dir
+		}
+		if out.PackageName != "" {
+			req.PackageName = out.PackageName
+		}
+		if out.Category != "" {
+			req.Category = out.Category
+		}
+		if out.Filename != "" {
+			req.Out = out.Filename
+		}
+		if out.Split > 0 {
+			req.Split = out.Split
+		}
+	}
+	if req.PackageName != "" && req.PackageID == "" {
+		req.PackageID = newPackageID()
+	}
+}
+
+func (s *Server) selectProxyForRequest(req *gdl.Request) string {
+	if req.AllProxy == "" && len(req.URIs) > 0 && s.proxies != nil {
+		if px, ok := s.proxies.Select(req.URIs[0]); ok {
+			req.AllProxy = proxy.EffectiveURL(*px)
+			return px.ID
+		}
+	}
+	return ""
+}
+
+func mergeResolvedFileIntoRequest(req *gdl.Request, f hoster.ResolvedFile) {
+	req.URIs = []string{f.URL}
+	if req.Out == "" && f.Filename != "" {
+		req.Out = f.Filename
+	}
+	if req.Referer == "" && f.Referer != "" {
+		req.Referer = f.Referer
+	}
+	if len(f.Headers) > 0 {
+		if req.Headers == nil {
+			req.Headers = make(http.Header)
+		}
+		for k, v := range f.Headers {
+			if req.Headers.Get(k) == "" {
+				req.Headers.Set(k, v)
+			}
+		}
+	}
+}
+
 func (s *Server) methodAddURI(params []json.RawMessage, extended bool) (string, error) {
 	if len(params) == 0 {
 		return "", fmt.Errorf("missing uris parameter")
@@ -506,15 +652,64 @@ func (s *Server) methodAddURI(params []json.RawMessage, extended bool) (string, 
 	if len(params) >= 2 {
 		applyRPCOptions(&req, params[1], extended)
 	}
-	if req.AllProxy == "" && len(req.URIs) > 0 && s.proxies != nil {
-		if px, ok := s.proxies.Select(req.URIs[0]); ok {
-			req.AllProxy = proxy.EffectiveURL(*px)
+
+	var megaSpec megaDecryptSpec
+	if extended && len(req.URIs) == 1 {
+		if resolved := s.resolveHosterFiles(req.URIs[0]); resolved != nil {
+			if len(resolved.Files) > 1 {
+				pkgName := req.PackageName
+				if pkgName == "" {
+					pkgName = resolved.PackageName
+				}
+				pkgID := req.PackageID
+				if pkgID == "" && pkgName != "" {
+					pkgID = newPackageID()
+				}
+				var firstGID string
+				for _, rf := range resolved.Files {
+					sub := req
+					sub.Headers = req.Headers.Clone()
+					sub.Out = ""
+					sub.PackageID = pkgID
+					sub.PackageName = pkgName
+					mergeResolvedFileIntoRequest(&sub, rf)
+					s.applyPackagizerToRequest(&sub, req.Referer)
+					proxyID := s.selectProxyForRequest(&sub)
+					task, err := s.mgr.Add(sub)
+					if err != nil {
+						continue
+					}
+					s.trackTaskProxy(task.GID, proxyID)
+					s.trackMegaDecrypt(task.GID, rf.MegaKeyHex, rf.MegaNonceHex)
+					if firstGID == "" {
+						firstGID = task.GID
+					}
+				}
+				if firstGID != "" {
+					return firstGID, nil
+				}
+			} else if len(resolved.Files) == 1 {
+				rf := resolved.Files[0]
+				mergeResolvedFileIntoRequest(&req, rf)
+				if req.PackageName == "" && resolved.PackageName != "" && rf.Filename != resolved.PackageName {
+					req.PackageName = resolved.PackageName
+				}
+				megaSpec = megaDecryptSpec{KeyHex: rf.MegaKeyHex, NonceHex: rf.MegaNonceHex}
+			}
 		}
 	}
+
+	if extended {
+		s.applyPackagizerToRequest(&req, req.Referer)
+	}
+
+	proxyID := s.selectProxyForRequest(&req)
 	task, err := s.mgr.Add(req)
 	if err != nil {
 		return "", err
 	}
+	s.trackTaskProxy(task.GID, proxyID)
+	s.trackMegaDecrypt(task.GID, megaSpec.KeyHex, megaSpec.NonceHex)
 	return task.GID, nil
 }
 

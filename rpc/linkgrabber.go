@@ -139,7 +139,7 @@ func (s *Server) methodConfirmGrabbed(params []json.RawMessage) (any, error) {
 		if targetURL == "" {
 			targetURL = it.URL
 		}
-		req := gdl.Request{
+		baseReq := gdl.Request{
 			URIs:        []string{targetURL},
 			Dir:         it.Dir,
 			Out:         it.Filename,
@@ -149,10 +149,57 @@ func (s *Server) methodConfirmGrabbed(params []json.RawMessage) (any, error) {
 			Split:       it.Split,
 			Paused:      p.Paused,
 		}
-		task, err := s.mgr.Add(req)
+		if resolved := s.resolveHosterFiles(targetURL); resolved != nil {
+			if len(resolved.Files) > 1 {
+				subPkgName := pkgName
+				if subPkgName == "" {
+					subPkgName = resolved.PackageName
+				}
+				subPkgID := pkgID
+				if subPkgID == "" && subPkgName != "" {
+					if existing, ok := pkgIDs[subPkgName]; ok {
+						subPkgID = existing
+					} else {
+						subPkgID = newPackageID()
+						pkgIDs[subPkgName] = subPkgID
+					}
+				}
+				for _, rf := range resolved.Files {
+					sub := baseReq
+					sub.Out = ""
+					sub.PackageID = subPkgID
+					sub.PackageName = subPkgName
+					mergeResolvedFileIntoRequest(&sub, rf)
+					proxyID := s.selectProxyForRequest(&sub)
+					task, err := s.mgr.Add(sub)
+					if err != nil {
+						continue
+					}
+					s.trackTaskProxy(task.GID, proxyID)
+					s.trackMegaDecrypt(task.GID, rf.MegaKeyHex, rf.MegaNonceHex)
+					gids = append(gids, task.GID)
+				}
+				continue
+			} else if len(resolved.Files) == 1 {
+				rf := resolved.Files[0]
+				mergeResolvedFileIntoRequest(&baseReq, rf)
+				proxyID := s.selectProxyForRequest(&baseReq)
+				task, err := s.mgr.Add(baseReq)
+				if err != nil {
+					continue
+				}
+				s.trackTaskProxy(task.GID, proxyID)
+				s.trackMegaDecrypt(task.GID, rf.MegaKeyHex, rf.MegaNonceHex)
+				gids = append(gids, task.GID)
+				continue
+			}
+		}
+		proxyID := s.selectProxyForRequest(&baseReq)
+		task, err := s.mgr.Add(baseReq)
 		if err != nil {
 			continue
 		}
+		s.trackTaskProxy(task.GID, proxyID)
 		gids = append(gids, task.GID)
 	}
 	return map[string]any{

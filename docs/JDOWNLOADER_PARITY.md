@@ -102,3 +102,13 @@ Legend: `[x]` Done & tested · `[/]` In progress · `[ ]` Pending
   - `go test -tags sqlite -race ./...` — **ALL PACKAGES PASS** (`gdl`, `bt`, `checksum`, `clipboard`, `cmd/gdl`, `compat`, `engine`, `events`, `extract`, `hoster`, `linkgrabber`, `media`, `packagizer`, `protocol`, `proxy`, `ratelimit`, `rpc`, `scheduler`, `state`, `store`)
   - `(cd ui && bun run build)` — **PASS** (`vite build`, exit 0)
   - `make build` (`CGO_ENABLED=0 -tags sqlite`) — **PASS** (`bin/gdl` built & verified with `--watch-clipboard` and `--cnl-listen`)
+- **2026-12-25 — End-to-End Wiring, Web UI Package Groups & Browser Extension Parity**
+  - Auto-wired hoster/Debrid resolution (`hoster.Service.ShouldAutoResolve`) + post-download Mega.nz AES-128-CTR decryption (`hoster.DecryptMegaFile`) into `gdl.addUri`, `gdl.confirmGrabbed`, and `onExtractTaskEvent` (runs before auto-extract).
+  - Multi-part archive wait-for-all-parts synchronization in `rpc/extract.go` (waits until all sibling tasks in `PackageID` complete, deduplicated).
+  - Closed Proxy Pool (`Select` in `gdl.addUri` & `gdl.confirmGrabbed`; `ReportSuccess`/`ReportFailure` on download complete/error) & Packagizer (`Apply` in `gdl.addUri`) feedback loops.
+  - Web UI collapsible Package Groups (`PackageGroupList.tsx`, `ActivePage.tsx`, `WaitingPage.tsx`, `HistoryPage.tsx`) with combined progress, aggregate speed/ETA, and batch Pause/Resume/Remove controls.
+  - Browser Extension parity (`grabLinks`, `listGrabbed`, `inspectPlaylist`, `addPlaylist` RPCs; "Send to gdl LinkGrabber" context menu; popup quick Grab button & playlist inspector/queue).
+  - `go test -tags sqlite -race ./...` — **ALL PACKAGES PASS** (including 4 new end-to-end tests in `rpc/pipeline_test.go`)
+  - `(cd ui && bun run build)` — **PASS** (`vite build`, exit 0)
+  - `(cd extension && bun run typecheck && bun run zip:all)` — **PASS** (Chrome MV3 & Firefox MV3 bundles built & zipped)
+  - `make build` (`CGO_ENABLED=0 -tags sqlite`) — **PASS** (`bin/gdl`, exit 0)
