@@ -131,11 +131,23 @@ func TestMediaRPC_AddMediaDualTrackAutoRemux(t *testing.T) {
 		t.Fatalf("addMedia error: %+v", resp.Error)
 	}
 
+	resMap, _ := resp.Result.(map[string]any)
+	gid, _ := resMap["gid"].(string)
+	if gid == "" {
+		t.Fatalf("expected non-empty gid in addMedia response: %+v", resMap)
+	}
+
 	mergedPath := filepath.Join(outDir, "Sample Dual Track.mp4")
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if info, err := os.Stat(mergedPath); err == nil && info.Size() > 0 {
-			return
+		snap, ok := mgr.Get(gid)
+		if ok && snap.Status == gdl.StatusComplete {
+			if info, err := os.Stat(mergedPath); err == nil && info.Size() > 0 {
+				if all := mgr.ListByStatus(gdl.StatusActive, gdl.StatusWaiting, gdl.StatusPaused, gdl.StatusComplete, gdl.StatusError, gdl.StatusRemoved); len(all) != 1 {
+					t.Fatalf("expected exactly 1 unified task in manager, got %d", len(all))
+				}
+				return
+			}
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -144,8 +156,6 @@ func TestMediaRPC_AddMediaDualTrackAutoRemux(t *testing.T) {
 	for _, e := range entries {
 		names = append(names, e.Name())
 	}
-	resMap, _ := resp.Result.(map[string]any)
-	vSnap, _ := mgr.Get(resMap["videoGid"].(string))
-	aSnap, _ := mgr.Get(resMap["audioGid"].(string))
-	t.Fatalf("expected merged file %s; entries=%v vSnap=%+v aSnap=%+v", mergedPath, names, vSnap, aSnap)
+	snap, _ := mgr.Get(gid)
+	t.Fatalf("expected merged file %s; entries=%v snap=%+v", mergedPath, names, snap)
 }

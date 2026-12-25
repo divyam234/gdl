@@ -1,6 +1,7 @@
 package gdl
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -321,6 +322,9 @@ type Request struct {
 	// OnBTComplete is invoked when a BitTorrent download finishes downloading
 	// its payload (before seeding completes, if seeding is active).
 	OnBTComplete func(*Result)
+	// CustomRunner optionally overrides the default client.Do execution for a task
+	// (used for transparent multi-track media downloads that download and remux as one entry).
+	CustomRunner func(ctx context.Context, onProgress func(Progress)) (*Result, error) `json:"-"`
 }
 
 // Option mutates a Request.

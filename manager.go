@@ -1121,7 +1121,15 @@ func (m *Manager) startTask(task *Task) {
 			}
 		}
 
-		res, err := m.client.Do(tctx, req)
+		var (
+			res *Result
+			err error
+		)
+		if req.CustomRunner != nil {
+			res, err = req.CustomRunner(tctx, req.OnProgress)
+		} else {
+			res, err = m.client.Do(tctx, req)
+		}
 		tcancel()
 		// Capture final BT snapshot before clearing live session reference.
 		task.mu.Lock()

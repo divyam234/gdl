@@ -915,9 +915,7 @@ export default defineBackground(() => {
                 type: "basic",
                 iconUrl: browser.runtime.getURL("/icon/128.png"),
                 title: "Sent media to gdl",
-                message: result.merged
-                  ? `${result.filename} (auto-merging audio + video)`
-                  : result.filename,
+                message: result.filename,
               });
             }
             await refreshBadge();

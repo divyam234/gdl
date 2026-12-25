@@ -201,12 +201,7 @@ export function App() {
         showToast("err", resp.error || "Failed to queue media");
         return;
       }
-      showToast(
-        "ok",
-        resp.result?.merged
-          ? `Queued ${resp.result.filename} (auto-merging)`
-          : `Queued ${resp.result?.filename ?? "media"}`,
-      );
+      showToast("ok", `Queued ${resp.result?.filename ?? "media"}`);
       setMediaInfo(null);
       const snap = await sendMsg<QueueSnapshot>({ type: "GET_SNAPSHOT" });
       setSnapshot(snap);

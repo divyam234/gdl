@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/divyam234/gdl"
@@ -16,16 +17,6 @@ import (
 	"github.com/divyam234/gdl/media"
 )
 
-type pendingMediaMerge struct {
-	videoGID   string
-	audioGID   string
-	videoPath  string
-	audioPath  string
-	outputPath string
-	videoDone  bool
-	audioDone  bool
-	started    bool
-}
 
 // MediaService returns the server's media extractor service (useful for tests or CLI wiring).
 func (s *Server) MediaService() *media.Service {
@@ -296,7 +287,9 @@ func (s *Server) methodAddMedia(params []json.RawMessage) (map[string]any, error
 		}, nil
 	}
 
-	// Dual-track download (video + audio) with automatic remux on completion.
+	// Dual-track download (video + audio) presented as a single unified task
+	// that downloads both streams concurrently to hidden temp files and remuxes
+	// them into the final container before completing.
 	vExt := strings.TrimSpace(chosen.VideoTrack.Ext)
 	if vExt == "" {
 		vExt = ext
@@ -306,127 +299,190 @@ func (s *Server) methodAddMedia(params []json.RawMessage) (map[string]any, error
 		aExt = "m4a"
 	}
 
-	vOut := fmt.Sprintf(".%s.video.%s", filenameBase, vExt)
-	aOut := fmt.Sprintf(".%s.audio.%s", filenameBase, aExt)
-
-	vTask, err := s.mgr.Add(buildTrackReq(chosen.VideoTrack, vOut))
-	if err != nil {
-		return nil, fmt.Errorf("queue video track: %w", err)
-	}
-	aTask, err := s.mgr.Add(buildTrackReq(chosen.AudioTrack, aOut))
-	if err != nil {
-		_ = s.mgr.Remove(vTask.GID)
-		return nil, fmt.Errorf("queue audio track: %w", err)
-	}
-
 	finalPath := uniqueOutputPath(filepath.Join(outDir, finalFilename))
-	job := &pendingMediaMerge{
-		videoGID:   vTask.GID,
-		audioGID:   aTask.GID,
-		videoPath:  filepath.Join(outDir, vOut),
-		audioPath:  filepath.Join(outDir, aOut),
-		outputPath: finalPath,
+	finalOut := filepath.Base(finalPath)
+
+	nonce := time.Now().UnixNano()
+	vOut := fmt.Sprintf(".%s.%d.video.%s", filenameBase, nonce, vExt)
+	aOut := fmt.Sprintf(".%s.%d.audio.%s", filenameBase, nonce, aExt)
+
+	allowOverwrite := true
+	noAutoRename := false
+
+	vReq := buildTrackReq(chosen.VideoTrack, vOut)
+	vReq.Paused = false
+	vReq.AllowOverwrite = &allowOverwrite
+	vReq.AutoFileRename = &noAutoRename
+
+	aReq := buildTrackReq(chosen.AudioTrack, aOut)
+	aReq.Paused = false
+	aReq.AllowOverwrite = &allowOverwrite
+	aReq.AutoFileRename = &noAutoRename
+
+	vTotalHint := chosen.VideoTrack.Filesize
+	aTotalHint := chosen.AudioTrack.Filesize
+
+	outerReq := buildTrackReq(chosen.VideoTrack, finalOut)
+	outerReq.CustomRunner = func(ctx context.Context, onProgress func(gdl.Progress)) (*gdl.Result, error) {
+		startedAt := time.Now()
+		gctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		var (
+			mu    sync.Mutex
+			vProg gdl.Progress
+			aProg gdl.Progress
+		)
+		emitProgress := func() {
+			if onProgress == nil {
+				return
+			}
+			vTotal := vProg.TotalBytes
+			if vTotal <= 0 {
+				vTotal = vTotalHint
+			}
+			aTotal := aProg.TotalBytes
+			if aTotal <= 0 {
+				aTotal = aTotalHint
+			}
+			total := vTotal + aTotal
+			completed := vProg.CompletedBytes + aProg.CompletedBytes
+			if total > 0 && completed > total {
+				completed = total
+			}
+			speed := vProg.Speed + aProg.Speed
+			var eta time.Duration
+			if speed > 0 && total > completed {
+				eta = time.Duration(float64(total-completed) / speed * float64(time.Second))
+			}
+			onProgress(gdl.Progress{
+				TotalBytes:     total,
+				CompletedBytes: completed,
+				Speed:          speed,
+				ETA:            eta,
+				ActiveConns:    vProg.ActiveConns + aProg.ActiveConns,
+				Elapsed:        time.Since(startedAt),
+			})
+		}
+
+		vRun := vReq
+		vRun.OnProgress = func(p gdl.Progress) {
+			mu.Lock()
+			vProg = p
+			emitProgress()
+			mu.Unlock()
+		}
+		aRun := aReq
+		aRun.OnProgress = func(p gdl.Progress) {
+			mu.Lock()
+			aProg = p
+			emitProgress()
+			mu.Unlock()
+		}
+
+		var (
+			vRes, aRes *gdl.Result
+			vErr, aErr error
+			wg         sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			vRes, vErr = s.mgr.Client().Do(gctx, vRun)
+			if vErr != nil {
+				cancel()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			aRes, aErr = s.mgr.Client().Do(gctx, aRun)
+			if aErr != nil {
+				cancel()
+			}
+		}()
+		wg.Wait()
+
+		if vErr != nil {
+			return nil, fmt.Errorf("download video track: %w", vErr)
+		}
+		if aErr != nil {
+			return nil, fmt.Errorf("download audio track: %w", aErr)
+		}
+
+		vPath := filepath.Join(outDir, vOut)
+		if vRes != nil && vRes.OutPath != "" {
+			vPath = vRes.OutPath
+		}
+		aPath := filepath.Join(outDir, aOut)
+		if aRes != nil && aRes.OutPath != "" {
+			aPath = aRes.OutPath
+		}
+
+		if err := media.Remux(ctx, vPath, aPath, finalPath); err != nil {
+			s.broadcastCustomEvent("gdl.onMediaMergeError", map[string]any{
+				"filename": finalOut,
+				"error":    err.Error(),
+			})
+			return nil, fmt.Errorf("remux media: %w", err)
+		}
+
+		// Clean up temporary track files and any sidecar state files.
+		_ = os.Remove(vPath)
+		_ = os.Remove(aPath)
+		_ = os.Remove(vPath + ".gdl")
+		_ = os.Remove(aPath + ".gdl")
+
+		var finalSize int64
+		if fi, err := os.Stat(finalPath); err == nil {
+			finalSize = fi.Size()
+		} else {
+			if vRes != nil {
+				finalSize += vRes.TotalBytes
+			}
+			if aRes != nil {
+				finalSize += aRes.TotalBytes
+			}
+		}
+
+		var downloaded int64
+		if vRes != nil {
+			downloaded += vRes.Downloaded
+		}
+		if aRes != nil {
+			downloaded += aRes.Downloaded
+		}
+		elapsed := time.Since(startedAt)
+		var avgSpeed float64
+		if elapsed > 0 && downloaded > 0 {
+			avgSpeed = float64(downloaded) / elapsed.Seconds()
+		}
+
+		s.broadcastCustomEvent("gdl.onMediaMerged", map[string]any{
+			"outputPath": finalPath,
+			"filename":   finalOut,
+			"engine":     "pure-go",
+		})
+
+		return &gdl.Result{
+			OutPath:      finalPath,
+			TotalBytes:   finalSize,
+			Downloaded:   downloaded,
+			Duration:     elapsed,
+			AverageSpeed: avgSpeed,
+		}, nil
 	}
 
-	s.mediaMu.Lock()
-	s.mediaMerges[vTask.GID] = job
-	s.mediaMerges[aTask.GID] = job
-	s.mediaMu.Unlock()
-
-	// Handle fast-completing local/tiny streams that may finish before registration.
-	if snap, ok := s.mgr.Get(vTask.GID); ok && snap.Status == gdl.StatusComplete {
-		s.onMediaTrackEvent("aria2.onDownloadComplete", vTask.GID)
-	}
-	if snap, ok := s.mgr.Get(aTask.GID); ok && snap.Status == gdl.StatusComplete {
-		s.onMediaTrackEvent("aria2.onDownloadComplete", aTask.GID)
+	task, err := s.mgr.Add(outerReq)
+	if err != nil {
+		return nil, fmt.Errorf("queue media download: %w", err)
 	}
 
 	return map[string]any{
-		"gid":         vTask.GID,
-		"videoGid":    vTask.GID,
-		"audioGid":    aTask.GID,
+		"gid":         task.GID,
 		"merged":      true,
 		"remuxEngine": chosen.RemuxEngine,
-		"filename":    filepath.Base(finalPath),
+		"filename":    finalOut,
 	}, nil
-}
-
-func (s *Server) onMediaTrackEvent(event, gid string) {
-	s.mediaMu.Lock()
-	job, ok := s.mediaMerges[gid]
-	if !ok {
-		s.mediaMu.Unlock()
-		return
-	}
-
-	switch event {
-	case "aria2.onDownloadError", "aria2.onDownloadStop":
-		delete(s.mediaMerges, job.videoGID)
-		delete(s.mediaMerges, job.audioGID)
-		s.mediaMu.Unlock()
-		return
-	case "aria2.onDownloadComplete":
-		if gid == job.videoGID {
-			job.videoDone = true
-		}
-		if gid == job.audioGID {
-			job.audioDone = true
-		}
-		if !job.videoDone || !job.audioDone || job.started {
-			s.mediaMu.Unlock()
-			return
-		}
-		job.started = true
-		delete(s.mediaMerges, job.videoGID)
-		delete(s.mediaMerges, job.audioGID)
-		s.mediaMu.Unlock()
-
-		go s.finishMediaMerge(job)
-	default:
-		s.mediaMu.Unlock()
-	}
-}
-
-func (s *Server) finishMediaMerge(job *pendingMediaMerge) {
-	vPath := job.videoPath
-	aPath := job.audioPath
-	if vSnap, vok := s.mgr.Get(job.videoGID); vok {
-		if p := s.mgr.ResolveOutPath(vSnap); p != "" {
-			vPath = p
-		}
-	}
-	if aSnap, aok := s.mgr.Get(job.audioGID); aok {
-		if p := s.mgr.ResolveOutPath(aSnap); p != "" {
-			aPath = p
-		}
-	}
-	if vPath == "" || aPath == "" {
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-
-	if err := media.Remux(ctx, vPath, aPath, job.outputPath); err != nil {
-		s.broadcastCustomEvent("gdl.onMediaMergeError", map[string]any{
-			"videoGid": job.videoGID,
-			"audioGid": job.audioGID,
-			"error":    err.Error(),
-		})
-		return
-	}
-
-	// Clean up temporary track files after successful remux.
-	_ = os.Remove(vPath)
-	_ = os.Remove(aPath)
-
-	s.broadcastCustomEvent("gdl.onMediaMerged", map[string]any{
-		"videoGid":   job.videoGID,
-		"audioGid":   job.audioGID,
-		"outputPath": job.outputPath,
-		"filename":   filepath.Base(job.outputPath),
-		"engine":     "pure-go",
-	})
 }
 
 func (s *Server) broadcastCustomEvent(method string, payload map[string]any) {

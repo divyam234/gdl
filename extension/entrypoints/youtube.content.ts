@@ -24,7 +24,23 @@ function formatSize(bytes?: number, approx?: boolean): string {
   return approx ? `~${text}` : text;
 }
 
-function makeDownloadIcon(): SVGSVGElement {
+function makeDownloadIcon(size = 18): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.9");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.style.flexShrink = "0";
+  svg.innerHTML = `<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/>`;
+  return svg;
+}
+
+function makeAudioIcon(): SVGSVGElement {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
   svg.setAttribute("width", "18");
@@ -32,11 +48,11 @@ function makeDownloadIcon(): SVGSVGElement {
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("fill", "none");
   svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-width", "1.9");
   svg.setAttribute("stroke-linecap", "round");
   svg.setAttribute("stroke-linejoin", "round");
   svg.style.flexShrink = "0";
-  svg.innerHTML = `<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/>`;
+  svg.innerHTML = `<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>`;
   return svg;
 }
 
@@ -48,13 +64,21 @@ function makeChevronIcon(): SVGSVGElement {
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("fill", "none");
   svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "2.2");
+  svg.setAttribute("stroke-width", "2.1");
   svg.setAttribute("stroke-linecap", "round");
   svg.setAttribute("stroke-linejoin", "round");
   svg.style.flexShrink = "0";
   svg.style.transition = "transform 150ms ease";
   svg.innerHTML = `<path d="m6 9 6 6 6-6"/>`;
   return svg;
+}
+
+function qualitySupBadge(fmt: MediaFormatOption): string {
+  if (fmt.kind === "audio") return "";
+  if ((fmt.height ?? 0) >= 2160) return "4K";
+  if ((fmt.height ?? 0) >= 1440) return "2K";
+  if ((fmt.height ?? 0) >= 720) return "HD";
+  return "";
 }
 
 export default defineContentScript({
@@ -73,6 +97,20 @@ export default defineContentScript({
     const isVideoPage = () =>
       location.pathname === "/watch" || location.pathname.startsWith("/shorts/");
 
+    const applyBtnStyle = (btn: HTMLButtonElement, hovered: boolean, open: boolean) => {
+      const dark = isDarkMode();
+      const bg = open || hovered
+        ? dark
+          ? "rgba(255, 255, 255, 0.2)"
+          : "rgba(0, 0, 0, 0.1)"
+        : dark
+          ? "rgba(255, 255, 255, 0.1)"
+          : "rgba(0, 0, 0, 0.05)";
+      const fg = dark ? "#f1f1f1" : "#0f0f0f";
+      btn.style.background = bg;
+      btn.style.color = fg;
+    };
+
     const closePanel = () => {
       isOpen = false;
       const panel = document.getElementById(PANEL_ID);
@@ -89,33 +127,9 @@ export default defineContentScript({
       activeChevron = null;
     };
 
-    const applyBtnStyle = (btn: HTMLButtonElement, hovered: boolean, open: boolean) => {
-      const dark = isDarkMode();
-      const bg = open
-        ? dark
-          ? "rgba(62, 166, 255, 0.2)"
-          : "rgba(6, 95, 212, 0.12)"
-        : hovered
-          ? dark
-            ? "rgba(255, 255, 255, 0.2)"
-            : "rgba(0, 0, 0, 0.1)"
-          : dark
-            ? "rgba(255, 255, 255, 0.1)"
-            : "rgba(0, 0, 0, 0.05)";
-      const fg = open ? (dark ? "#3ea6ff" : "#065fd4") : dark ? "#f1f1f1" : "#0f0f0f";
-      const border = open
-        ? dark
-          ? "1px solid rgba(62, 166, 255, 0.45)"
-          : "1px solid rgba(6, 95, 212, 0.35)"
-        : "1px solid transparent";
-      btn.style.background = bg;
-      btn.style.color = fg;
-      btn.style.border = border;
-    };
-
     const positionPanel = (btn: HTMLButtonElement, panel: HTMLDivElement) => {
       const rect = btn.getBoundingClientRect();
-      const panelWidth = 340;
+      const panelWidth = 300;
       const margin = 12;
       let left = rect.right - panelWidth;
       if (left < margin) left = Math.max(margin, rect.left);
@@ -141,20 +155,21 @@ export default defineContentScript({
       const dark = isDarkMode();
       panel = document.createElement("div");
       panel.id = PANEL_ID;
+      panel.setAttribute("role", "menu");
       panel.style.cssText = [
         "display:none",
         "position:fixed",
-        "width:340px",
+        "width:300px",
         "max-width:calc(100vw - 24px)",
-        "border-radius:14px",
-        `background:${dark ? "#18181b" : "#ffffff"}`,
-        `color:${dark ? "#f4f4f5" : "#0f0f0f"}`,
-        `border:1px solid ${dark ? "rgba(255,255,255,0.12)" : "rgba(0,0,0,0.12)"}`,
-        `box-shadow:${dark ? "0 16px 40px rgba(0,0,0,0.55)" : "0 12px 32px rgba(0,0,0,0.16)"}`,
+        "border-radius:12px",
+        `background:${dark ? "#282828" : "#ffffff"}`,
+        `color:${dark ? "#f1f1f1" : "#0f0f0f"}`,
+        `box-shadow:${dark ? "0 4px 32px 0 rgba(0,0,0,0.45)" : "0 4px 32px 0 rgba(0,0,0,0.12)"}`,
         "font-family:Roboto,Arial,sans-serif",
         "z-index:2147483647",
         "overflow:hidden",
         "box-sizing:border-box",
+        "padding:8px 0",
       ].join(";");
       document.body.appendChild(panel);
       return panel;
@@ -182,7 +197,7 @@ export default defineContentScript({
 
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.title = "Download video with audio via gdl";
+      btn.title = "Download via gdl";
       btn.style.cssText = [
         "display:inline-flex",
         "align-items:center",
@@ -192,6 +207,7 @@ export default defineContentScript({
         "min-height:36px",
         "padding:0 14px 0 12px",
         "border-radius:18px",
+        "border:none",
         "cursor:pointer",
         "font-family:Roboto,Arial,sans-serif",
         "font-size:14px",
@@ -200,11 +216,11 @@ export default defineContentScript({
         "letter-spacing:0",
         "white-space:nowrap",
         "box-sizing:border-box",
-        "transition:background 140ms ease,color 140ms ease,border-color 140ms ease",
+        "transition:background 120ms ease",
       ].join(";");
       applyBtnStyle(btn, false, false);
 
-      const dlIcon = makeDownloadIcon();
+      const dlIcon = makeDownloadIcon(18);
       const label = document.createElement("span");
       label.textContent = "gdl";
       const chevron = makeChevronIcon();
@@ -221,36 +237,59 @@ export default defineContentScript({
 
       const panel = ensurePanel();
 
-      const renderPanelChrome = (
+      const renderPanel = (
         statusText: string,
         statusKind: "muted" | "error" | "warn" | "ok" = "muted",
         formats: MediaFormatOption[] = [],
         showRetry = false,
       ) => {
         const dark = isDarkMode();
-        panel.style.background = dark ? "#18181b" : "#ffffff";
-        panel.style.color = dark ? "#f4f4f5" : "#0f0f0f";
-        panel.style.borderColor = dark ? "rgba(255,255,255,0.12)" : "rgba(0,0,0,0.12)";
+        const dividerColor = dark ? "rgba(255,255,255,0.1)" : "rgba(0,0,0,0.1)";
+        const mutedColor = dark ? "#aaaaaa" : "#606060";
+        const hoverBg = dark ? "rgba(255,255,255,0.1)" : "rgba(0,0,0,0.05)";
+        const primaryFg = dark ? "#f1f1f1" : "#0f0f0f";
+        const accentColor = dark ? "#3ea6ff" : "#065fd4";
+
+        panel.style.background = dark ? "#282828" : "#ffffff";
+        panel.style.color = primaryFg;
+        panel.style.boxShadow = dark
+          ? "0 4px 32px 0 rgba(0,0,0,0.45)"
+          : "0 4px 32px 0 rgba(0,0,0,0.12)";
         panel.innerHTML = "";
 
+        // Native YouTube-style menu header
         const header = document.createElement("div");
         header.style.cssText = [
           "display:flex",
           "align-items:center",
           "justify-content:space-between",
-          "padding:10px 12px",
-          `border-bottom:1px solid ${dark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.08)"}`,
+          "gap:8px",
+          "padding:4px 16px 10px",
+          `border-bottom:1px solid ${dividerColor}`,
         ].join(";");
 
         const titleWrap = document.createElement("div");
-        titleWrap.style.cssText = "display:flex;align-items:center;gap:7px;font-size:13px;font-weight:600;";
-        const dot = document.createElement("span");
-        dot.style.cssText =
-          "width:8px;height:8px;border-radius:999px;background:#3ea6ff;display:inline-block;flex-shrink:0;";
-        const titleSpan = document.createElement("span");
-        titleSpan.textContent = "Download via gdl";
-        titleWrap.appendChild(dot);
-        titleWrap.appendChild(titleSpan);
+        titleWrap.style.cssText = "min-width:0;flex:1;";
+
+        const heading = document.createElement("div");
+        heading.style.cssText = "font-size:14px;font-weight:500;line-height:20px;";
+        heading.textContent = "Download quality";
+        titleWrap.appendChild(heading);
+
+        if (formats.length > 0 && statusText) {
+          const sub = document.createElement("div");
+          sub.style.cssText = [
+            "font-size:12px",
+            "line-height:16px",
+            `color:${mutedColor}`,
+            "overflow:hidden",
+            "text-overflow:ellipsis",
+            "white-space:nowrap",
+            "margin-top:1px",
+          ].join(";");
+          sub.textContent = statusText;
+          titleWrap.appendChild(sub);
+        }
 
         const closeBtn = document.createElement("button");
         closeBtn.type = "button";
@@ -259,13 +298,25 @@ export default defineContentScript({
         closeBtn.style.cssText = [
           "background:transparent",
           "border:none",
-          `color:${dark ? "#a1a1aa" : "#606060"}`,
+          `color:${mutedColor}`,
           "cursor:pointer",
-          "font-size:14px",
+          "font-size:15px",
           "line-height:1",
-          "padding:4px 6px",
-          "border-radius:6px",
+          "width:28px",
+          "height:28px",
+          "border-radius:999px",
+          "display:inline-flex",
+          "align-items:center",
+          "justify-content:center",
+          "flex-shrink:0",
+          "transition:background 120ms ease",
         ].join(";");
+        closeBtn.onmouseenter = () => {
+          closeBtn.style.background = hoverBg;
+        };
+        closeBtn.onmouseleave = () => {
+          closeBtn.style.background = "transparent";
+        };
         closeBtn.onclick = (e) => {
           e.stopPropagation();
           closePanel();
@@ -275,139 +326,169 @@ export default defineContentScript({
         header.appendChild(closeBtn);
         panel.appendChild(header);
 
-        const body = document.createElement("div");
-        body.style.cssText = "padding:10px 12px;";
+        // Status-only view (loading / error / queued confirmation)
+        if (formats.length === 0) {
+          const msgWrap = document.createElement("div");
+          msgWrap.style.cssText = "padding:12px 16px 6px;";
 
-        const statusColors = {
-          muted: dark ? "#a1a1aa" : "#606060",
-          error: dark ? "#f87171" : "#dc2626",
-          warn: dark ? "#fbbf24" : "#b45309",
-          ok: dark ? "#34d399" : "#059669",
-        };
-        const statusEl = document.createElement("div");
-        statusEl.style.cssText = [
-          "font-size:12px",
-          "line-height:1.45",
-          `color:${statusColors[statusKind]}`,
-          "word-break:break-word",
-          formats.length > 0 ? "margin-bottom:8px;font-weight:500;" : "padding:4px 0;",
-        ].join(";");
-        statusEl.textContent = statusText;
-        body.appendChild(statusEl);
-
-        if (showRetry) {
-          const retryBtn = document.createElement("button");
-          retryBtn.type = "button";
-          retryBtn.textContent = "Retry";
-          retryBtn.style.cssText = [
-            "margin-top:8px",
-            "padding:6px 12px",
-            "border-radius:8px",
-            `border:1px solid ${dark ? "rgba(255,255,255,0.16)" : "rgba(0,0,0,0.15)"}`,
-            `background:${dark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.05)"}`,
-            `color:${dark ? "#f4f4f5" : "#0f0f0f"}`,
-            "font-size:12px",
-            "font-weight:500",
-            "cursor:pointer",
-          ].join(";");
-          retryBtn.onclick = (e) => {
-            e.stopPropagation();
-            cachedUrl = "";
-            cachedInfo = null;
-            void loadFormats();
+          const statusColors = {
+            muted: mutedColor,
+            error: dark ? "#ff8983" : "#cc0000",
+            warn: dark ? "#fbc02d" : "#b45309",
+            ok: dark ? "#2ba640" : "#0b8043",
           };
-          body.appendChild(retryBtn);
+
+          const statusEl = document.createElement("div");
+          statusEl.style.cssText = [
+            "font-size:13px",
+            "line-height:19px",
+            `color:${statusColors[statusKind]}`,
+            "word-break:break-word",
+          ].join(";");
+          statusEl.textContent = statusText;
+          msgWrap.appendChild(statusEl);
+
+          if (showRetry) {
+            const retryBtn = document.createElement("button");
+            retryBtn.type = "button";
+            retryBtn.textContent = "Try again";
+            retryBtn.style.cssText = [
+              "margin-top:10px",
+              "height:32px",
+              "padding:0 14px",
+              "border-radius:16px",
+              "border:none",
+              `background:${hoverBg}`,
+              `color:${primaryFg}`,
+              "font-family:Roboto,Arial,sans-serif",
+              "font-size:13px",
+              "font-weight:500",
+              "cursor:pointer",
+            ].join(";");
+            retryBtn.onclick = (e) => {
+              e.stopPropagation();
+              cachedUrl = "";
+              cachedInfo = null;
+              void loadFormats();
+            };
+            msgWrap.appendChild(retryBtn);
+          }
+
+          panel.appendChild(msgWrap);
+          return;
         }
 
-        if (formats.length > 0) {
-          const list = document.createElement("div");
-          list.style.cssText =
-            "display:flex;flex-direction:column;gap:4px;max-height:280px;overflow-y:auto;padding-right:2px;";
+        // Native YouTube-style scrollable menu list
+        const list = document.createElement("div");
+        list.style.cssText = "max-height:320px;overflow-y:auto;padding:4px 0;";
 
-          for (const fmt of formats) {
+        const videoFormats = formats.filter((f) => f.kind !== "audio");
+        const audioFormats = formats.filter((f) => f.kind === "audio");
+
+        const renderSection = (items: MediaFormatOption[], withTopDivider: boolean) => {
+          if (items.length === 0) return;
+          if (withTopDivider) {
+            const sep = document.createElement("div");
+            sep.style.cssText = `height:1px;background:${dividerColor};margin:6px 0;`;
+            list.appendChild(sep);
+          }
+
+          for (const fmt of items) {
             const row = document.createElement("button");
             row.type = "button";
+            row.setAttribute("role", "menuitem");
             row.style.cssText = [
               "display:flex",
               "align-items:center",
               "justify-content:space-between",
-              "gap:8px",
+              "gap:12px",
               "width:100%",
-              "text-align:left",
-              "padding:8px 10px",
-              "border-radius:10px",
-              `border:1px solid ${dark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.08)"}`,
-              `background:${dark ? "rgba(255,255,255,0.04)" : "rgba(0,0,0,0.03)"}`,
-              `color:${dark ? "#f4f4f5" : "#0f0f0f"}`,
+              "min-height:40px",
+              "padding:8px 16px",
+              "border:none",
+              "background:transparent",
+              `color:${primaryFg}`,
               "cursor:pointer",
+              "text-align:left",
               "font-family:Roboto,Arial,sans-serif",
-              "font-size:12px",
-              "transition:background 120ms ease,border-color 120ms ease",
+              "transition:background 100ms ease",
+              "box-sizing:border-box",
             ].join(";");
 
             row.onmouseenter = () => {
-              row.style.background = dark ? "rgba(62,166,255,0.14)" : "rgba(6,95,212,0.08)";
-              row.style.borderColor = dark ? "rgba(62,166,255,0.4)" : "rgba(6,95,212,0.3)";
+              row.style.background = hoverBg;
             };
             row.onmouseleave = () => {
-              row.style.background = dark ? "rgba(255,255,255,0.04)" : "rgba(0,0,0,0.03)";
-              row.style.borderColor = dark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.08)";
+              row.style.background = "transparent";
             };
 
-            const leftCol = document.createElement("div");
-            leftCol.style.cssText = "display:flex;align-items:center;gap:6px;min-width:0;flex:1;";
+            const left = document.createElement("div");
+            left.style.cssText = "display:flex;align-items:center;gap:12px;min-width:0;flex:1;";
 
-            const badge = document.createElement("span");
-            const isAudio = fmt.kind === "audio";
-            const resText = isAudio
-              ? "AUDIO"
-              : fmt.height
-                ? `${fmt.height}p${fmt.fps && fmt.fps > 30 ? Math.round(fmt.fps) : ""}`
-                : "VIDEO";
-            badge.textContent = resText;
-            badge.style.cssText = [
-              "display:inline-flex",
-              "align-items:center",
-              "justify-content:center",
-              "padding:2px 6px",
-              "border-radius:6px",
-              "font-size:11px",
-              "font-weight:700",
-              "flex-shrink:0",
-              isAudio
-                ? dark
-                  ? "background:rgba(167,139,250,0.18);color:#c4b5fd;"
-                  : "background:rgba(124,58,237,0.12);color:#6d28d9;"
-                : dark
-                  ? "background:rgba(62,166,255,0.18);color:#3ea6ff;"
-                  : "background:rgba(6,95,212,0.12);color:#065fd4;",
+            const iconWrap = document.createElement("span");
+            iconWrap.style.cssText = `display:inline-flex;align-items:center;color:${mutedColor};flex-shrink:0;`;
+            iconWrap.appendChild(fmt.kind === "audio" ? makeAudioIcon() : makeDownloadIcon(18));
+
+            const textCol = document.createElement("div");
+            textCol.style.cssText = "min-width:0;flex:1;";
+
+            const primaryLine = document.createElement("div");
+            primaryLine.style.cssText =
+              "display:flex;align-items:baseline;gap:4px;font-size:14px;font-weight:400;line-height:20px;";
+
+            const mainLabel = document.createElement("span");
+            if (fmt.kind === "audio") {
+              mainLabel.textContent = fmt.label || "Audio only";
+            } else {
+              const fpsSuffix = fmt.fps && fmt.fps > 30 ? String(Math.round(fmt.fps)) : "";
+              mainLabel.textContent = fmt.height ? `${fmt.height}p${fpsSuffix}` : "Video";
+            }
+            primaryLine.appendChild(mainLabel);
+
+            const sup = qualitySupBadge(fmt);
+            if (sup) {
+              const supEl = document.createElement("span");
+              supEl.textContent = sup;
+              supEl.style.cssText = `font-size:10px;font-weight:700;color:${accentColor};vertical-align:super;line-height:1;`;
+              primaryLine.appendChild(supEl);
+            }
+
+            const subLine = document.createElement("div");
+            subLine.style.cssText = [
+              "font-size:12px",
+              "line-height:16px",
+              `color:${mutedColor}`,
+              "overflow:hidden",
+              "text-overflow:ellipsis",
+              "white-space:nowrap",
             ].join(";");
-
-            const meta = document.createElement("span");
-            meta.style.cssText =
-              "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;";
-            const extTag = fmt.ext.toUpperCase();
             const codecBits = [fmt.vcodec, fmt.acodec]
               .filter((c) => c && c !== "none")
               .map((c) => c!.split(".")[0])
-              .join("+");
-            meta.textContent = codecBits ? `${extTag} · ${codecBits}` : extTag;
+              .join(" · ");
+            subLine.textContent = codecBits
+              ? `${fmt.ext.toUpperCase()} · ${codecBits}`
+              : fmt.ext.toUpperCase();
 
-            leftCol.appendChild(badge);
-            leftCol.appendChild(meta);
+            textCol.appendChild(primaryLine);
+            textCol.appendChild(subLine);
 
-            const rightCol = document.createElement("span");
-            rightCol.style.cssText = `font-size:11px;color:${dark ? "#a1a1aa" : "#606060"};flex-shrink:0;font-variant-numeric:tabular-nums;`;
-            rightCol.textContent = formatSize(fmt.filesize, fmt.filesizeApprox) || "Queue";
+            left.appendChild(iconWrap);
+            left.appendChild(textCol);
 
-            row.appendChild(leftCol);
-            row.appendChild(rightCol);
+            const right = document.createElement("span");
+            right.style.cssText = `font-size:12px;color:${mutedColor};flex-shrink:0;font-variant-numeric:tabular-nums;`;
+            right.textContent = formatSize(fmt.filesize, fmt.filesizeApprox);
+
+            row.appendChild(left);
+            row.appendChild(right);
 
             row.onclick = async (e) => {
               e.stopPropagation();
               if (!cachedInfo) return;
               row.disabled = true;
-              rightCol.textContent = "Sending…";
+              right.style.color = accentColor;
+              right.textContent = "Starting…";
               try {
                 const resp = (await browser.runtime.sendMessage({
                   type: "ADD_MEDIA",
@@ -420,41 +501,43 @@ export default defineContentScript({
                   },
                 })) as { ok: boolean; result?: AddMediaResult; error?: string };
                 if (!resp?.ok) {
-                  renderPanelChrome(
-                    resp?.error || "Failed to queue download",
+                  renderPanel(
+                    resp?.error || "Failed to start download",
                     "error",
-                    formats,
-                    false,
+                    [],
+                    true,
                   );
                 } else {
-                  const msg = resp.result?.merged
-                    ? `Queued ${resp.result.filename} (auto-merging audio + video)`
-                    : `Queued ${resp.result?.filename ?? "download"} in gdl`;
-                  renderPanelChrome(msg, "ok", [], false);
-                  setTimeout(() => closePanel(), 1800);
+                  renderPanel(
+                    `Queued ${resp.result?.filename ?? "download"} in gdl`,
+                    "ok",
+                    [],
+                    false,
+                  );
+                  setTimeout(() => closePanel(), 1600);
                 }
               } catch (err) {
-                renderPanelChrome(
+                renderPanel(
                   err instanceof Error ? err.message : String(err),
                   "error",
-                  formats,
-                  false,
+                  [],
+                  true,
                 );
               }
             };
 
             list.appendChild(row);
           }
+        };
 
-          body.appendChild(list);
-        }
-
-        panel.appendChild(body);
+        renderSection(videoFormats, false);
+        renderSection(audioFormats, videoFormats.length > 0);
+        panel.appendChild(list);
       };
 
       const loadFormats = async () => {
         const currentUrl = location.href;
-        renderPanelChrome("Checking gdl media extractor…", "muted");
+        renderPanel("Checking gdl…", "muted");
 
         try {
           const stResp = (await browser.runtime.sendMessage({
@@ -462,7 +545,7 @@ export default defineContentScript({
           })) as { ok: boolean; status?: MediaStatus; error?: string } | undefined;
 
           if (!stResp?.ok || !stResp.status) {
-            renderPanelChrome(
+            renderPanel(
               stResp?.error || "gdl daemon is offline. Start gdl with --enable-rpc.",
               "error",
               [],
@@ -471,7 +554,7 @@ export default defineContentScript({
             return;
           }
           if (!stResp.status.enabled) {
-            renderPanelChrome(
+            renderPanel(
               "Media Extractor is disabled. Enable it in gdl Web UI → Settings → Media Extractor.",
               "warn",
               [],
@@ -480,7 +563,7 @@ export default defineContentScript({
             return;
           }
           if (!stResp.status.ytdlpFound) {
-            renderPanelChrome(
+            renderPanel(
               "yt-dlp is not installed. Click Install yt-dlp in gdl Web UI → Settings → Media Extractor.",
               "warn",
               [],
@@ -490,15 +573,15 @@ export default defineContentScript({
           }
 
           if (cachedUrl !== currentUrl || !cachedInfo) {
-            renderPanelChrome("Fetching formats with audio…", "muted");
+            renderPanel("Loading available qualities…", "muted");
             const resp = (await browser.runtime.sendMessage({
               type: "INSPECT_MEDIA",
               url: currentUrl,
             })) as { ok: boolean; info?: MediaInfo; error?: string } | undefined;
 
             if (!resp?.ok || !resp.info) {
-              renderPanelChrome(
-                resp?.error || "Failed to inspect video formats.",
+              renderPanel(
+                resp?.error || "Failed to load video formats.",
                 "error",
                 [],
                 true,
@@ -511,8 +594,8 @@ export default defineContentScript({
 
           const formats = cachedInfo.formats ?? [];
           if (formats.length === 0) {
-            renderPanelChrome(
-              "No direct formats with audio found for this video.",
+            renderPanel(
+              "No downloadable formats with audio found for this video.",
               "warn",
               [],
               true,
@@ -520,9 +603,9 @@ export default defineContentScript({
             return;
           }
 
-          renderPanelChrome(cachedInfo.title, "muted", formats, false);
+          renderPanel(cachedInfo.title, "muted", formats, false);
         } catch (err) {
-          renderPanelChrome(
+          renderPanel(
             err instanceof Error ? err.message : String(err),
             "error",
             [],

@@ -44,9 +44,7 @@ type Server struct {
 
 	wsMu      sync.Mutex
 	wsClients map[*wsClient]struct{}
-	media       *media.Service
-	mediaMu     sync.Mutex
-	mediaMerges map[string]*pendingMediaMerge
+	media *media.Service
 }
 
 type wsClient struct {
@@ -92,7 +90,6 @@ func NewServer(mgr *gdl.Manager, opts Options) *Server {
 		version:         ver,
 		wsClients:       make(map[*wsClient]struct{}),
 		media:           media.NewService(""),
-		mediaMerges:     make(map[string]*pendingMediaMerge),
 	}
 	mgr.AddEventListener(s.BroadcastNotification)
 	if st := mgr.Store(); st != nil {
@@ -100,7 +97,6 @@ func NewServer(mgr *gdl.Manager, opts Options) *Server {
 			s.media.LoadFromOptions(opts)
 		}
 	}
-	mgr.AddEventListener(s.onMediaTrackEvent)
 	return s
 }
 
