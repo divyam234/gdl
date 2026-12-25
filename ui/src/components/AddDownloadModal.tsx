@@ -21,6 +21,7 @@ import {
   Info,
   Layers,
   Link2,
+  ListVideo,
   Lock,
   Magnet,
   Pause,
@@ -37,7 +38,7 @@ import {
 } from "../hooks/useGdl";
 import { uiActions } from "../store/uiStore";
 import { formatBytes } from "../lib/format";
-import type { MediaInfo, TorrentInspectResult } from "../lib/rpc";
+import type { MediaInfo, PlaylistInfo, TorrentInspectResult } from "../lib/rpc";
 import { buildSelectFileSpec, TorrentFileTree } from "./TorrentFileTree";
 
 interface AddDownloadModalProps {
@@ -50,7 +51,7 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
   const { data: globalOpts } = useGlobalOptions();
   const { data: categories = [] } = useCategories();
   const { data: mediaStatus } = useMediaStatus();
-  const { addUri, addMetalink, addTorrent, inspectTorrent, inspectMedia, addMedia } = useDownloadMutations();
+  const { addUri, addMetalink, addTorrent, inspectTorrent, inspectMedia, inspectPlaylist, addMedia, addPlaylist } = useDownloadMutations();
 
   const [mode, setMode] = useState<ComposerMode>("urls");
   const [urisText, setUrisText] = useState("");
@@ -67,6 +68,12 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
   const [inspectedMediaUrl, setInspectedMediaUrl] = useState<string | null>(null);
   const [selectedFormatId, setSelectedFormatId] = useState<string>("");
   const [mediaInspectError, setMediaInspectError] = useState<string | null>(null);
+  const [selectedSubLangs, setSelectedSubLangs] = useState<Set<string>>(() => new Set());
+  const [downloadThumbnail, setDownloadThumbnail] = useState(false);
+  const [inspectedPlaylist, setInspectedPlaylist] = useState<PlaylistInfo | null>(null);
+  const [inspectedPlaylistUrl, setInspectedPlaylistUrl] = useState<string | null>(null);
+  const [selectedPlaylistIndices, setSelectedPlaylistIndices] = useState<Set<number>>(() => new Set());
+  const [playlistCreateSubdir, setPlaylistCreateSubdir] = useState(true);
   const [dir, setDir] = useState("");
   const [out, setOut] = useState("");
   const [category, setCategory] = useState("");
@@ -164,6 +171,28 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
     activeMedia?.formats[0] ??
     null;
 
+  const activePlaylist =
+    inspectedPlaylist && singleHttpUrl && inspectedPlaylistUrl === singleHttpUrl
+      ? inspectedPlaylist
+      : null;
+
+  const runPlaylistInspect = async (targetUrl: string) => {
+    setMediaInspectError(null);
+    try {
+      const pl = await inspectPlaylist.mutateAsync({ url: targetUrl });
+      setInspectedPlaylist(pl);
+      setInspectedPlaylistUrl(targetUrl);
+      setInspectedMedia(null);
+      setInspectedMediaUrl(null);
+      setSelectedPlaylistIndices(new Set(pl.entries.map((e) => e.index)));
+    } catch (err) {
+      setInspectedPlaylist(null);
+      setInspectedPlaylistUrl(null);
+      setSelectedPlaylistIndices(new Set());
+      setMediaInspectError(err instanceof Error ? err.message : "Failed to inspect playlist");
+    }
+  };
+
   const runMediaInspect = async (targetUrl: string) => {
     setMediaInspectError(null);
     try {
@@ -259,8 +288,40 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
       return;
     }
 
+    if (activePlaylist) {
+      const chosen = activePlaylist.entries.filter((e) => selectedPlaylistIndices.has(e.index));
+      if (chosen.length === 0) {
+        toast.error("Select at least one playlist item before starting");
+        return;
+      }
+      try {
+        await addPlaylist.mutateAsync({
+          playlistTitle: activePlaylist.title,
+          entries: chosen.map((e) => ({ url: e.url, title: e.title })),
+          dir: dir.trim() || undefined,
+          createSubdir: playlistCreateSubdir,
+          category: category.trim() || undefined,
+          downloadThumbnail,
+          paused: startPaused,
+        });
+        setUrisText("");
+        setOut("");
+        setCategory("");
+        setInspectedPlaylist(null);
+        setInspectedPlaylistUrl(null);
+        setSelectedPlaylistIndices(new Set());
+        uiActions.setAddModalOpen(false);
+      } catch {
+        // toast handled by mutation
+      }
+      return;
+    }
+
     if (activeMedia && selectedMediaFormat) {
       try {
+        const chosenSubs = (activeMedia.subtitles ?? []).filter((s) =>
+          selectedSubLangs.has(s.lang),
+        );
         await addMedia.mutateAsync({
           url: activeMedia.webpageUrl,
           title: activeMedia.title,
@@ -269,6 +330,9 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
           category: category.trim() || undefined,
           formatId: selectedMediaFormat.id,
           format: selectedMediaFormat,
+          subtitles: chosenSubs.length > 0 ? chosenSubs : undefined,
+          downloadThumbnail,
+          thumbnailUrl: activeMedia.thumbnail,
           paused: startPaused,
         });
         setUrisText("");
@@ -277,6 +341,8 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
         setInspectedMedia(null);
         setInspectedMediaUrl(null);
         setSelectedFormatId("");
+        setSelectedSubLangs(new Set());
+        setDownloadThumbnail(false);
         setMediaInspectError(null);
         uiActions.setAddModalOpen(false);
       } catch {
@@ -593,6 +659,17 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
                       {activeMedia ? "Re-inspect Media" : "Inspect Media"}
                     </Button>
                   )}
+                  {mediaStatus?.enabled && mediaStatus.ytdlpFound && singleHttpUrl && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      isPending={inspectPlaylist.isPending}
+                      onPress={() => void runPlaylistInspect(singleHttpUrl)}
+                    >
+                      <ListVideo className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      Playlist
+                    </Button>
+                  )}
                   <Button
                     size="sm"
                     variant="secondary"
@@ -745,6 +822,135 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
                       No direct downloadable formats with audio were found for this URL.
                     </div>
                   )}
+                  {activeMedia.subtitles && activeMedia.subtitles.length > 0 && (
+                    <div className="space-y-1.5 border-t border-[var(--border)]/60 pt-2.5">
+                      <div className="text-[11px] font-medium text-[var(--muted)]">
+                        Sidecar Subtitles ({selectedSubLangs.size} selected)
+                      </div>
+                      <div className="flex max-h-20 flex-wrap gap-1.5 overflow-y-auto">
+                        {activeMedia.subtitles.slice(0, 24).map((sub) => {
+                          const checked = selectedSubLangs.has(sub.lang);
+                          return (
+                            <button
+                              key={`${sub.lang}-${sub.ext}`}
+                              type="button"
+                              onClick={() =>
+                                setSelectedSubLangs((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(sub.lang)) next.delete(sub.lang);
+                                  else next.add(sub.lang);
+                                  return next;
+                                })
+                              }
+                              className={`rounded-md border px-2 py-0.5 font-mono text-[10px] transition-colors ${
+                                checked
+                                  ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--accent)]"
+                                  : "border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--foreground)]"
+                              }`}
+                            >
+                              {sub.lang}.{sub.ext}{sub.autoGenerated ? " (auto)" : ""}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                  {activeMedia.thumbnail && (
+                    <label className="flex cursor-pointer items-center gap-2 text-[11px] text-[var(--muted)]">
+                      <input
+                        type="checkbox"
+                        checked={downloadThumbnail}
+                        onChange={(e) => setDownloadThumbnail(e.target.checked)}
+                        className="rounded border-[var(--border)]"
+                      />
+                      Save cover thumbnail alongside media file
+                    </label>
+                  )}
+                </div>
+              )}
+              {activePlaylist && (
+                <div className="space-y-2.5 rounded-xl border border-[var(--accent)]/35 bg-[var(--accent)]/6 p-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-semibold text-[var(--foreground)]">
+                        {activePlaylist.title} ({selectedPlaylistIndices.size}/{activePlaylist.entries.length} selected)
+                      </div>
+                      {activePlaylist.uploader && (
+                        <div className="text-[11px] text-[var(--muted)]">{activePlaylist.uploader}</div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 text-[11px]">
+                      <button
+                        type="button"
+                        className="text-[var(--accent)] hover:underline"
+                        onClick={() =>
+                          setSelectedPlaylistIndices(new Set(activePlaylist.entries.map((e) => e.index)))
+                        }
+                      >
+                        All
+                      </button>
+                      <button
+                        type="button"
+                        className="text-[var(--muted)] hover:text-[var(--foreground)]"
+                        onClick={() => setSelectedPlaylistIndices(new Set())}
+                      >
+                        None
+                      </button>
+                      <button
+                        type="button"
+                        className="text-[var(--muted)] hover:text-[var(--foreground)]"
+                        onClick={() => {
+                          setInspectedPlaylist(null);
+                          setInspectedPlaylistUrl(null);
+                        }}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                  <div className="max-h-48 space-y-1 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface)]/70 p-2">
+                    {activePlaylist.entries.map((entry) => {
+                      const checked = selectedPlaylistIndices.has(entry.index);
+                      return (
+                        <label
+                          key={entry.index}
+                          className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-xs hover:bg-[var(--surface-secondary)]/50"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setSelectedPlaylistIndices((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(entry.index)) next.delete(entry.index);
+                                else next.add(entry.index);
+                                return next;
+                              })
+                            }
+                          />
+                          <span className="w-6 shrink-0 font-mono text-[10px] text-[var(--muted)]">
+                            #{entry.index}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate text-[var(--foreground)]">
+                            {entry.title}
+                          </span>
+                          {entry.duration ? (
+                            <span className="shrink-0 font-mono text-[10px] text-[var(--muted)]">
+                              {Math.floor(entry.duration / 60)}:{String(Math.floor(entry.duration % 60)).padStart(2, "0")}
+                            </span>
+                          ) : null}
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <label className="flex cursor-pointer items-center gap-2 text-[11px] text-[var(--muted)]">
+                    <input
+                      type="checkbox"
+                      checked={playlistCreateSubdir}
+                      onChange={(e) => setPlaylistCreateSubdir(e.target.checked)}
+                    />
+                    Download into subfolder named after playlist
+                  </label>
                 </div>
               )}
             </div>

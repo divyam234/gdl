@@ -7,6 +7,7 @@ import {
   type GdlCategory,
   type GdlTaskEditPayload,
   type AddMediaPayload,
+  type AddPlaylistPayload,
   type MediaConfigPatch,
   type ExtractConfigPatch,
   type ExtractTaskPayload,
@@ -475,6 +476,31 @@ export function useDownloadMutations() {
     onError: (err: Error) => toast.error(err.message),
   });
 
+  const inspectPlaylist = useMutation({
+    mutationFn: (req: {
+      url: string;
+      cookies?: string;
+      userAgent?: string;
+      headers?: Record<string, string>;
+    }) => gdlRpc.inspectPlaylist(cfg, req),
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const addPlaylist = useMutation({
+    mutationFn: (payload: AddPlaylistPayload) => gdlRpc.addPlaylist(cfg, payload),
+    onSuccess: (res) => {
+      uiActions.pushEngineEvent(
+        "QUEUE",
+        `Queued ${res.queued.length} playlist item(s)${res.failed.length ? ` (${res.failed.length} failed)` : ""}`,
+      );
+      toast.success(
+        `Queued ${res.queued.length} playlist item${res.queued.length === 1 ? "" : "s"}${res.failed.length ? ` · ${res.failed.length} failed` : ""}`,
+      );
+      invalidateAll();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
   const setExtractConfig = useMutation({
     mutationFn: (patch: ExtractConfigPatch) => gdlRpc.setExtractConfig(cfg, patch),
     onSuccess: () => {
@@ -525,6 +551,8 @@ export function useDownloadMutations() {
     installYtdlp,
     inspectMedia,
     addMedia,
+    inspectPlaylist,
+    addPlaylist,
     setExtractConfig,
     extractTask,
   };

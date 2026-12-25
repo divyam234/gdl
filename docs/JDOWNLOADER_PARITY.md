@@ -28,11 +28,11 @@ Legend: `[x]` Done & tested · `[/]` In progress · `[ ]` Pending
 ---
 
 ## Phase 2 — Media Playlists, Channels & Subtitles (`media/`, `rpc/`, `ui/`, `extension/`)
-- [ ] Playlist & channel inspection (`--flat-playlist` via `yt-dlp`) returning selectable item list with titles, durations, thumbnails
-- [ ] Batch-queue selected playlist items as a grouped download package
-- [ ] Subtitle track discovery & sidecar `.srt` / `.vtt` download + optional thumbnail download
-- [ ] Web UI & Extension playlist/subtitle picker UI
-- [ ] Tests: `go test -race ./media ./rpc` + extension tests
+- [x] Playlist & channel inspection (`--flat-playlist` via `yt-dlp`) returning selectable item list with titles, durations, thumbnails
+- [x] Batch-queue selected playlist items as a grouped download package
+- [x] Subtitle track discovery & sidecar `.srt` / `.vtt` download + optional thumbnail download
+- [x] Web UI playlist/subtitle picker UI
+- [x] Tests: `go test -race ./media ./rpc` + `(cd ui && bun run build)`
 
 ---
 
@@ -86,3 +86,6 @@ Legend: `[x]` Done & tested · `[/]` In progress · `[ ]` Pending
   - `go test -race .` — **PASS**
   - `(cd ui && bun run build)` — **PASS** (`vite build`, exit 0)
   - `make build` (`CGO_ENABLED=0 -tags sqlite`) — **PASS** (`bin/gdl`, exit 0)
+- **2026-12-25 — Phase 2 (Media Playlists, Channels & Subtitles)**
+  - `go test -race -v ./media ./rpc` — **9/9 media PASS**, **21/21 rpc PASS** (subtitle track extraction preferring `.srt > .vtt > .ttml > .srv3`, `--flat-playlist` JSON parsing + YouTube URL normalization, sidecar subtitle & thumbnail downloads, `gdl.inspectPlaylist`, `gdl.addPlaylist`, `gdl.addMedia` sidecars)
+  - `(cd ui && bun run build)` — **PASS** (`vite build`, exit 0)

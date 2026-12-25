@@ -318,7 +318,7 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 			"system.multicall", "system.listMethods", "system.listNotifications",
 			"gdl.getTelemetry", "gdl.tellTaskDetail", "gdl.exportConfig",
 			"gdl.listCategories", "gdl.saveCategory", "gdl.deleteCategory", "gdl.editTask", "gdl.deleteTask", "gdl.pruneMissing", "gdl.selectFiles", "gdl.inspectTorrent", "gdl.retryTask",
-			"gdl.getMediaStatus", "gdl.setMediaConfig", "gdl.installYtdlp", "gdl.listMediaExtractors", "gdl.inspectMedia", "gdl.addMedia",
+			"gdl.getMediaStatus", "gdl.setMediaConfig", "gdl.installYtdlp", "gdl.listMediaExtractors", "gdl.inspectMedia", "gdl.inspectPlaylist", "gdl.addMedia", "gdl.addPlaylist",
 			"gdl.getExtractConfig", "gdl.setExtractConfig", "gdl.extractTask",
 		}
 	case "system.listNotifications":
@@ -362,8 +362,12 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 		result, err = s.methodListMediaExtractors(params)
 	case "gdl.inspectMedia":
 		result, err = s.methodInspectMedia(params)
+	case "gdl.inspectPlaylist":
+		result, err = s.methodInspectPlaylist(params)
 	case "gdl.addMedia":
 		result, err = s.methodAddMedia(params)
+	case "gdl.addPlaylist":
+		result, err = s.methodAddPlaylist(params)
 	case "gdl.getExtractConfig":
 		result = s.methodGetExtractConfig()
 	case "gdl.setExtractConfig":

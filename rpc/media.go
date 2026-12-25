@@ -127,19 +127,114 @@ func (s *Server) methodInspectMedia(params []json.RawMessage) (*media.MediaInfo,
 	return s.media.Inspect(ctx, req)
 }
 
+func (s *Server) methodInspectPlaylist(params []json.RawMessage) (*media.PlaylistInfo, error) {
+	if len(params) < 1 {
+		return nil, errors.New("missing inspectPlaylist request")
+	}
+	var req media.InspectRequest
+	var rawURL string
+	if err := json.Unmarshal(params[0], &rawURL); err == nil && strings.TrimSpace(rawURL) != "" {
+		req.URL = rawURL
+	} else if err := json.Unmarshal(params[0], &req); err != nil {
+		return nil, fmt.Errorf("invalid inspectPlaylist request: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
+	defer cancel()
+	return s.media.InspectPlaylist(ctx, req)
+}
+
 type addMediaRequest struct {
-	URL       string              `json:"url"`
-	Title     string              `json:"title,omitempty"`
-	Filename  string              `json:"filename,omitempty"`
-	Dir       string              `json:"dir,omitempty"`
-	Category  string              `json:"category,omitempty"`
-	FormatID  string              `json:"formatId,omitempty"`
-	Format    *media.FormatOption `json:"format,omitempty"`
-	Cookies   string              `json:"cookies,omitempty"`
-	UserAgent string              `json:"userAgent,omitempty"`
-	Headers   map[string]string   `json:"headers,omitempty"`
-	Split     int                 `json:"split,omitempty"`
-	Paused    bool                `json:"paused,omitempty"`
+	URL               string                `json:"url"`
+	Title             string                `json:"title,omitempty"`
+	Filename          string                `json:"filename,omitempty"`
+	Dir               string                `json:"dir,omitempty"`
+	Category          string                `json:"category,omitempty"`
+	FormatID          string                `json:"formatId,omitempty"`
+	Format            *media.FormatOption   `json:"format,omitempty"`
+	Subtitles         []media.SubtitleTrack `json:"subtitles,omitempty"`
+	SubtitleLangs     []string              `json:"subtitleLangs,omitempty"`
+	DownloadThumbnail bool                  `json:"downloadThumbnail,omitempty"`
+	ThumbnailURL      string                `json:"thumbnailUrl,omitempty"`
+	Cookies           string                `json:"cookies,omitempty"`
+	UserAgent         string                `json:"userAgent,omitempty"`
+	Headers           map[string]string     `json:"headers,omitempty"`
+	Split             int                   `json:"split,omitempty"`
+	Paused            bool                  `json:"paused,omitempty"`
+}
+
+type addPlaylistRequest struct {
+	PlaylistTitle     string `json:"playlistTitle,omitempty"`
+	Entries           []struct {
+		URL   string `json:"url"`
+		Title string `json:"title,omitempty"`
+	} `json:"entries"`
+	Dir               string            `json:"dir,omitempty"`
+	CreateSubdir      bool              `json:"createSubdir,omitempty"`
+	Category          string            `json:"category,omitempty"`
+	FormatID          string            `json:"formatId,omitempty"`
+	SubtitleLangs     []string          `json:"subtitleLangs,omitempty"`
+	DownloadThumbnail bool              `json:"downloadThumbnail,omitempty"`
+	Cookies           string            `json:"cookies,omitempty"`
+	UserAgent         string            `json:"userAgent,omitempty"`
+	Headers           map[string]string `json:"headers,omitempty"`
+	Split             int               `json:"split,omitempty"`
+	Paused            bool              `json:"paused,omitempty"`
+}
+
+func (s *Server) methodAddPlaylist(params []json.RawMessage) (map[string]any, error) {
+	if len(params) < 1 {
+		return nil, errors.New("missing addPlaylist request")
+	}
+	var req addPlaylistRequest
+	if err := json.Unmarshal(params[0], &req); err != nil {
+		return nil, fmt.Errorf("invalid addPlaylist request: %w", err)
+	}
+	if len(req.Entries) == 0 {
+		return nil, errors.New("entries must contain at least one item")
+	}
+	baseDir := engine.ExpandPath(strings.TrimSpace(req.Dir))
+	if baseDir == "" {
+		baseDir = s.mgr.Client().ConfigSnapshot().Dir
+	}
+	if req.CreateSubdir && strings.TrimSpace(req.PlaylistTitle) != "" {
+		baseDir = filepath.Join(baseDir, media.SanitizeFilename(req.PlaylistTitle))
+	}
+	queued := make([]map[string]any, 0, len(req.Entries))
+	failed := make([]map[string]any, 0)
+	for _, entry := range req.Entries {
+		u := strings.TrimSpace(entry.URL)
+		if u == "" {
+			continue
+		}
+		res, err := s.addMediaItem(addMediaRequest{
+			URL:               u,
+			Title:             entry.Title,
+			Dir:               baseDir,
+			Category:          req.Category,
+			FormatID:          req.FormatID,
+			SubtitleLangs:     req.SubtitleLangs,
+			DownloadThumbnail: req.DownloadThumbnail,
+			Cookies:           req.Cookies,
+			UserAgent:         req.UserAgent,
+			Headers:           req.Headers,
+			Split:             req.Split,
+			Paused:            req.Paused,
+		})
+		if err != nil {
+			failed = append(failed, map[string]any{
+				"url":   u,
+				"title": entry.Title,
+				"error": err.Error(),
+			})
+			continue
+		}
+		queued = append(queued, res)
+	}
+	return map[string]any{
+		"queued": queued,
+		"failed": failed,
+		"dir":    baseDir,
+	}, nil
 }
 
 func (s *Server) methodAddMedia(params []json.RawMessage) (map[string]any, error) {
@@ -151,10 +246,15 @@ func (s *Server) methodAddMedia(params []json.RawMessage) (map[string]any, error
 		return nil, fmt.Errorf("invalid addMedia request: %w", err)
 	}
 
+	return s.addMediaItem(req)
+}
+
+func (s *Server) addMediaItem(req addMediaRequest) (map[string]any, error) {
 	cfg := s.media.Config()
 	if !cfg.Enabled {
 		return nil, errors.New("media extractor is disabled; enable it in Settings → Media Extractor")
 	}
+	var inspectedInfo *media.MediaInfo
 
 	var chosen *media.FormatOption
 	filenameBase := strings.TrimSpace(req.Filename)
@@ -179,6 +279,7 @@ func (s *Server) methodAddMedia(params []json.RawMessage) (map[string]any, error
 		if err != nil {
 			return nil, err
 		}
+		inspectedInfo = info
 		if len(info.Formats) == 0 {
 			return nil, errors.New("no downloadable formats with audio found for this URL")
 		}
@@ -280,11 +381,19 @@ func (s *Server) methodAddMedia(params []json.RawMessage) (map[string]any, error
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{
+		subsDone, thumbDone := downloadMediaSidecars(outDir, filenameBase, req, inspectedInfo)
+		out := map[string]any{
 			"gid":      task.GID,
 			"merged":   false,
 			"filename": finalFilename,
-		}, nil
+		}
+		if len(subsDone) > 0 {
+			out["subtitles"] = subsDone
+		}
+		if thumbDone != "" {
+			out["thumbnail"] = thumbDone
+		}
+		return out, nil
 	}
 
 	// Dual-track download (video + audio) presented as a single unified task
@@ -477,12 +586,68 @@ func (s *Server) methodAddMedia(params []json.RawMessage) (map[string]any, error
 		return nil, fmt.Errorf("queue media download: %w", err)
 	}
 
-	return map[string]any{
+	subsDone, thumbDone := downloadMediaSidecars(outDir, filenameBase, req, inspectedInfo)
+	out := map[string]any{
 		"gid":         task.GID,
 		"merged":      true,
 		"remuxEngine": chosen.RemuxEngine,
 		"filename":    finalOut,
-	}, nil
+	}
+	if len(subsDone) > 0 {
+		out["subtitles"] = subsDone
+	}
+	if thumbDone != "" {
+		out["thumbnail"] = thumbDone
+	}
+	return out, nil
+}
+
+func downloadMediaSidecars(outDir, filenameBase string, req addMediaRequest, info *media.MediaInfo) ([]string, string) {
+	tracks := append([]media.SubtitleTrack(nil), req.Subtitles...)
+	if len(tracks) == 0 && len(req.SubtitleLangs) > 0 && info != nil {
+		want := make(map[string]struct{}, len(req.SubtitleLangs))
+		for _, l := range req.SubtitleLangs {
+			want[strings.ToLower(strings.TrimSpace(l))] = struct{}{}
+		}
+		for _, st := range info.Subtitles {
+			if _, ok := want[strings.ToLower(st.Lang)]; ok {
+				tracks = append(tracks, st)
+			}
+		}
+	}
+	thumbURL := strings.TrimSpace(req.ThumbnailURL)
+	if thumbURL == "" && req.DownloadThumbnail && info != nil {
+		thumbURL = strings.TrimSpace(info.Thumbnail)
+	}
+	if len(tracks) == 0 && (!req.DownloadThumbnail || thumbURL == "") {
+		return nil, ""
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var subs []string
+	for _, tr := range tracks {
+		ext := strings.TrimSpace(tr.Ext)
+		if ext == "" {
+			ext = "vtt"
+		}
+		lang := media.SanitizeFilename(tr.Lang)
+		dest := filepath.Join(outDir, fmt.Sprintf("%s.%s.%s", filenameBase, lang, ext))
+		if err := media.DownloadSubtitle(ctx, tr, dest, req.Headers); err == nil {
+			subs = append(subs, dest)
+		}
+	}
+
+	var thumbPath string
+	if req.DownloadThumbnail && thumbURL != "" {
+		ext := media.ThumbnailExt(thumbURL)
+		dest := filepath.Join(outDir, fmt.Sprintf("%s.%s", filenameBase, ext))
+		if err := media.DownloadThumbnail(ctx, thumbURL, dest, req.Headers); err == nil {
+			thumbPath = dest
+		}
+	}
+	return subs, thumbPath
 }
 
 func (s *Server) broadcastCustomEvent(method string, payload map[string]any) {
