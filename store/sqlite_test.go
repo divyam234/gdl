@@ -504,8 +504,8 @@ VALUES ('legacy0000000001', '["http://example.invalid/old.zip"]', 'old.zip', 'co
 	if err := checkDB.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if count != 5 {
-		t.Fatalf("expected 5 recorded migrations, got %d", count)
+	if count != 6 {
+		t.Fatalf("expected 6 recorded migrations, got %d", count)
 	}
 }
 

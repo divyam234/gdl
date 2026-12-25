@@ -112,9 +112,9 @@ INSERT INTO downloads (
 	rate_limit, lowest_speed_limit, user_agent, referer,
 	resumed, info_hash, torrent_data, select_file, upload_bytes,
 	upload_limit, seed_ratio, seed_time_ns, bt_sequential, bt_max_peers,
-	checksum, headers_json, all_proxy,
+	checksum, headers_json, all_proxy, package_id, package_name,
 	created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(gid) DO UPDATE SET
 	uris_json           = excluded.uris_json,
 	dir                 = excluded.dir,
@@ -145,6 +145,8 @@ ON CONFLICT(gid) DO UPDATE SET
 	checksum            = excluded.checksum,
 	headers_json        = excluded.headers_json,
 	all_proxy           = excluded.all_proxy,
+	package_id          = excluded.package_id,
+	package_name        = excluded.package_name,
 	updated_at          = excluded.updated_at
 `,
 		rec.GID, string(urisJSON), rec.Dir, rec.Out, rec.OutPath, rec.Category, string(rec.Status),
@@ -153,7 +155,7 @@ ON CONFLICT(gid) DO UPDATE SET
 		rec.RateLimit, rec.LowestSpeedLimit, rec.UserAgent, rec.Referer,
 		resumedInt, rec.InfoHash, rec.TorrentData, rec.SelectFile, rec.UploadBytes,
 		rec.UploadLimit, seedRatio, seedTimeNS, btSeq, rec.BTMaxPeers,
-		rec.Checksum, headersJSON, rec.AllProxy,
+		rec.Checksum, headersJSON, rec.AllProxy, rec.PackageID, rec.PackageName,
 		now, now,
 	)
 	return err
@@ -187,7 +189,7 @@ SELECT gid, uris_json, dir, out, out_path, category, status,
        rate_limit, lowest_speed_limit, user_agent, referer, resumed,
        info_hash, torrent_data, select_file, upload_bytes,
        upload_limit, seed_ratio, seed_time_ns, bt_sequential, bt_max_peers,
-       checksum, headers_json, all_proxy
+       checksum, headers_json, all_proxy, package_id, package_name
 FROM downloads
 ORDER BY created_at ASC
 `)
@@ -210,7 +212,7 @@ ORDER BY created_at ASC
 			&rec.RateLimit, &rec.LowestSpeedLimit, &rec.UserAgent, &rec.Referer,
 			&resumedInt, &rec.InfoHash, &rec.TorrentData, &rec.SelectFile, &rec.UploadBytes,
 			&rec.UploadLimit, &seedRatio, &seedTimeNS, &btSeq, &rec.BTMaxPeers,
-			&rec.Checksum, &headersJSON, &rec.AllProxy,
+			&rec.Checksum, &headersJSON, &rec.AllProxy, &rec.PackageID, &rec.PackageName,
 		); err != nil {
 			return nil, err
 		}

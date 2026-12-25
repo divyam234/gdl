@@ -258,6 +258,8 @@ type Request struct {
 	Dir              string
 	Out              string
 	Category         string
+	PackageID        string
+	PackageName      string
 	Split            int
 	MaxConnPerServer int
 	MinSplitSize     int64

@@ -21,6 +21,7 @@ import {
   Database,
   Download,
   History,
+  Link2,
   Menu,
   Moon,
   Plus,
@@ -80,6 +81,12 @@ function Sidebar({ collapsed, mobile, onNavigate, onClose }: SidebarProps) {
       label: "History",
       icon: History,
       badge: telemetry?.numStopped ?? 0,
+    },
+    {
+      to: "/linkgrabber" as const,
+      label: "LinkGrabber",
+      icon: Link2,
+      badge: null,
     },
     {
       to: "/telemetry" as const,

@@ -32,6 +32,7 @@ import {
   Trash2,
   Upload,
   Webhook,
+  Wand2,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -44,6 +45,7 @@ import { parseAria2Conf } from "../lib/format";
 import { PALETTES, uiActions, uiStore } from "../store/uiStore";
 import { MediaSettingsSection } from "../components/MediaSettingsSection";
 import { ExtractSettingsSection } from "../components/ExtractSettingsSection";
+import { PackagizerSettingsSection } from "../components/PackagizerSettingsSection";
 
 export type SettingsCategory =
   | "appearance"
@@ -52,6 +54,7 @@ export type SettingsCategory =
   | "bittorrent"
   | "media"
   | "extract"
+  | "packagizer"
   | "bandwidth"
   | "network"
   | "rpc"
@@ -65,6 +68,7 @@ const VALID_CATEGORIES = new Set<SettingsCategory>([
   "bittorrent",
   "media",
   "extract",
+  "packagizer",
   "bandwidth",
   "network",
   "rpc",
@@ -96,7 +100,7 @@ interface OptionField {
 }
 
 const CATEGORY_FIELDS: Record<
-  Exclude<SettingsCategory, "appearance" | "rpc" | "categories" | "media" | "extract">,
+  Exclude<SettingsCategory, "appearance" | "rpc" | "categories" | "media" | "extract" | "packagizer">,
   OptionField[]
 > = {
   engine: [
@@ -306,6 +310,7 @@ const CATEGORIES: Array<{
   { id: "bittorrent", label: "BitTorrent", icon: Magnet },
   { id: "media", label: "Media Extractor", icon: Film },
   { id: "extract", label: "Archive Extractor", icon: Archive },
+  { id: "packagizer", label: "Packagizer Rules", icon: Wand2 },
   { id: "bandwidth", label: "Bandwidth & Queue", icon: Gauge },
   { id: "network", label: "Network, TLS & Proxy", icon: Globe },
   { id: "rpc", label: "RPC & Auth", icon: Server },
@@ -818,7 +823,9 @@ export function SettingsSectionPage() {
 
           {activeCat === "extract" && <ExtractSettingsSection />}
 
-          {activeCat !== "appearance" && activeCat !== "rpc" && activeCat !== "categories" && activeCat !== "media" && activeCat !== "extract" && (
+          {activeCat === "packagizer" && <PackagizerSettingsSection />}
+
+          {activeCat !== "appearance" && activeCat !== "rpc" && activeCat !== "categories" && activeCat !== "media" && activeCat !== "extract" && activeCat !== "packagizer" && (
             <section className="gdl-card space-y-4 p-5">
               <div>
                 <h2 className="text-sm font-semibold">

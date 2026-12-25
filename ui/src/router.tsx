@@ -10,6 +10,7 @@ import { ActivePage } from "./pages/ActivePage";
 import { CategoryPage } from "./pages/CategoryPage";
 import { DownloadDetailPage } from "./pages/DownloadDetailPage";
 import { HistoryPage } from "./pages/HistoryPage";
+import { LinkGrabberPage } from "./pages/LinkGrabberPage";
 import {
   isSettingsCategory,
   SettingsPage,
@@ -42,6 +43,12 @@ const historyRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/history",
   component: HistoryPage,
+});
+
+const linkGrabberRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/linkgrabber",
+  component: LinkGrabberPage,
 });
 
 const categoryRoute = createRoute({
@@ -97,6 +104,7 @@ const routeTree = rootRoute.addChildren([
   indexRoute,
   waitingRoute,
   historyRoute,
+  linkGrabberRoute,
   categoryRoute,
   telemetryRoute,
   settingsRoute.addChildren([settingsIndexRoute, settingsSectionRoute]),

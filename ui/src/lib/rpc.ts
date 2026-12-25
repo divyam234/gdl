@@ -413,6 +413,41 @@ export interface ExtractResult {
   passwordUsed: boolean;
   durationMs: number;
 }
+export interface GrabbedItem {
+  id: string;
+  url: string;
+  finalUrl?: string;
+  sourceUrl?: string;
+  filename: string;
+  size: number;
+  online: "online" | "offline" | "unknown";
+  statusCode?: number;
+  packageName: string;
+  dir?: string;
+  category?: string;
+  split?: number;
+  selected: boolean;
+  error?: string;
+  addedAt: number;
+}
+
+export interface PackagizerRule {
+  id?: string;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  urlPattern?: string;
+  sourceUrlPattern?: string;
+  filenamePattern?: string;
+  minSize?: number;
+  maxSize?: number;
+  setDir?: string;
+  setPackageName?: string;
+  setCategory?: string;
+  setFilename?: string;
+  setSplit?: number;
+  autoExtract?: boolean;
+}
 
 const ARCHIVE_EXT_RE = /\.(zip|tar|tgz|tbz2|txz|tzst|tlz4|tbr|tar\.gz|tar\.bz2|tar\.xz|tar\.zst|tar\.lz4|tar\.br|7z|rar|gz|bz2|xz|zst|lz4|br|001)$/i;
 
@@ -620,4 +655,43 @@ export const gdlRpc = {
 
   extractTask: (cfg: RpcConfig, payload: ExtractTaskPayload) =>
     rpcCall<ExtractResult>(cfg, "gdl.extractTask", [payload]),
+
+  grabLinks: (cfg: RpcConfig, payload: { text?: string; urls?: string[]; packageName?: string; dir?: string; category?: string; excludeExtensions?: string[]; excludeRegex?: string; includeRegex?: string }) =>
+    rpcCall<{ added: GrabbedItem[]; total: number }>(cfg, "gdl.grabLinks", [payload]),
+
+  listGrabbed: (cfg: RpcConfig, signal?: AbortSignal) =>
+    rpcCall<GrabbedItem[]>(cfg, "gdl.listGrabbed", [], signal),
+
+  updateGrabbed: (cfg: RpcConfig, id: string, patch: Partial<Pick<GrabbedItem, "filename" | "packageName" | "dir" | "category" | "split" | "selected">>) =>
+    rpcCall<GrabbedItem>(cfg, "gdl.updateGrabbed", [id, patch]),
+
+  removeGrabbed: (cfg: RpcConfig, ids: string[]) =>
+    rpcCall<{ removed: number }>(cfg, "gdl.removeGrabbed", [ids]),
+
+  confirmGrabbed: (cfg: RpcConfig, payload: { ids?: string[]; paused?: boolean } = {}) =>
+    rpcCall<{ gids: string[]; count: number }>(cfg, "gdl.confirmGrabbed", [payload]),
+
+  clearGrabbed: (cfg: RpcConfig) =>
+    rpcCall<{ removed: number }>(cfg, "gdl.clearGrabbed", []),
+
+  importContainer: (cfg: RpcConfig, payload: { dataBase64?: string; data?: string; format?: string }) =>
+    rpcCall<{ format: string; packageName?: string; added: GrabbedItem[]; total: number }>(cfg, "gdl.importContainer", [payload]),
+
+  listPackagizerRules: (cfg: RpcConfig, signal?: AbortSignal) =>
+    rpcCall<PackagizerRule[]>(cfg, "gdl.listPackagizerRules", [], signal),
+
+  savePackagizerRule: (cfg: RpcConfig, rule: PackagizerRule) =>
+    rpcCall<PackagizerRule>(cfg, "gdl.savePackagizerRule", [rule]),
+
+  deletePackagizerRule: (cfg: RpcConfig, id: string) =>
+    rpcCall<{ deleted: boolean }>(cfg, "gdl.deletePackagizerRule", [id]),
+
+  pausePackage: (cfg: RpcConfig, packageId: string) =>
+    rpcCall<{ affected: number }>(cfg, "gdl.pausePackage", [packageId]),
+
+  resumePackage: (cfg: RpcConfig, packageId: string) =>
+    rpcCall<{ affected: number }>(cfg, "gdl.resumePackage", [packageId]),
+
+  removePackage: (cfg: RpcConfig, packageId: string) =>
+    rpcCall<{ affected: number }>(cfg, "gdl.removePackage", [packageId]),
 };

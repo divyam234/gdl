@@ -25,6 +25,8 @@ import (
 	"github.com/divyam234/gdl/compat"
 	"github.com/divyam234/gdl/engine"
 	"github.com/divyam234/gdl/extract"
+	"github.com/divyam234/gdl/linkgrabber"
+	"github.com/divyam234/gdl/packagizer"
 	"github.com/divyam234/gdl/media"
 	"github.com/divyam234/gdl/protocol"
 )
@@ -47,6 +49,8 @@ type Server struct {
 	wsClients map[*wsClient]struct{}
 	media *media.Service
 	extract *extract.Service
+	packagizer *packagizer.Service
+	grabber    *linkgrabber.Service
 }
 
 type wsClient struct {
@@ -93,13 +97,16 @@ func NewServer(mgr *gdl.Manager, opts Options) *Server {
 		wsClients:       make(map[*wsClient]struct{}),
 		media:           media.NewService(""),
 		extract:         extract.NewService(),
+		packagizer:      packagizer.NewService(),
 	}
+	s.grabber = linkgrabber.NewService(s.packagizer)
 	mgr.AddEventListener(s.BroadcastNotification)
 	mgr.AddEventListener(s.onExtractTaskEvent)
 	if st := mgr.Store(); st != nil {
 		if opts, err := st.GetOptions(); err == nil {
 			s.media.LoadFromOptions(opts)
 			s.extract.LoadFromOptions(opts)
+			s.packagizer.LoadFromOptions(opts)
 		}
 	}
 	return s
@@ -320,6 +327,9 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 			"gdl.listCategories", "gdl.saveCategory", "gdl.deleteCategory", "gdl.editTask", "gdl.deleteTask", "gdl.pruneMissing", "gdl.selectFiles", "gdl.inspectTorrent", "gdl.retryTask",
 			"gdl.getMediaStatus", "gdl.setMediaConfig", "gdl.installYtdlp", "gdl.listMediaExtractors", "gdl.inspectMedia", "gdl.inspectPlaylist", "gdl.addMedia", "gdl.addPlaylist",
 			"gdl.getExtractConfig", "gdl.setExtractConfig", "gdl.extractTask",
+			"gdl.grabLinks", "gdl.listGrabbed", "gdl.updateGrabbed", "gdl.removeGrabbed", "gdl.confirmGrabbed", "gdl.clearGrabbed", "gdl.importContainer",
+			"gdl.listPackagizerRules", "gdl.savePackagizerRule", "gdl.deletePackagizerRule",
+			"gdl.pausePackage", "gdl.resumePackage", "gdl.removePackage",
 		}
 	case "system.listNotifications":
 		result = []string{
@@ -374,6 +384,32 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 		result, err = s.methodSetExtractConfig(params)
 	case "gdl.extractTask":
 		result, err = s.methodExtractTask(params)
+	case "gdl.grabLinks":
+		result, err = s.methodGrabLinks(params)
+	case "gdl.listGrabbed":
+		result = s.methodListGrabbed()
+	case "gdl.updateGrabbed":
+		result, err = s.methodUpdateGrabbed(params)
+	case "gdl.removeGrabbed":
+		result, err = s.methodRemoveGrabbed(params)
+	case "gdl.confirmGrabbed":
+		result, err = s.methodConfirmGrabbed(params)
+	case "gdl.clearGrabbed":
+		result = s.methodClearGrabbed()
+	case "gdl.importContainer":
+		result, err = s.methodImportContainer(params)
+	case "gdl.listPackagizerRules":
+		result = s.methodListPackagizerRules()
+	case "gdl.savePackagizerRule":
+		result, err = s.methodSavePackagizerRule(params)
+	case "gdl.deletePackagizerRule":
+		result, err = s.methodDeletePackagizerRule(params)
+	case "gdl.pausePackage":
+		result, err = s.methodPausePackage(params)
+	case "gdl.resumePackage":
+		result, err = s.methodResumePackage(params)
+	case "gdl.removePackage":
+		result, err = s.methodRemovePackage(params)
 	default:
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "Method not found: " + req.Method}}
 	}
@@ -1655,6 +1691,12 @@ func (s *Server) formatTask(snap gdl.TaskSnapshot) map[string]any {
 	}
 	if snap.Category != "" {
 		m["category"] = snap.Category
+	}
+	if snap.PackageID != "" {
+		m["packageId"] = snap.PackageID
+	}
+	if snap.PackageName != "" {
+		m["packageName"] = snap.PackageName
 	}
 	if snap.IsTorrent || snap.InfoHash != "" || snap.BTSnapshot != nil {
 		m["isTorrent"] = true

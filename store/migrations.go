@@ -154,6 +154,19 @@ CREATE TABLE IF NOT EXISTS categories (
 			return nil
 		},
 	},
+	{
+		version: 6,
+		name:    "add_package_columns",
+		up: func(tx *sql.Tx) error {
+			if err := addColumnIfMissing(tx, "downloads", "package_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+			if err := addColumnIfMissing(tx, "downloads", "package_name", "TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+			return nil
+		},
+	},
 }
 
 func runMigrations(db *sql.DB) error {

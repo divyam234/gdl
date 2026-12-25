@@ -88,6 +88,8 @@ func (t *Task) Snapshot() TaskSnapshot {
 		Dir:              t.Request.Dir,
 		Out:              t.Request.Out,
 		Category:         t.Request.Category,
+		PackageID:        t.Request.PackageID,
+		PackageName:      t.Request.PackageName,
 		Split:            t.Request.Split,
 		MaxConnPerServer: t.Request.MaxConnPerServer,
 		MinSplitSize:     t.Request.MinSplitSize,
@@ -132,6 +134,8 @@ type TaskSnapshot struct {
 	Dir              string
 	Out              string
 	Category         string
+	PackageID        string
+	PackageName      string
 	Split            int
 	MaxConnPerServer int
 	MinSplitSize     int64
@@ -257,6 +261,8 @@ type TaskRecord struct {
 	Out              string
 	OutPath          string
 	Category         string
+	PackageID        string
+	PackageName      string
 	Status           Status
 	TotalBytes       int64
 	CompletedBytes   int64
@@ -471,6 +477,8 @@ func (m *Manager) RestoreFromStore() error {
 			Referer:          rec.Referer,
 			Headers:          cloneHeaders(rec.Headers),
 			AllProxy:         rec.AllProxy,
+			PackageID:        rec.PackageID,
+			PackageName:      rec.PackageName,
 			TorrentData:      append([]byte(nil), rec.TorrentData...),
 			SelectFile:       rec.SelectFile,
 			BTMaxPeers:       rec.BTMaxPeers,
@@ -752,6 +760,8 @@ func taskToRecord(t *Task, defaultDir string) TaskRecord {
 		Checksum:         snap.Checksum,
 		Headers:          headers,
 		AllProxy:         snap.AllProxy,
+		PackageID:        snap.PackageID,
+		PackageName:      snap.PackageName,
 	}
 }
 

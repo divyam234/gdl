@@ -37,17 +37,17 @@ Legend: `[x]` Done & tested · `[/]` In progress · `[ ]` Pending
 ---
 
 ## Phase 3 — Packages, LinkGrabber Staging, Packagizer & Containers (`linkgrabber/`, `packagizer/`)
-- [ ] **Packages**: `packageId` / `packageName` grouping in `Manager` + SQLite + collapsible Package rows in Web UI (pause/resume/delete/extract whole package)
-- [ ] **LinkGrabber staging area**:
-  - [ ] `gdl.grabLinks`, `gdl.listGrabbed`, `gdl.updateGrabbed`, `gdl.confirmGrabbed`, `gdl.clearGrabbed`
-  - [ ] Pre-queue online/offline check + `HEAD` size/filename probe + deduplication + regex/size/extension filter
-  - [ ] Link-protector / pastebin / redirect-chain unwrapper
-  - [ ] Web UI **LinkGrabber** tab
-- [ ] **Packagizer rules**: Regex rules on URL / source URL / filename → auto-set dir, package name, priority, split, filename rewrite
-- [ ] **Link containers & Click'n'Load**:
-  - [ ] `.dlc`, `.ccf`, `.rsdf` container import
-  - [ ] Optional Click'n'Load HTTP endpoint (`127.0.0.1:9666/flash/addcrypted2`)
-- [ ] Tests: unit & race tests for packages, LinkGrabber, Packagizer, containers, and UI
+- [x] **Packages**: `packageId` / `packageName` grouping in `Manager` + SQLite migration v6 + batch package RPC controls (`gdl.pausePackage`, `gdl.resumePackage`, `gdl.removePackage`)
+- [x] **LinkGrabber staging area**:
+  - [x] `gdl.grabLinks`, `gdl.listGrabbed`, `gdl.updateGrabbed`, `gdl.removeGrabbed`, `gdl.confirmGrabbed`, `gdl.clearGrabbed`
+  - [x] Pre-queue online/offline check + `HEAD` size/filename probe + deduplication + regex/size/extension filter
+  - [x] Link-protector / pastebin / redirect-chain unwrapper
+  - [x] Web UI **LinkGrabber** tab (`/linkgrabber`)
+- [x] **Packagizer rules**: Regex rules on URL / source URL / filename → auto-set dir, package name, category, split, filename rewrite (with `$1` capture groups) + Web UI settings panel
+- [x] **Link containers & Click'n'Load**:
+  - [x] `.dlc`, `.ccf`, `.rsdf` container import (`gdl.importContainer`)
+  - [x] Click'n'Load HTTP endpoint (`/jdcheck.js`, `/flash/add`, `/flash/addcrypted2` AES-128-CBC + JS key extraction)
+- [x] Tests: unit & race tests for packages, LinkGrabber, Packagizer, containers, SQLite migration v6, and UI build
 
 ---
 
@@ -88,4 +88,7 @@ Legend: `[x]` Done & tested · `[/]` In progress · `[ ]` Pending
   - `make build` (`CGO_ENABLED=0 -tags sqlite`) — **PASS** (`bin/gdl`, exit 0)
 - **2026-12-25 — Phase 2 (Media Playlists, Channels & Subtitles)**
   - `go test -race -v ./media ./rpc` — **9/9 media PASS**, **21/21 rpc PASS** (subtitle track extraction preferring `.srt > .vtt > .ttml > .srv3`, `--flat-playlist` JSON parsing + YouTube URL normalization, sidecar subtitle & thumbnail downloads, `gdl.inspectPlaylist`, `gdl.addPlaylist`, `gdl.addMedia` sidecars)
+  - `(cd ui && bun run build)` — **PASS** (`vite build`, exit 0)
+- **2026-12-25 — Phase 3 (Packages, LinkGrabber, Packagizer & Containers)**
+  - `go test -tags sqlite -race -v ./packagizer ./linkgrabber ./store ./rpc` — **PASS** (2/2 packagizer, 2/2 linkgrabber, 7/7 store including migration v6, 22/22 rpc including `TestLinkGrabberAndPackagizerRPC` & Click'n'Load `addcrypted2`)
   - `(cd ui && bun run build)` — **PASS** (`vite build`, exit 0)
