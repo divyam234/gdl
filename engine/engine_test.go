@@ -906,3 +906,117 @@ func TestExecuteResumeContentDisposition(t *testing.T) {
 		t.Fatal("resumed file content mismatch")
 	}
 }
+
+func TestMultiMirror509And403Failover(t *testing.T) {
+	const total = 1 << 20 // 1 MiB
+	payload := make([]byte, total)
+	for i := range payload {
+		payload[i] = byte((i*17 + 3) & 0xff)
+	}
+	modTime := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("healthy mirror succeeds when second mirror always returns 509 under saturated maxPerServer", func(t *testing.T) {
+		var badHits atomic.Int32
+		badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			badHits.Add(1)
+			w.WriteHeader(509) // Bandwidth Limit Exceeded
+		}))
+		defer badSrv.Close()
+
+		goodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Hold connection briefly so goodSrv stays saturated at MaxConnPerServ=1 while extra workers run.
+			time.Sleep(25 * time.Millisecond)
+			http.ServeContent(w, r, "archive.bin", modTime, bytes.NewReader(payload))
+		}))
+		defer goodSrv.Close()
+
+		dir := t.TempDir()
+		res, err := Execute(context.Background(), JobConfig{
+			URIs:           []string{badSrv.URL + "/archive.bin", goodSrv.URL + "/archive.bin"},
+			Dir:            dir,
+			Out:            "archive.bin",
+			Split:          4,
+			MaxConnPerServ: 1,
+			MinSplitSize:   128 << 10,
+			MaxTries:       3,
+			RetryWait:      5 * time.Millisecond,
+			URISelector:    "adaptive",
+		})
+		if err != nil {
+			t.Fatalf("expected failover to healthy mirror, got error: %v", err)
+		}
+		if res.TotalBytes != total {
+			t.Fatalf("TotalBytes = %d, want %d", res.TotalBytes, total)
+		}
+		got, err := os.ReadFile(res.OutPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatal("downloaded payload mismatch")
+		}
+		if hits := badHits.Load(); hits > 3 {
+			t.Fatalf("bad 509 mirror hit %d times, expected <= 3 due to cooldown sidelining", hits)
+		}
+	})
+
+	t.Run("healthy mirror succeeds when second mirror returns non-retryable 403", func(t *testing.T) {
+		badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer badSrv.Close()
+
+		goodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(15 * time.Millisecond)
+			http.ServeContent(w, r, "archive.bin", modTime, bytes.NewReader(payload))
+		}))
+		defer goodSrv.Close()
+
+		dir := t.TempDir()
+		res, err := Execute(context.Background(), JobConfig{
+			URIs:           []string{goodSrv.URL + "/archive.bin", badSrv.URL + "/archive.bin"},
+			Dir:            dir,
+			Out:            "archive403.bin",
+			Split:          4,
+			MaxConnPerServ: 1,
+			MinSplitSize:   128 << 10,
+			MaxTries:       2,
+			RetryWait:      5 * time.Millisecond,
+			RetryOn403:     false,
+		})
+		if err != nil {
+			t.Fatalf("expected failover around 403 mirror, got error: %v", err)
+		}
+		got, err := os.ReadFile(res.OutPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatal("downloaded payload mismatch")
+		}
+	})
+
+	t.Run("all mirrors returning 509 fails cleanly after MaxTries", func(t *testing.T) {
+		bad1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(509)
+		}))
+		defer bad1.Close()
+		bad2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(509)
+		}))
+		defer bad2.Close()
+
+		_, err := Execute(context.Background(), JobConfig{
+			URIs:      []string{bad1.URL + "/a.bin", bad2.URL + "/a.bin"},
+			Dir:       t.TempDir(),
+			Out:       "fail.bin",
+			Split:     2,
+			MaxTries:  2,
+			RetryWait: 5 * time.Millisecond,
+		})
+		var httpErr *HTTPStatusError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode != 509 {
+			t.Fatalf("expected HTTP 509 error, got: %v", err)
+		}
+	})
+}

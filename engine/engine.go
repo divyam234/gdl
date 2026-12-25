@@ -924,23 +924,38 @@ func fetchSegmentWithRetries(
 	var lastErr error
 	notFoundCount := 0
 
-	for attempt := 0; attempt < cfg.MaxTries; attempt++ {
+	for attempt := 0; attempt < cfg.MaxTries; {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if seg.Offset() >= seg.End() {
+			return nil
+		}
+
+		mirrorIdx, uri, err := selector.AcquireContext(ctx, cfg.MaxConnPerServ)
+		if err != nil {
+			return err
 		}
 		start := seg.Offset()
 		end := seg.End()
 		if start >= end {
+			selector.Release(mirrorIdx)
 			return nil
 		}
 
-		mirrorIdx, uri := selector.Acquire(cfg.MaxConnPerServ)
 		resp, err := doRangeRequest(ctx, client, cfg, uri, start, end-1)
 		if err != nil {
 			selector.ReportFailure(mirrorIdx)
 			selector.Release(mirrorIdx)
 			lastErr = err
-			if err := sleepRetry(ctx, cfg.RetryWait, attempt); err != nil {
+			if selector.HasHealthyMirror() {
+				continue
+			}
+			attempt++
+			if attempt >= cfg.MaxTries {
+				return lastErr
+			}
+			if err := sleepRetry(ctx, cfg.RetryWait, attempt-1); err != nil {
 				return err
 			}
 			continue
@@ -948,14 +963,21 @@ func fetchSegmentWithRetries(
 
 		if resp.StatusCode == http.StatusNotFound {
 			resp.Body.Close()
-			selector.ReportFailure(mirrorIdx)
+			selector.ReportPermanentFailure(mirrorIdx)
 			selector.Release(mirrorIdx)
 			notFoundCount++
 			lastErr = &HTTPStatusError{StatusCode: resp.StatusCode, URI: uri}
+			if selector.HasHealthyMirror() {
+				continue
+			}
 			if cfg.MaxFileNotFound > 0 && notFoundCount >= cfg.MaxFileNotFound {
 				return lastErr
 			}
-			if err := sleepRetry(ctx, cfg.RetryWait, attempt); err != nil {
+			attempt++
+			if attempt >= cfg.MaxTries {
+				return lastErr
+			}
+			if err := sleepRetry(ctx, cfg.RetryWait, attempt-1); err != nil {
 				return err
 			}
 			continue
@@ -963,13 +985,25 @@ func fetchSegmentWithRetries(
 
 		if resp.StatusCode != http.StatusPartialContent && !(resp.StatusCode == http.StatusOK && start == 0) {
 			resp.Body.Close()
-			selector.ReportFailure(mirrorIdx)
-			selector.Release(mirrorIdx)
 			lastErr = &HTTPStatusError{StatusCode: resp.StatusCode, URI: uri}
 			if !isRetryableHTTPStatus(resp.StatusCode, cfg) {
+				selector.ReportPermanentFailure(mirrorIdx)
+				selector.Release(mirrorIdx)
+				if selector.HasHealthyMirror() {
+					continue
+				}
 				return lastErr
 			}
-			if err := sleepRetry(ctx, cfg.RetryWait, attempt); err != nil {
+			selector.ReportFailure(mirrorIdx)
+			selector.Release(mirrorIdx)
+			if selector.HasHealthyMirror() {
+				continue
+			}
+			attempt++
+			if attempt >= cfg.MaxTries {
+				return lastErr
+			}
+			if err := sleepRetry(ctx, cfg.RetryWait, attempt-1); err != nil {
 				return err
 			}
 			continue
@@ -977,14 +1011,22 @@ func fetchSegmentWithRetries(
 
 		err = streamSegmentFromResp(ctx, f, writeMu, seg, resp, cfg, downloaded, selector, mirrorIdx)
 		resp.Body.Close()
-		selector.Release(mirrorIdx)
 
 		if err == nil || seg.Offset() >= seg.End() {
+			selector.Release(mirrorIdx)
 			return nil
 		}
 		lastErr = err
 		selector.ReportFailure(mirrorIdx)
-		if err := sleepRetry(ctx, cfg.RetryWait, attempt); err != nil {
+		selector.Release(mirrorIdx)
+		if selector.HasHealthyMirror() {
+			continue
+		}
+		attempt++
+		if attempt >= cfg.MaxTries {
+			return lastErr
+		}
+		if err := sleepRetry(ctx, cfg.RetryWait, attempt-1); err != nil {
 			return err
 		}
 	}
@@ -1183,7 +1225,7 @@ func isRetryableHTTPStatus(code int, cfg JobConfig) bool {
 
 func doProbeWithRetry(ctx context.Context, client *http.Client, selector *MirrorSelector, idx *int, uri *string, cfg JobConfig, rangeStart int64, modTime time.Time) (*http.Response, error) {
 	var lastErr error
-	for attempt := 0; attempt < cfg.MaxTries; attempt++ {
+	for attempt := 0; attempt < cfg.MaxTries; {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -1195,10 +1237,19 @@ func doProbeWithRetry(ctx context.Context, client *http.Client, selector *Mirror
 			resp.Body.Close()
 			lastErr = &HTTPStatusError{StatusCode: resp.StatusCode, URI: *uri}
 			if !isRetryableHTTPStatus(resp.StatusCode, cfg) {
-				// Try another mirror if available before failing.
-				if len(cfg.URIs) <= 1 {
+				selector.ReportPermanentFailure(*idx)
+				selector.Release(*idx)
+				if !selector.HasHealthyMirror() {
+					*idx = -1
 					return nil, lastErr
 				}
+				nextIdx, nextURI, aerr := selector.AcquireContext(ctx, cfg.MaxConnPerServ)
+				if aerr != nil {
+					*idx = -1
+					return nil, aerr
+				}
+				*idx, *uri = nextIdx, nextURI
+				continue
 			}
 		} else {
 			lastErr = err
@@ -1206,12 +1257,32 @@ func doProbeWithRetry(ctx context.Context, client *http.Client, selector *Mirror
 
 		selector.ReportFailure(*idx)
 		selector.Release(*idx)
-		if err := sleepRetry(ctx, cfg.RetryWait, attempt); err != nil {
+		if selector.HasHealthyMirror() {
+			nextIdx, nextURI, aerr := selector.AcquireContext(ctx, cfg.MaxConnPerServ)
+			if aerr != nil {
+				*idx = -1
+				return nil, aerr
+			}
+			*idx, *uri = nextIdx, nextURI
+			continue
+		}
+		attempt++
+		if attempt >= cfg.MaxTries {
+			*idx = -1
+			return nil, lastErr
+		}
+		if err := sleepRetry(ctx, cfg.RetryWait, attempt-1); err != nil {
 			*idx = -1
 			return nil, err
 		}
-		*idx, *uri = selector.Acquire(cfg.MaxConnPerServ)
+		nextIdx, nextURI, aerr := selector.AcquireContext(ctx, cfg.MaxConnPerServ)
+		if aerr != nil {
+			*idx = -1
+			return nil, aerr
+		}
+		*idx, *uri = nextIdx, nextURI
 	}
+	*idx = -1
 	return nil, lastErr
 }
 
