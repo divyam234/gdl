@@ -505,9 +505,7 @@ export function SettingsSectionPage() {
     );
   };
 
-  const handleSaveCategory = (
-    cat: Exclude<SettingsCategory, "appearance" | "rpc" | "categories" | "media">,
-  ) => {
+  const handleSaveCategory = (cat: keyof typeof CATEGORY_FIELDS) => {
     const payload: Record<string, string> = {};
     for (const f of CATEGORY_FIELDS[cat]) {
       const val = formOpts[f.key];

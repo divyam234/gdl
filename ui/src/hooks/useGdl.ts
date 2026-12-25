@@ -539,7 +539,7 @@ export function useDownloadMutations() {
   });
 
   const pausePackage = useMutation({
-    mutationFn: (packageId: string) => gdlRpc.pausePackage(packageId),
+    mutationFn: (packageId: string) => gdlRpc.pausePackage(cfg, packageId),
     onSuccess: () => {
       toast.success("Package paused");
       invalidateAll();
@@ -548,7 +548,7 @@ export function useDownloadMutations() {
   });
 
   const resumePackage = useMutation({
-    mutationFn: (packageId: string) => gdlRpc.resumePackage(packageId),
+    mutationFn: (packageId: string) => gdlRpc.resumePackage(cfg, packageId),
     onSuccess: () => {
       toast.success("Package resumed");
       invalidateAll();
@@ -557,7 +557,7 @@ export function useDownloadMutations() {
   });
 
   const removePackage = useMutation({
-    mutationFn: (packageId: string) => gdlRpc.removePackage(packageId),
+    mutationFn: (packageId: string) => gdlRpc.removePackage(cfg, packageId),
     onSuccess: () => {
       toast.success("Package removed");
       invalidateAll();
