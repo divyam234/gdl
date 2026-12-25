@@ -468,6 +468,44 @@ export interface HosterAccount {
   lastChecked?: number;
 }
 
+export interface ScheduleRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  days?: number[];
+  startTime: string;
+  endTime: string;
+  action: "limit" | "pause" | "resume";
+  downloadLimit: number;
+  uploadLimit: number;
+  priority: number;
+}
+
+export interface EventHook {
+  id: string;
+  name: string;
+  enabled: boolean;
+  event: "onTaskComplete" | "onPackageComplete" | "onExtractComplete" | "onError" | "onQueueEmpty";
+  type: "webhook" | "command";
+  url?: string;
+  headers?: Record<string, string>;
+  command?: string;
+  args?: string[];
+  timeoutSec?: number;
+}
+
+export interface ProxyEntry {
+  id: string;
+  name: string;
+  url: string;
+  username?: string;
+  password?: string;
+  domains?: string[];
+  enabled: boolean;
+  failCount: number;
+  healthy: boolean;
+}
+
 const ARCHIVE_EXT_RE = /\.(zip|tar|tgz|tbz2|txz|tzst|tlz4|tbr|tar\.gz|tar\.bz2|tar\.xz|tar\.zst|tar\.lz4|tar\.br|7z|rar|gz|bz2|xz|zst|lz4|br|001)$/i;
 
 export function isArchiveFilename(name: string): boolean {
@@ -728,4 +766,34 @@ export const gdlRpc = {
 
   verifyAccount: (cfg: RpcConfig, id: string) =>
     rpcCall<HosterAccount>(cfg, "gdl.verifyAccount", [id]),
+
+  listScheduleRules: (cfg: RpcConfig, signal?: AbortSignal) =>
+    rpcCall<ScheduleRule[]>(cfg, "gdl.listScheduleRules", [], signal),
+
+  saveScheduleRule: (cfg: RpcConfig, rule: ScheduleRule) =>
+    rpcCall<ScheduleRule>(cfg, "gdl.saveScheduleRule", [rule]),
+
+  deleteScheduleRule: (cfg: RpcConfig, id: string) =>
+    rpcCall<{ deleted: boolean }>(cfg, "gdl.deleteScheduleRule", [id]),
+
+  listEventHooks: (cfg: RpcConfig, signal?: AbortSignal) =>
+    rpcCall<EventHook[]>(cfg, "gdl.listEventHooks", [], signal),
+
+  saveEventHook: (cfg: RpcConfig, hook: EventHook) =>
+    rpcCall<EventHook>(cfg, "gdl.saveEventHook", [hook]),
+
+  deleteEventHook: (cfg: RpcConfig, id: string) =>
+    rpcCall<{ deleted: boolean }>(cfg, "gdl.deleteEventHook", [id]),
+
+  testEventHook: (cfg: RpcConfig, id: string) =>
+    rpcCall<{ ok: boolean }>(cfg, "gdl.testEventHook", [id]),
+
+  listProxies: (cfg: RpcConfig, signal?: AbortSignal) =>
+    rpcCall<ProxyEntry[]>(cfg, "gdl.listProxies", [], signal),
+
+  saveProxy: (cfg: RpcConfig, entry: ProxyEntry) =>
+    rpcCall<ProxyEntry>(cfg, "gdl.saveProxy", [entry]),
+
+  deleteProxy: (cfg: RpcConfig, id: string) =>
+    rpcCall<{ deleted: boolean }>(cfg, "gdl.deleteProxy", [id]),
 };

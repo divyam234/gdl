@@ -25,6 +25,9 @@ import (
 	"github.com/divyam234/gdl/compat"
 	"github.com/divyam234/gdl/engine"
 	"github.com/divyam234/gdl/extract"
+	"github.com/divyam234/gdl/events"
+	"github.com/divyam234/gdl/proxy"
+	"github.com/divyam234/gdl/scheduler"
 	"github.com/divyam234/gdl/hoster"
 	"github.com/divyam234/gdl/linkgrabber"
 	"github.com/divyam234/gdl/packagizer"
@@ -53,6 +56,9 @@ type Server struct {
 	packagizer *packagizer.Service
 	grabber    *linkgrabber.Service
 	hoster     *hoster.Service
+	scheduler  *scheduler.Service
+	events     *events.Service
+	proxies    *proxy.Pool
 }
 
 type wsClient struct {
@@ -101,16 +107,23 @@ func NewServer(mgr *gdl.Manager, opts Options) *Server {
 		extract:         extract.NewService(),
 		packagizer:      packagizer.NewService(),
 		hoster:          hoster.NewService(),
+		scheduler:       scheduler.NewService(),
+		events:          events.NewService(),
+		proxies:         proxy.NewPool(),
 	}
 	s.grabber = linkgrabber.NewService(s.packagizer)
 	mgr.AddEventListener(s.BroadcastNotification)
 	mgr.AddEventListener(s.onExtractTaskEvent)
+	mgr.AddEventListener(s.onAutomationTaskEvent)
 	if st := mgr.Store(); st != nil {
 		if opts, err := st.GetOptions(); err == nil {
 			s.media.LoadFromOptions(opts)
 			s.extract.LoadFromOptions(opts)
 			s.packagizer.LoadFromOptions(opts)
 			s.hoster.Accounts.LoadFromOptions(opts)
+			s.scheduler.LoadFromOptions(opts)
+			s.events.LoadFromOptions(opts)
+			s.proxies.LoadFromOptions(opts)
 		}
 	}
 	return s
@@ -335,6 +348,9 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 			"gdl.listPackagizerRules", "gdl.savePackagizerRule", "gdl.deletePackagizerRule",
 			"gdl.pausePackage", "gdl.resumePackage", "gdl.removePackage",
 			"gdl.listHosters", "gdl.resolveHoster", "gdl.listAccounts", "gdl.saveAccount", "gdl.deleteAccount", "gdl.verifyAccount",
+			"gdl.listScheduleRules", "gdl.saveScheduleRule", "gdl.deleteScheduleRule",
+			"gdl.listEventHooks", "gdl.saveEventHook", "gdl.deleteEventHook", "gdl.testEventHook",
+			"gdl.listProxies", "gdl.saveProxy", "gdl.deleteProxy",
 		}
 	case "system.listNotifications":
 		result = []string{
@@ -427,6 +443,26 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 		result, err = s.methodDeleteAccount(params)
 	case "gdl.verifyAccount":
 		result, err = s.methodVerifyAccount(params)
+	case "gdl.listScheduleRules":
+		result = s.methodListScheduleRules()
+	case "gdl.saveScheduleRule":
+		result, err = s.methodSaveScheduleRule(params)
+	case "gdl.deleteScheduleRule":
+		result, err = s.methodDeleteScheduleRule(params)
+	case "gdl.listEventHooks":
+		result = s.methodListEventHooks()
+	case "gdl.saveEventHook":
+		result, err = s.methodSaveEventHook(params)
+	case "gdl.deleteEventHook":
+		result, err = s.methodDeleteEventHook(params)
+	case "gdl.testEventHook":
+		result, err = s.methodTestEventHook(params)
+	case "gdl.listProxies":
+		result = s.methodListProxies()
+	case "gdl.saveProxy":
+		result, err = s.methodSaveProxy(params)
+	case "gdl.deleteProxy":
+		result, err = s.methodDeleteProxy(params)
 	default:
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "Method not found: " + req.Method}}
 	}
@@ -448,6 +484,11 @@ func (s *Server) methodAddURI(params []json.RawMessage) (string, error) {
 	req := gdl.Request{URIs: uris}
 	if len(params) >= 2 {
 		applyRPCOptions(&req, params[1])
+	}
+	if req.AllProxy == "" && len(req.URIs) > 0 && s.proxies != nil {
+		if px, ok := s.proxies.Select(req.URIs[0]); ok {
+			req.AllProxy = proxy.EffectiveURL(*px)
+		}
 	}
 	task, err := s.mgr.Add(req)
 	if err != nil {
@@ -1962,6 +2003,9 @@ func (s *Server) ListenAndServe(ctx context.Context, addr, certFile, keyFile str
 	}
 	srv := &http.Server{Addr: addr, Handler: mux}
 	srv.RegisterOnShutdown(s.closeWebSockets)
+	if s.scheduler != nil {
+		go s.scheduler.Start(ctx, 30*time.Second, s.ApplyScheduleRule)
+	}
 
 	errCh := make(chan error, 1)
 	go func() {

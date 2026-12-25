@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/divyam234/gdl/extract"
+	"github.com/divyam234/gdl/events"
 )
 
 // ExtractService returns the server's archive extraction service (useful for tests or CLI wiring).
@@ -153,6 +155,13 @@ func (s *Server) methodExtractTask(params []json.RawMessage) (*extract.Result, e
 		"deletedArchive": res.DeletedArchive,
 		"durationMs":     res.DurationMs,
 	})
+	if s.events != nil {
+		go s.events.Trigger(context.Background(), events.EventExtractComplete, events.Payload{
+			GID:      req.GID,
+			Filename: filepath.Base(res.ArchivePath),
+			Path:     res.DestDir,
+		})
+	}
 	return &res, nil
 }
 
@@ -214,6 +223,13 @@ func (s *Server) onExtractTaskEvent(method, gid string) {
 				"deletedArchive": res.DeletedArchive,
 				"durationMs":     res.DurationMs,
 			})
+			if s.events != nil {
+				s.events.Trigger(context.Background(), events.EventExtractComplete, events.Payload{
+					GID:      gid,
+					Filename: filepath.Base(res.ArchivePath),
+					Path:     res.DestDir,
+				})
+			}
 		}
 	}()
 }

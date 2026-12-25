@@ -65,10 +65,10 @@ Legend: `[x]` Done & tested · `[/]` In progress · `[ ]` Pending
 ---
 
 ## Phase 5 — Bandwidth Scheduler, Event Hooks & Proxy Pools (`scheduler/`, `events/`, `proxy/`)
-- [ ] **Bandwidth & Queue Scheduler**: Time-of-day / day-of-week speed limits and scheduled pause/resume windows (SQLite persisted + Web UI schedule editor)
-- [ ] **Event Hooks & Webhooks**: Configurable shell commands & HTTP webhooks on `onTaskComplete`, `onPackageComplete`, `onExtractComplete`, `onError` + opt-in queue-empty power action
-- [ ] **Proxy Pools & Rotation**: Named HTTP/HTTPS/SOCKS5 proxies with per-domain routing and automatic failover
-- [ ] Tests: scheduler tick/window tests, event hook tests, proxy routing tests
+- [x] **Bandwidth & Queue Scheduler**: Time-of-day / day-of-week speed limits (including overnight windows) and scheduled pause/resume windows (SQLite persisted + Web UI schedule editor)
+- [x] **Event Hooks & Webhooks**: Configurable shell commands & HTTP webhooks on `onTaskComplete`, `onPackageComplete`, `onExtractComplete`, `onError`, and `onQueueEmpty` (with live test trigger)
+- [x] **Proxy Pools & Rotation**: Named HTTP/HTTPS/SOCKS5 proxies with per-domain routing, round-robin rotation, credential masking, and automatic failover
+- [x] Tests: scheduler window/priority tests, event hook webhook/command tests, proxy routing/failover tests, RPC tests & UI build
 
 ---
 
@@ -94,4 +94,7 @@ Legend: `[x]` Done & tested · `[/]` In progress · `[ ]` Pending
   - `(cd ui && bun run build)` — **PASS** (`vite build`, exit 0)
 - **2026-12-25 — Phase 4 (Filehoster Plugins, Debrid & Account Manager)**
   - `go test -race -v ./hoster ./rpc` — **PASS** (3/3 hoster: Mega key/attr/CTR decrypt, GDrive/Dropbox/GitHub/Pixeldrain, Real-Debrid/AllDebrid/TorBox/Premiumize & AccountManager; 23/23 rpc including `TestHosterAndAccountRPC`)
+  - `(cd ui && bun run build)` — **PASS** (`vite build`, exit 0)
+- **2026-12-25 — Phase 5 (Bandwidth Scheduler, Event Hooks & Proxy Pools)**
+  - `go test -race -v ./scheduler ./events ./proxy ./rpc` — **PASS** (scheduler overnight/day/priority windows, events HTTP webhook + shell command + `TestHook`, proxy domain routing + round-robin + failover + password masking, 24/24 rpc including `TestAutomationRPC`)
   - `(cd ui && bun run build)` — **PASS** (`vite build`, exit 0)

@@ -34,6 +34,7 @@ import {
   Webhook,
   Wand2,
   KeyRound,
+  Clock,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -48,6 +49,7 @@ import { MediaSettingsSection } from "../components/MediaSettingsSection";
 import { ExtractSettingsSection } from "../components/ExtractSettingsSection";
 import { PackagizerSettingsSection } from "../components/PackagizerSettingsSection";
 import { AccountsSettingsSection } from "../components/AccountsSettingsSection";
+import { AutomationSettingsSection } from "../components/AutomationSettingsSection";
 
 export type SettingsCategory =
   | "appearance"
@@ -58,6 +60,7 @@ export type SettingsCategory =
   | "extract"
   | "packagizer"
   | "accounts"
+  | "automation"
   | "bandwidth"
   | "network"
   | "rpc"
@@ -73,6 +76,7 @@ const VALID_CATEGORIES = new Set<SettingsCategory>([
   "extract",
   "packagizer",
   "accounts",
+  "automation",
   "bandwidth",
   "network",
   "rpc",
@@ -104,7 +108,7 @@ interface OptionField {
 }
 
 const CATEGORY_FIELDS: Record<
-  Exclude<SettingsCategory, "appearance" | "rpc" | "categories" | "media" | "extract" | "packagizer" | "accounts">,
+  Exclude<SettingsCategory, "appearance" | "rpc" | "categories" | "media" | "extract" | "packagizer" | "accounts" | "automation">,
   OptionField[]
 > = {
   engine: [
@@ -318,6 +322,7 @@ const CATEGORIES: Array<{
   { id: "accounts", label: "Accounts & Debrid", icon: KeyRound },
   { id: "bandwidth", label: "Bandwidth & Queue", icon: Gauge },
   { id: "network", label: "Network, TLS & Proxy", icon: Globe },
+  { id: "automation", label: "Scheduler, Hooks & Proxies", icon: Clock },
   { id: "rpc", label: "RPC & Auth", icon: Server },
   { id: "hooks", label: "Lifecycle Hooks", icon: Webhook },
   { id: "disk", label: "Resume & Disk", icon: HardDrive },
@@ -832,7 +837,9 @@ export function SettingsSectionPage() {
 
           {activeCat === "accounts" && <AccountsSettingsSection />}
 
-          {activeCat !== "appearance" && activeCat !== "rpc" && activeCat !== "categories" && activeCat !== "media" && activeCat !== "extract" && activeCat !== "packagizer" && activeCat !== "accounts" && (
+          {activeCat === "automation" && <AutomationSettingsSection />}
+
+          {activeCat !== "appearance" && activeCat !== "rpc" && activeCat !== "categories" && activeCat !== "media" && activeCat !== "extract" && activeCat !== "packagizer" && activeCat !== "accounts" && activeCat !== "automation" && (
             <section className="gdl-card space-y-4 p-5">
               <div>
                 <h2 className="text-sm font-semibold">
