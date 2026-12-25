@@ -166,7 +166,7 @@ func (s *Server) methodTellTaskDetail(params []json.RawMessage) (*taskDetailResp
 		errMsg = snap.Err.Error()
 	}
 
-	gOpts := s.methodGetGlobalOption()
+	gOpts := s.methodGetGlobalOption(true)
 	split := snap.Split
 	if split <= 0 {
 		split, _ = strconv.Atoi(gOpts["split"])
@@ -268,7 +268,7 @@ func (s *Server) methodTellTaskDetail(params []json.RawMessage) (*taskDetailResp
 }
 
 func (s *Server) methodExportConfig() string {
-	opts := s.methodGetGlobalOption()
+	opts := s.methodGetGlobalOption(true)
 	keys := make([]string, 0, len(opts))
 	for k := range opts {
 		keys = append(keys, k)

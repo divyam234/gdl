@@ -800,7 +800,7 @@ func TestRPCRetryTorrentUploadEmptyURIs(t *testing.T) {
 	}
 
 	b64 := base64.StdEncoding.EncodeToString(torrentBytes)
-	origGID := callRPC("aria2.addTorrent", b64, []string{}, map[string]any{
+	origGID := callRPC("gdl.addTorrent", b64, []string{}, map[string]any{
 		"dir":                leechDir,
 		"seed-ratio":         "0",
 		"enable-dht":         "false",
@@ -829,7 +829,7 @@ func TestRPCRetryTorrentUploadEmptyURIs(t *testing.T) {
 		t.Fatal("SHA-256 mismatch on retried .torrent upload")
 	}
 
-	opts := callRPC("aria2.getOption", retryGID)["result"].(map[string]any)
+	opts := callRPC("gdl.getOption", retryGID)["result"].(map[string]any)
 	if opts["max-download-limit"] != "10485760" || opts["bt-sequential"] != "true" || opts["seed-ratio"] != "0" {
 		t.Fatalf("expected copied options on retried task, got %+v", opts)
 	}

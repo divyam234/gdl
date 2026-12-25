@@ -1055,7 +1055,7 @@ export function DownloadDetailPage() {
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
                   {isEditable
                     ? "Edit Download Parameters (Output Filename Locked)"
-                    : "Per-Transfer Options (aria2.changeOption)"}
+                    : "Per-Transfer Options (gdl.changeOption)"}
                 </h2>
               </div>
 

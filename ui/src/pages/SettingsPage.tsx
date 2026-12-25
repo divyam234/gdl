@@ -846,7 +846,7 @@ export function SettingsSectionPage() {
                   {CATEGORIES.find((c) => c.id === activeCat)?.label}
                 </h2>
                 <p className="text-xs text-[var(--muted)]">
-                  Changes apply live via <code className="font-mono">aria2.changeGlobalOption</code>
+                  Changes apply live via <code className="font-mono">gdl.changeGlobalOption</code>
                 </p>
               </div>
 
@@ -922,7 +922,7 @@ export function SettingsSectionPage() {
 
               <div className="flex items-center justify-between border-t border-[var(--border)] pt-4">
                 <span className="text-xs text-[var(--muted)]">
-                  Changes apply live via aria2.changeGlobalOption
+                  Changes apply live via gdl.changeGlobalOption
                 </span>
                 <Button
                   size="sm"

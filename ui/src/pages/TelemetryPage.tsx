@@ -212,7 +212,7 @@ export function TelemetryPage() {
               Engine Capabilities
             </h2>
             <p className="mt-0.5 text-xs text-[var(--muted)]">
-              Advertised by <code className="font-mono">aria2.getVersion</code>
+              Advertised by <code className="font-mono">gdl.getVersion</code>
             </p>
           </div>
           <div className="flex flex-wrap gap-2">

@@ -569,16 +569,16 @@ export async function rpcCall<T>(
 
 export const gdlRpc = {
   tellActive: (cfg: RpcConfig, signal?: AbortSignal) =>
-    rpcCall<Aria2TaskStatus[]>(cfg, "aria2.tellActive", [], signal),
+    rpcCall<Aria2TaskStatus[]>(cfg, "gdl.tellActive", [], signal),
 
   tellWaiting: (cfg: RpcConfig, offset = 0, num = 100, signal?: AbortSignal) =>
-    rpcCall<Aria2TaskStatus[]>(cfg, "aria2.tellWaiting", [offset, num], signal),
+    rpcCall<Aria2TaskStatus[]>(cfg, "gdl.tellWaiting", [offset, num], signal),
 
   tellStopped: (cfg: RpcConfig, offset = 0, num = 200, signal?: AbortSignal) =>
-    rpcCall<Aria2TaskStatus[]>(cfg, "aria2.tellStopped", [offset, num], signal),
+    rpcCall<Aria2TaskStatus[]>(cfg, "gdl.tellStopped", [offset, num], signal),
 
   getGlobalStat: (cfg: RpcConfig, signal?: AbortSignal) =>
-    rpcCall<Aria2GlobalStat>(cfg, "aria2.getGlobalStat", [], signal),
+    rpcCall<Aria2GlobalStat>(cfg, "gdl.getGlobalStat", [], signal),
 
   getTelemetry: (cfg: RpcConfig, signal?: AbortSignal) =>
     rpcCall<GdlTelemetry>(cfg, "gdl.getTelemetry", [], signal),
@@ -587,40 +587,40 @@ export const gdlRpc = {
     rpcCall<GdlTaskDetail>(cfg, "gdl.tellTaskDetail", [gid], signal),
 
   getOption: (cfg: RpcConfig, gid: string, signal?: AbortSignal) =>
-    rpcCall<Record<string, string>>(cfg, "aria2.getOption", [gid], signal),
+    rpcCall<Record<string, string>>(cfg, "gdl.getOption", [gid], signal),
 
   changeOption: (cfg: RpcConfig, gid: string, options: Record<string, string>) =>
-    rpcCall<string>(cfg, "aria2.changeOption", [gid, options]),
+    rpcCall<string>(cfg, "gdl.changeOption", [gid, options]),
 
   getGlobalOption: (cfg: RpcConfig, signal?: AbortSignal) =>
-    rpcCall<Record<string, string>>(cfg, "aria2.getGlobalOption", [], signal),
+    rpcCall<Record<string, string>>(cfg, "gdl.getGlobalOption", [], signal),
 
   changeGlobalOption: (cfg: RpcConfig, options: Record<string, string>) =>
-    rpcCall<string>(cfg, "aria2.changeGlobalOption", [options]),
+    rpcCall<string>(cfg, "gdl.changeGlobalOption", [options]),
 
   exportConfig: (cfg: RpcConfig) => rpcCall<string>(cfg, "gdl.exportConfig", []),
 
   getVersion: (cfg: RpcConfig, signal?: AbortSignal) =>
-    rpcCall<Aria2Version>(cfg, "aria2.getVersion", [], signal),
+    rpcCall<Aria2Version>(cfg, "gdl.getVersion", [], signal),
 
   addUri: (cfg: RpcConfig, uris: string[], options: Record<string, string> = {}) =>
-    rpcCall<string>(cfg, "aria2.addUri", [uris, options]),
+    rpcCall<string>(cfg, "gdl.addUri", [uris, options]),
 
   addMetalink: (
     cfg: RpcConfig,
     metalinkBase64: string,
     options: Record<string, string> = {},
-  ) => rpcCall<string[]>(cfg, "aria2.addMetalink", [metalinkBase64, options]),
+  ) => rpcCall<string[]>(cfg, "gdl.addMetalink", [metalinkBase64, options]),
 
   addTorrent: (
     cfg: RpcConfig,
     torrentBase64: string,
     webseedUris: string[] = [],
     options: Record<string, string> = {},
-  ) => rpcCall<string>(cfg, "aria2.addTorrent", [torrentBase64, webseedUris, options]),
+  ) => rpcCall<string>(cfg, "gdl.addTorrent", [torrentBase64, webseedUris, options]),
 
   getPeers: (cfg: RpcConfig, gid: string, signal?: AbortSignal) =>
-    rpcCall<TorrentPeerInfo[]>(cfg, "aria2.getPeers", [gid], signal),
+    rpcCall<TorrentPeerInfo[]>(cfg, "gdl.getPeers", [gid], signal),
 
   selectFiles: (cfg: RpcConfig, gid: string, spec: string) =>
     rpcCall<string>(cfg, "gdl.selectFiles", [gid, spec]),
@@ -629,26 +629,26 @@ export const gdlRpc = {
     rpcCall<TorrentInspectResult>(cfg, "gdl.inspectTorrent", [source], signal),
 
   pause: (cfg: RpcConfig, gid: string) =>
-    rpcCall<string>(cfg, "aria2.pause", [gid]),
+    rpcCall<string>(cfg, "gdl.pause", [gid]),
 
   unpause: (cfg: RpcConfig, gid: string) =>
-    rpcCall<string>(cfg, "aria2.unpause", [gid]),
+    rpcCall<string>(cfg, "gdl.unpause", [gid]),
 
   remove: (cfg: RpcConfig, gid: string) =>
-    rpcCall<string>(cfg, "aria2.remove", [gid]),
+    rpcCall<string>(cfg, "gdl.remove", [gid]),
 
   forceRemove: (cfg: RpcConfig, gid: string) =>
-    rpcCall<string>(cfg, "aria2.forceRemove", [gid]),
+    rpcCall<string>(cfg, "gdl.forceRemove", [gid]),
 
-  pauseAll: (cfg: RpcConfig) => rpcCall<string>(cfg, "aria2.pauseAll", []),
+  pauseAll: (cfg: RpcConfig) => rpcCall<string>(cfg, "gdl.pauseAll", []),
 
-  unpauseAll: (cfg: RpcConfig) => rpcCall<string>(cfg, "aria2.unpauseAll", []),
+  unpauseAll: (cfg: RpcConfig) => rpcCall<string>(cfg, "gdl.unpauseAll", []),
 
   purgeDownloadResult: (cfg: RpcConfig) =>
-    rpcCall<string>(cfg, "aria2.purgeDownloadResult", []),
+    rpcCall<string>(cfg, "gdl.purgeDownloadResult", []),
 
   removeDownloadResult: (cfg: RpcConfig, gid: string) =>
-    rpcCall<string>(cfg, "aria2.removeDownloadResult", [gid]),
+    rpcCall<string>(cfg, "gdl.removeDownloadResult", [gid]),
 
   listCategories: (cfg: RpcConfig, signal?: AbortSignal) =>
     rpcCall<GdlCategory[]>(cfg, "gdl.listCategories", [], signal),

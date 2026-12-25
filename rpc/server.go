@@ -252,26 +252,28 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 	var result any
 	var err error
 
+	isGDL := strings.HasPrefix(req.Method, "gdl.")
+
 	switch req.Method {
-	case "aria2.addUri":
-		result, err = s.methodAddURI(params)
-	case "aria2.addTorrent":
-		result, err = s.methodAddTorrent(params)
-	case "aria2.remove", "aria2.forceRemove":
+	case "gdl.addUri", "aria2.addUri":
+		result, err = s.methodAddURI(params, isGDL)
+	case "gdl.addTorrent", "aria2.addTorrent":
+		result, err = s.methodAddTorrent(params, isGDL)
+	case "gdl.remove", "gdl.forceRemove", "aria2.remove", "aria2.forceRemove":
 		result, err = s.methodSingleGID(params, s.mgr.Remove)
-	case "aria2.pause", "aria2.forcePause":
+	case "gdl.pause", "gdl.forcePause", "aria2.pause", "aria2.forcePause":
 		result, err = s.methodSingleGID(params, s.mgr.Pause)
-	case "aria2.unpause":
+	case "gdl.unpause", "aria2.unpause":
 		result, err = s.methodSingleGID(params, s.mgr.Unpause)
-	case "aria2.tellStatus":
+	case "gdl.tellStatus", "aria2.tellStatus":
 		result, err = s.methodTellStatus(params)
-	case "aria2.tellActive":
+	case "gdl.tellActive", "aria2.tellActive":
 		result = s.formatTasks(s.mgr.ListByStatus(gdl.StatusActive))
-	case "aria2.tellWaiting":
+	case "gdl.tellWaiting", "aria2.tellWaiting":
 		result = s.formatTasks(sliceTasks(s.mgr.ListByStatus(gdl.StatusWaiting, gdl.StatusPaused), params))
-	case "aria2.tellStopped":
+	case "gdl.tellStopped", "aria2.tellStopped":
 		result = s.formatTasks(sliceTasks(s.mgr.ListByStatus(gdl.StatusComplete, gdl.StatusError, gdl.StatusRemoved), params))
-	case "aria2.getGlobalStat":
+	case "gdl.getGlobalStat", "aria2.getGlobalStat":
 		gs := s.mgr.GlobalStat()
 		result = map[string]string{
 			"downloadSpeed":   strconv.FormatInt(int64(gs.DownloadSpeed), 10),
@@ -281,52 +283,79 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 			"numStopped":      strconv.Itoa(gs.NumStopped),
 			"numStoppedTotal": strconv.Itoa(gs.NumStopped),
 		}
-	case "aria2.changeGlobalOption":
-		result, err = s.methodChangeGlobalOption(params)
-	case "aria2.purgeDownloadResult":
+	case "gdl.changeGlobalOption", "aria2.changeGlobalOption":
+		result, err = s.methodChangeGlobalOption(params, isGDL)
+	case "gdl.purgeDownloadResult", "aria2.purgeDownloadResult":
 		s.mgr.PurgeStopped()
 		result = "OK"
-	case "aria2.getVersion":
+	case "gdl.getVersion", "aria2.getVersion":
 		result = map[string]any{
 			"version":         s.version,
 			"enabledFeatures": []string{"Async DNS", "BitTorrent", "GZip", "HTTPS", "Message Digest", "Metalink", "SFTP", "JSON-RPC"},
 		}
-	case "aria2.shutdown", "aria2.forceShutdown":
+	case "gdl.shutdown", "gdl.forceShutdown", "aria2.shutdown", "aria2.forceShutdown":
 		result = "OK"
 		if s.onShutdown != nil {
 			go s.onShutdown()
 		}
-	case "aria2.addMetalink":
-		result, err = s.methodAddMetalink(params)
-	case "aria2.pauseAll", "aria2.forcePauseAll":
+	case "gdl.addMetalink", "aria2.addMetalink":
+		result, err = s.methodAddMetalink(params, isGDL)
+	case "gdl.pauseAll", "gdl.forcePauseAll", "aria2.pauseAll", "aria2.forcePauseAll":
 		s.mgr.PauseAll()
 		result = "OK"
-	case "aria2.unpauseAll":
+	case "gdl.unpauseAll", "aria2.unpauseAll":
 		s.mgr.UnpauseAll()
 		result = "OK"
-	case "aria2.getUris":
+	case "gdl.getUris", "aria2.getUris":
 		result, err = s.methodGetUris(params)
-	case "aria2.getFiles":
+	case "gdl.getFiles", "aria2.getFiles":
 		result, err = s.methodGetFiles(params)
-	case "aria2.getPeers":
+	case "gdl.getPeers", "aria2.getPeers":
 		result, err = s.methodGetPeers(params)
-	case "aria2.getOption":
-		result, err = s.methodGetOption(params)
-	case "aria2.changeOption":
-		result, err = s.methodChangeOption(params)
-	case "aria2.getGlobalOption":
-		result = s.methodGetGlobalOption()
-	case "aria2.removeDownloadResult":
+	case "gdl.getOption", "aria2.getOption":
+		result, err = s.methodGetOption(params, isGDL)
+	case "gdl.changeOption", "aria2.changeOption":
+		result, err = s.methodChangeOption(params, isGDL)
+	case "gdl.getGlobalOption", "aria2.getGlobalOption":
+		result = s.methodGetGlobalOption(isGDL)
+	case "gdl.removeDownloadResult", "aria2.removeDownloadResult":
 		result, err = s.methodRemoveDownloadResult(params)
-	case "aria2.getSessionInfo":
+	case "gdl.getSessionInfo", "aria2.getSessionInfo":
 		result = map[string]string{"sessionId": s.sessionID}
-	case "aria2.saveSession":
+	case "gdl.saveSession", "aria2.saveSession":
 		if s.mgr.Store() == nil && s.saveSessionPath != "" {
 			err = s.mgr.SaveSession(s.saveSessionPath)
 		}
 		result = "OK"
 	case "system.listMethods":
 		result = []string{
+			// Primary gdl.* namespace (core + extended)
+			"gdl.addUri", "gdl.addTorrent", "gdl.addMetalink",
+			"gdl.remove", "gdl.forceRemove",
+			"gdl.pause", "gdl.forcePause", "gdl.pauseAll", "gdl.forcePauseAll",
+			"gdl.unpause", "gdl.unpauseAll",
+			"gdl.tellStatus", "gdl.getUris", "gdl.getFiles", "gdl.getPeers",
+			"gdl.tellActive", "gdl.tellWaiting", "gdl.tellStopped",
+			"gdl.getOption", "gdl.changeOption",
+			"gdl.getGlobalOption", "gdl.changeGlobalOption",
+			"gdl.getGlobalStat",
+			"gdl.purgeDownloadResult", "gdl.removeDownloadResult",
+			"gdl.getVersion", "gdl.getSessionInfo", "gdl.saveSession",
+			"gdl.shutdown", "gdl.forceShutdown",
+			"gdl.getTelemetry", "gdl.tellTaskDetail", "gdl.exportConfig",
+			"gdl.listCategories", "gdl.saveCategory", "gdl.deleteCategory", "gdl.editTask", "gdl.deleteTask", "gdl.pruneMissing", "gdl.selectFiles", "gdl.inspectTorrent", "gdl.retryTask",
+			"gdl.getMediaStatus", "gdl.setMediaConfig", "gdl.installYtdlp", "gdl.listMediaExtractors", "gdl.inspectMedia", "gdl.inspectPlaylist", "gdl.addMedia", "gdl.addPlaylist",
+			"gdl.getExtractConfig", "gdl.setExtractConfig", "gdl.extractTask",
+			"gdl.grabLinks", "gdl.listGrabbed", "gdl.updateGrabbed", "gdl.removeGrabbed", "gdl.confirmGrabbed", "gdl.clearGrabbed", "gdl.importContainer",
+			"gdl.listPackagizerRules", "gdl.savePackagizerRule", "gdl.deletePackagizerRule",
+			"gdl.pausePackage", "gdl.resumePackage", "gdl.removePackage",
+			"gdl.listHosters", "gdl.resolveHoster", "gdl.listAccounts", "gdl.saveAccount", "gdl.deleteAccount", "gdl.verifyAccount",
+			"gdl.listScheduleRules", "gdl.saveScheduleRule", "gdl.deleteScheduleRule",
+			"gdl.listEventHooks", "gdl.saveEventHook", "gdl.deleteEventHook", "gdl.testEventHook",
+			"gdl.listProxies", "gdl.saveProxy", "gdl.deleteProxy",
+			// System introspection
+			"system.multicall", "system.listMethods", "system.listNotifications",
+			// aria2c compatibility aliases (valid aria2c methods & options only)
 			"aria2.addUri", "aria2.addTorrent", "aria2.addMetalink",
 			"aria2.remove", "aria2.forceRemove",
 			"aria2.pause", "aria2.forcePause", "aria2.pauseAll", "aria2.forcePauseAll",
@@ -339,21 +368,13 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 			"aria2.purgeDownloadResult", "aria2.removeDownloadResult",
 			"aria2.getVersion", "aria2.getSessionInfo", "aria2.saveSession",
 			"aria2.shutdown", "aria2.forceShutdown",
-			"system.multicall", "system.listMethods", "system.listNotifications",
-			"gdl.getTelemetry", "gdl.tellTaskDetail", "gdl.exportConfig",
-			"gdl.listCategories", "gdl.saveCategory", "gdl.deleteCategory", "gdl.editTask", "gdl.deleteTask", "gdl.pruneMissing", "gdl.selectFiles", "gdl.inspectTorrent", "gdl.retryTask",
-			"gdl.getMediaStatus", "gdl.setMediaConfig", "gdl.installYtdlp", "gdl.listMediaExtractors", "gdl.inspectMedia", "gdl.inspectPlaylist", "gdl.addMedia", "gdl.addPlaylist",
-			"gdl.getExtractConfig", "gdl.setExtractConfig", "gdl.extractTask",
-			"gdl.grabLinks", "gdl.listGrabbed", "gdl.updateGrabbed", "gdl.removeGrabbed", "gdl.confirmGrabbed", "gdl.clearGrabbed", "gdl.importContainer",
-			"gdl.listPackagizerRules", "gdl.savePackagizerRule", "gdl.deletePackagizerRule",
-			"gdl.pausePackage", "gdl.resumePackage", "gdl.removePackage",
-			"gdl.listHosters", "gdl.resolveHoster", "gdl.listAccounts", "gdl.saveAccount", "gdl.deleteAccount", "gdl.verifyAccount",
-			"gdl.listScheduleRules", "gdl.saveScheduleRule", "gdl.deleteScheduleRule",
-			"gdl.listEventHooks", "gdl.saveEventHook", "gdl.deleteEventHook", "gdl.testEventHook",
-			"gdl.listProxies", "gdl.saveProxy", "gdl.deleteProxy",
 		}
 	case "system.listNotifications":
 		result = []string{
+			"gdl.onDownloadStart", "gdl.onDownloadPause", "gdl.onDownloadStop",
+			"gdl.onDownloadComplete", "gdl.onDownloadError",
+			"gdl.onExtractStart", "gdl.onExtractComplete", "gdl.onExtractError",
+			"gdl.onLinksGrabbed",
 			"aria2.onDownloadStart", "aria2.onDownloadPause", "aria2.onDownloadStop",
 			"aria2.onDownloadComplete", "aria2.onDownloadError",
 		}
@@ -473,7 +494,7 @@ func (s *Server) dispatch(req rpcRequest) rpcResponse {
 	return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: result}
 }
 
-func (s *Server) methodAddURI(params []json.RawMessage) (string, error) {
+func (s *Server) methodAddURI(params []json.RawMessage, extended bool) (string, error) {
 	if len(params) == 0 {
 		return "", fmt.Errorf("missing uris parameter")
 	}
@@ -483,7 +504,7 @@ func (s *Server) methodAddURI(params []json.RawMessage) (string, error) {
 	}
 	req := gdl.Request{URIs: uris}
 	if len(params) >= 2 {
-		applyRPCOptions(&req, params[1])
+		applyRPCOptions(&req, params[1], extended)
 	}
 	if req.AllProxy == "" && len(req.URIs) > 0 && s.proxies != nil {
 		if px, ok := s.proxies.Select(req.URIs[0]); ok {
@@ -497,7 +518,7 @@ func (s *Server) methodAddURI(params []json.RawMessage) (string, error) {
 	return task.GID, nil
 }
 
-func (s *Server) methodAddTorrent(params []json.RawMessage) (string, error) {
+func (s *Server) methodAddTorrent(params []json.RawMessage, extended bool) (string, error) {
 	if len(params) == 0 {
 		return "", fmt.Errorf("missing torrent parameter")
 	}
@@ -517,7 +538,7 @@ func (s *Server) methodAddTorrent(params []json.RawMessage) (string, error) {
 		}
 	}
 	if len(params) >= 3 {
-		applyRPCOptions(&req, params[2])
+		applyRPCOptions(&req, params[2], extended)
 	}
 	cfg := s.mgr.Client().ConfigSnapshot()
 	if cfg.RPCSaveUploadMetadata {
@@ -545,12 +566,26 @@ func (s *Server) methodAddTorrent(params []json.RawMessage) (string, error) {
 	return task.GID, nil
 }
 
-func applyRPCOptions(req *gdl.Request, raw json.RawMessage) {
+// isGDLOnlyOption reports whether key is an extended gdl option that is not part
+// of the standard aria2c RPC option set.
+func isGDLOnlyOption(key string) bool {
+	switch key {
+	case "category", "package-id", "package-name", "bt-sequential":
+		return true
+	default:
+		return false
+	}
+}
+
+func applyRPCOptions(req *gdl.Request, raw json.RawMessage, extended bool) {
 	var opts map[string]any
 	if err := json.Unmarshal(raw, &opts); err != nil {
 		return
 	}
 	for k, rawVal := range opts {
+		if !extended && isGDLOnlyOption(k) {
+			continue
+		}
 		v := fmt.Sprint(rawVal)
 		switch k {
 		case "dir":
@@ -577,6 +612,10 @@ func applyRPCOptions(req *gdl.Request, raw json.RawMessage) {
 			req.Referer = v
 		case "category":
 			req.Category = strings.TrimSpace(v)
+		case "package-id":
+			req.PackageID = strings.TrimSpace(v)
+		case "package-name":
+			req.PackageName = strings.TrimSpace(v)
 		case "lowest-speed-limit":
 			req.LowestSpeedLimit, _ = compat.ParseSize(v)
 		case "pause":
@@ -965,7 +1004,7 @@ func ApplyGlobalOptions(cfg *gdl.Config, opts map[string]string) {
 	}
 }
 
-func (s *Server) methodChangeGlobalOption(params []json.RawMessage) (string, error) {
+func (s *Server) methodChangeGlobalOption(params []json.RawMessage, extended bool) (string, error) {
 	if len(params) == 0 {
 		return "", fmt.Errorf("missing options")
 	}
@@ -973,20 +1012,30 @@ func (s *Server) methodChangeGlobalOption(params []json.RawMessage) (string, err
 	if err := json.Unmarshal(params[0], &opts); err != nil {
 		return "", err
 	}
+	effective := opts
+	if !extended {
+		effective = make(map[string]string, len(opts))
+		for k, v := range opts {
+			if isGDLOnlyOption(k) {
+				continue
+			}
+			effective[k] = v
+		}
+	}
 	s.mgr.Client().UpdateConfig(func(cfg *gdl.Config) {
-		ApplyGlobalOptions(cfg, opts)
+		ApplyGlobalOptions(cfg, effective)
 	})
 	s.mgr.SetMaxConcurrent(s.mgr.Client().ConfigSnapshot().MaxConcurrent)
 	s.mgr.SyncGlobalRateLimits()
 	if st := s.mgr.Store(); st != nil {
-		if err := st.SetOptions(opts); err != nil {
+		if err := st.SetOptions(effective); err != nil {
 			return "", err
 		}
 	}
 	return "OK", nil
 }
 
-func (s *Server) methodAddMetalink(params []json.RawMessage) ([]string, error) {
+func (s *Server) methodAddMetalink(params []json.RawMessage, extended bool) ([]string, error) {
 	if len(params) == 0 {
 		return nil, fmt.Errorf("missing metalink parameter")
 	}
@@ -1022,11 +1071,15 @@ func (s *Server) methodAddMetalink(params []json.RawMessage) ([]string, error) {
 	}
 	var gids []string
 	for _, e := range entries {
-		t, err := s.mgr.Add(gdl.Request{
+		req := gdl.Request{
 			URIs:     e.URIs,
 			Out:      e.Filename,
 			Checksum: e.Checksum,
-		})
+		}
+		if len(params) >= 2 {
+			applyRPCOptions(&req, params[1], extended)
+		}
+		t, err := s.mgr.Add(req)
 		if err != nil {
 			return nil, err
 		}
@@ -1219,7 +1272,7 @@ func (s *Server) methodInspectTorrent(params []json.RawMessage) (*torrentInspect
 	}, nil
 }
 
-func (s *Server) methodGetOption(params []json.RawMessage) (map[string]string, error) {
+func (s *Server) methodGetOption(params []json.RawMessage, extended bool) (map[string]string, error) {
 	if len(params) == 0 {
 		return nil, fmt.Errorf("missing GID")
 	}
@@ -1234,7 +1287,6 @@ func (s *Server) methodGetOption(params []json.RawMessage) (map[string]string, e
 	opts := map[string]string{
 		"dir":                       snap.Dir,
 		"out":                       snap.Out,
-		"category":                  snap.Category,
 		"split":                     strconv.Itoa(snap.Split),
 		"max-connection-per-server": strconv.Itoa(snap.MaxConnPerServer),
 		"min-split-size":            strconv.FormatInt(snap.MinSplitSize, 10),
@@ -1254,13 +1306,22 @@ func (s *Server) methodGetOption(params []json.RawMessage) (map[string]string, e
 	if snap.SeedTime != nil {
 		opts["seed-time"] = strconv.FormatFloat(snap.SeedTime.Minutes(), 'f', -1, 64)
 	}
-	if snap.BTSequential != nil {
-		opts["bt-sequential"] = strconv.FormatBool(*snap.BTSequential)
+	if extended {
+		opts["category"] = snap.Category
+		if snap.PackageID != "" {
+			opts["package-id"] = snap.PackageID
+		}
+		if snap.PackageName != "" {
+			opts["package-name"] = snap.PackageName
+		}
+		if snap.BTSequential != nil {
+			opts["bt-sequential"] = strconv.FormatBool(*snap.BTSequential)
+		}
 	}
 	return opts, nil
 }
 
-func (s *Server) methodChangeOption(params []json.RawMessage) (string, error) {
+func (s *Server) methodChangeOption(params []json.RawMessage, extended bool) (string, error) {
 	if len(params) < 2 {
 		return "", fmt.Errorf("missing GID or options")
 	}
@@ -1285,8 +1346,16 @@ func (s *Server) methodChangeOption(params []json.RawMessage) (string, error) {
 		if v, ok := opts["lowest-speed-limit"]; ok {
 			req.LowestSpeedLimit, _ = compat.ParseSize(v)
 		}
-		if v, ok := opts["category"]; ok {
-			req.Category = strings.TrimSpace(v)
+		if extended {
+			if v, ok := opts["category"]; ok {
+				req.Category = strings.TrimSpace(v)
+			}
+			if v, ok := opts["package-id"]; ok {
+				req.PackageID = strings.TrimSpace(v)
+			}
+			if v, ok := opts["package-name"]; ok {
+				req.PackageName = strings.TrimSpace(v)
+			}
 		}
 		if v, ok := opts["split"]; ok {
 			req.Split, _ = strconv.Atoi(v)
@@ -1344,9 +1413,11 @@ func (s *Server) methodChangeOption(params []json.RawMessage) (string, error) {
 		if v, ok := opts["bt-max-peers"]; ok {
 			req.BTMaxPeers, _ = strconv.Atoi(v)
 		}
-		if v, ok := opts["bt-sequential"]; ok {
-			if b, err := strconv.ParseBool(v); err == nil {
-				req.BTSequential = &b
+		if extended {
+			if v, ok := opts["bt-sequential"]; ok {
+				if b, err := strconv.ParseBool(v); err == nil {
+					req.BTSequential = &b
+				}
 			}
 		}
 		if v, ok := opts["bt-prioritize-piece"]; ok {
@@ -1514,9 +1585,9 @@ func (s *Server) methodEditTask(params []json.RawMessage) (string, error) {
 	return "OK", nil
 }
 
-func (s *Server) methodGetGlobalOption() map[string]string {
+func (s *Server) methodGetGlobalOption(extended bool) map[string]string {
 	cfg := s.mgr.Client().ConfigSnapshot()
-	return map[string]string{
+	opts := map[string]string{
 		"dir":                        cfg.Dir,
 		"max-concurrent-downloads":   strconv.Itoa(cfg.MaxConcurrent),
 		"max-connection-per-server":  strconv.Itoa(cfg.MaxConnPerServer),
@@ -1536,7 +1607,6 @@ func (s *Server) methodGetGlobalOption() map[string]string {
 		"enable-dht":                 strconv.FormatBool(cfg.EnableDHT),
 		"enable-peer-exchange":       strconv.FormatBool(cfg.EnablePEX),
 		"bt-enable-lpd":              strconv.FormatBool(cfg.EnableLPD),
-		"bt-sequential":                   strconv.FormatBool(cfg.BTSequential),
 		"bt-tracker":                      strings.Join(cfg.BTTracker, ","),
 		"bt-exclude-tracker":              strings.Join(cfg.BTExcludeTracker, ","),
 		"bt-prioritize-piece":             cfg.BTPrioritizePiece,
@@ -1576,6 +1646,10 @@ func (s *Server) methodGetGlobalOption() map[string]string {
 		"on-download-stop":                cfg.HookOnStop,
 		"on-bt-download-complete":         cfg.HookOnBTComplete,
 	}
+	if extended {
+		opts["bt-sequential"] = strconv.FormatBool(cfg.BTSequential)
+	}
+	return opts
 }
 
 func (s *Server) methodRetryTask(params []json.RawMessage) (string, error) {

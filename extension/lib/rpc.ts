@@ -86,19 +86,19 @@ export async function rpcCall<T>(
 
 export const gdlRpc = {
   getVersion: (p: ServerProfile, timeoutMs = 1500) =>
-    rpcCall<Aria2Version>(p, "aria2.getVersion", [], timeoutMs),
+    rpcCall<Aria2Version>(p, "gdl.getVersion", [], timeoutMs),
 
   getGlobalStat: (p: ServerProfile) =>
-    rpcCall<Aria2GlobalStat>(p, "aria2.getGlobalStat", []),
+    rpcCall<Aria2GlobalStat>(p, "gdl.getGlobalStat", []),
 
   tellActive: (p: ServerProfile) =>
-    rpcCall<Aria2TaskStatus[]>(p, "aria2.tellActive", []),
+    rpcCall<Aria2TaskStatus[]>(p, "gdl.tellActive", []),
 
   tellWaiting: (p: ServerProfile, offset = 0, num = 50) =>
-    rpcCall<Aria2TaskStatus[]>(p, "aria2.tellWaiting", [offset, num]),
+    rpcCall<Aria2TaskStatus[]>(p, "gdl.tellWaiting", [offset, num]),
 
   tellStopped: (p: ServerProfile, offset = 0, num = 50) =>
-    rpcCall<Aria2TaskStatus[]>(p, "aria2.tellStopped", [offset, num]),
+    rpcCall<Aria2TaskStatus[]>(p, "gdl.tellStopped", [offset, num]),
 
   listCategories: (p: ServerProfile) =>
     rpcCall<GdlCategory[]>(p, "gdl.listCategories", []),
@@ -107,29 +107,29 @@ export const gdlRpc = {
     p: ServerProfile,
     uris: string[],
     options: Record<string, string | string[]> = {},
-  ) => rpcCall<string>(p, "aria2.addUri", [uris, options]),
+  ) => rpcCall<string>(p, "gdl.addUri", [uris, options]),
 
   pause: (p: ServerProfile, gid: string) =>
-    rpcCall<string>(p, "aria2.pause", [gid]),
+    rpcCall<string>(p, "gdl.pause", [gid]),
 
   unpause: (p: ServerProfile, gid: string) =>
-    rpcCall<string>(p, "aria2.unpause", [gid]),
+    rpcCall<string>(p, "gdl.unpause", [gid]),
 
   remove: (p: ServerProfile, gid: string) =>
-    rpcCall<string>(p, "aria2.forceRemove", [gid]),
+    rpcCall<string>(p, "gdl.forceRemove", [gid]),
 
   removeResult: (p: ServerProfile, gid: string) =>
-    rpcCall<string>(p, "aria2.removeDownloadResult", [gid]),
+    rpcCall<string>(p, "gdl.removeDownloadResult", [gid]),
 
   retryTask: (p: ServerProfile, gid: string) =>
     rpcCall<string>(p, "gdl.retryTask", [gid]),
 
-  pauseAll: (p: ServerProfile) => rpcCall<string>(p, "aria2.pauseAll", []),
+  pauseAll: (p: ServerProfile) => rpcCall<string>(p, "gdl.pauseAll", []),
 
-  unpauseAll: (p: ServerProfile) => rpcCall<string>(p, "aria2.unpauseAll", []),
+  unpauseAll: (p: ServerProfile) => rpcCall<string>(p, "gdl.unpauseAll", []),
 
   purgeDownloadResult: (p: ServerProfile) =>
-    rpcCall<string>(p, "aria2.purgeDownloadResult", []),
+    rpcCall<string>(p, "gdl.purgeDownloadResult", []),
 
   getMediaStatus: (p: ServerProfile, timeoutMs = 2500) =>
     rpcCall<MediaStatus>(p, "gdl.getMediaStatus", [], timeoutMs),
