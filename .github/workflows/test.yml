@@ -39,3 +39,19 @@ jobs:
         run: |
           bunx tsc --noEmit
           bun run build
+
+  extension:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - name: Install extension dependencies
+        working-directory: extension
+        run: bun install --frozen-lockfile
+      - name: Typecheck, test & build extension (Chromium + Firefox)
+        working-directory: extension
+        run: |
+          bun run typecheck
+          bun test
+          bun run build:all

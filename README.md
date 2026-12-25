@@ -13,6 +13,7 @@ Fast, lightweight download engine, Go library (`github.com/divyam234/gdl`), and 
 - **Embedded Web UI & JSON-RPC 2.0**: Single static binary serving a real-time dashboard (live throughput sparklines, work-stealing segment heatmaps, torrent peer/tracker/piece-map/file-selection views, adaptive mirror diagnostics, categories, parameter editing, 4 dark/light themes, collapsible sidebar, and mobile overlay navigation).
 - **SQLite persistence (opt-out)**: Daemon state, queue history, settings, and download categories persist in SQLite by default (`-tags sqlite`), with `--no-persist` / `--in-memory` to run purely in memory and zero SQLite dependency for Go library consumers.
 - **Drop-in `aria2c` compatibility**: Supports `aria2c` CLI flags (including BitTorrent flags, `--select-file`, `--seed-ratio`, `--seed-time`, `--bt-max-peers`, `--listen-port`, `--enable-dht`), `aria2.conf`, `-i` batch files, `-P` parameterized URIs, `.gdl` / `.aria2` resume control files, lifecycle hooks, exit codes, and JSON-RPC 2.0 (`aria2.addTorrent`, `aria2.getPeers`, etc.) over HTTP & WebSocket.
+- **Cross-browser MV3 extension (Chromium & Firefox)**: Fail-open download interception, full cookie/CHIPS/`Authorization` header forwarding, native `gdl` category routing, batch link grabber, multi-server profiles, and a live queue popup pre-configured for `127.0.0.1:6800`.
 
 ## Web UI Showcase
 
@@ -52,6 +53,8 @@ Head-to-head against `aria2c 1.37.0` (`--seed-time=0 --file-allocation=falloc`, 
 ```bash
 make build-ui   # Build the embedded React Web UI
 make build      # Build static bin/gdl with SQLite persistence
+make build-ext  # Build Chromium + Firefox MV3 browser extensions
+make zip-ext    # Package extension .zip archives into extension/.output/
 ```
 
 ### CLI
@@ -83,6 +86,19 @@ make build      # Build static bin/gdl with SQLite persistence
 # Run strictly in-memory without touching SQLite
 ./bin/gdl --enable-rpc --no-persist --rpc-listen-port=6800
 ```
+
+### Browser Extension (Chromium & Firefox)
+
+Pre-built extension bundles (`gdl-extension-*-chrome.zip` and `gdl-extension-*-firefox.zip`) are attached to every GitHub Release, or you can build them locally with `make build-ext`.
+
+1. **Start the `gdl` RPC daemon** (the extension connects to `http://127.0.0.1:6800/jsonrpc` automatically):
+   ```bash
+   ./bin/gdl --enable-rpc --rpc-listen-port=6800
+   ```
+2. **Load the extension**:
+   - **Chromium (Chrome, Brave, Edge, Vivaldi, Opera)**: Unzip `gdl-extension-*-chrome.zip` (or use `extension/.output/chrome-mv3`), open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the folder.
+   - **Firefox**: Unzip `gdl-extension-*-firefox.zip` (or use `extension/.output/firefox-mv3`), open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on…**, and select `manifest.json`.
+3. **Optional settings**: Click the extension icon → gear button to configure `--rpc-secret`, Basic Auth, remote NAS/seedbox profiles, capture mode (**Instant** vs. **Prompt**), minimum file size threshold, or domain/extension filters. On Chromium, enable **Allow in Incognito** in `chrome://extensions` if you want private-window cookies forwarded.
 
 ## Go Library
 

@@ -30,6 +30,12 @@ jobs:
           bun install --frozen-lockfile
           bun run build
 
+      - name: Build browser extensions (Chromium & Firefox)
+        run: |
+          cd extension
+          bun install --frozen-lockfile
+          bun run zip:all
+
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v7
         with:

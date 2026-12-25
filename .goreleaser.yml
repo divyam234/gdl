@@ -53,3 +53,8 @@ changelog:
   filters:
     exclude:
       - '^README.md'
+
+release:
+  extra_files:
+    - glob: ./extension/.output/gdl-extension-*-chrome.zip
+    - glob: ./extension/.output/gdl-extension-*-firefox.zip
