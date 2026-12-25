@@ -166,7 +166,7 @@ test("full end-to-end download lifecycle across all 6 screens", async ({
   await expect(page.getByText("Go Runtime")).toBeVisible();
   await expect(page.getByText("Live Engine Events")).toBeVisible();
 
-  // 5. Navigate to Settings (Screen 6) — test routed categories, deep-link reload, live global option apply, and aria2.conf export
+  // 5. Navigate to Settings (Screen 6) — test routed categories, deep-link reload, live global option apply, and gdl.conf export
   await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: "Settings" }).click();
   await expect(page).toHaveURL(/\/settings\/appearance$/);
 
@@ -186,7 +186,7 @@ test("full end-to-end download lifecycle across all 6 screens", async ({
     await expect(page.getByRole("heading", { name: new RegExp(cat.split("&")[0]!.trim(), "i") })).toBeVisible();
   }
 
-  // Update -x to 24 in Engine & Conns, verify deep-link reload, and verify persistence + aria2.conf export
+  // Update -x to 24 in Engine & Conns, verify deep-link reload, and verify persistence + gdl.conf export
   await settingsNav.getByRole("link", { name: "Engine & Conns" }).click();
   await expect(page).toHaveURL(/\/settings\/engine$/);
   await page.reload();
@@ -198,9 +198,9 @@ test("full end-to-end download lifecycle across all 6 screens", async ({
 
   const [download] = await Promise.all([
     page.waitForEvent("download"),
-    page.getByRole("button", { name: "Export aria2.conf" }).click(),
+    page.getByRole("button", { name: "Export gdl.conf" }).click(),
   ]);
-  expect(download.suggestedFilename()).toBe("aria2.conf");
+  expect(download.suggestedFilename()).toBe("gdl.conf");
   const stream = await download.createReadStream();
   let confText = "";
   for await (const chunk of stream) {

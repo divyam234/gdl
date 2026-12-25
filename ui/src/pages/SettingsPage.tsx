@@ -294,7 +294,7 @@ const CATEGORY_FIELDS: Record<
       key: "continue",
       label: "Resume Partial Files (-c)",
       placeholder: "true",
-      hint: "Resume from .gdl / .aria2 control files",
+      hint: "Resume from .gdl control files",
       choices: ["true", "false"],
     },
     {
@@ -340,10 +340,10 @@ export function SettingsPage() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = "aria2.conf";
+      a.download = "gdl.conf";
       a.click();
       URL.revokeObjectURL(url);
-      toast.success("Exported aria2.conf");
+      toast.success("Exported gdl.conf");
     } catch {
       // toast already shown
     }
@@ -364,14 +364,14 @@ export function SettingsPage() {
 
   return (
     <div className="space-y-5">
-      {/* Header with aria2.conf Import/Export */}
+      {/* Header with gdl.conf Import/Export */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-lg font-semibold text-[var(--foreground)]">
             Settings & Profiles
           </h1>
           <p className="text-xs text-[var(--muted)]">
-            Customize themes, categories, engine defaults, lifecycle hooks, and aria2.conf profiles
+            Customize themes, categories, engine defaults, lifecycle hooks, and gdl.conf profiles
           </p>
         </div>
 
@@ -382,7 +382,7 @@ export function SettingsPage() {
             onPress={() => importRef.current?.click()}
           >
             <Upload className="h-3.5 w-3.5" />
-            Import aria2.conf
+            Import gdl.conf
           </Button>
           <input
             ref={importRef}
@@ -401,7 +401,7 @@ export function SettingsPage() {
             onPress={() => void handleExportConf()}
           >
             <Download className="h-3.5 w-3.5" />
-            Export aria2.conf
+            Export gdl.conf
           </Button>
         </div>
       </div>

@@ -613,7 +613,7 @@ export function AddDownloadModal({ open }: AddDownloadModalProps) {
               >
                 <FileUp className="h-7 w-7 text-[var(--accent)]" />
                 <div className="text-sm font-medium text-[var(--foreground)]">
-                  Drop a .torrent, .metalink, .meta4, or aria2c -i URL list here
+                  Drop a .torrent, .metalink, .meta4, or URL list file here
                 </div>
                 <div className="text-xs text-[var(--muted)]">
                   .torrent files automatically open the interactive file tree before starting
