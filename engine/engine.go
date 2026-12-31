@@ -31,6 +31,8 @@ var ErrNotModified = errors.New("not modified")
 // ErrTorrentUnsupported is returned when a torrent/magnet input is rejected.
 var ErrTorrentUnsupported = errors.New("BitTorrent/magnet downloads are not supported by gdl")
 
+var errRangeIgnored = errors.New("server ignored nonzero byte range")
+
 // Pool of 256 KiB I/O buffers for coalesced pwrite64 calls, minimal syscall/CPU overhead, and low RSS.
 var ioBufPool = sync.Pool{
 	New: func() any {
@@ -60,41 +62,41 @@ type ProgressSnapshot struct {
 
 // JobConfig holds all parameters for executing a single download job.
 type JobConfig struct {
-	URIs            []string
-	Dir             string
-	Out             string
-	Split           int
-	MaxConnPerServ  int
-	MinSplitSize    int64
-	FileAllocation  string // none, trunc, falloc, prealloc
-	Continue        bool
-	AllowOverwrite  bool
-	AutoFileRename  bool
-	RemoveControl   bool
-	CheckIntegrity  bool
-	Checksum        checksum.Spec
-	DryRun          bool
-	RemoteTime      bool
-	ConditionalGet  bool
-	AcceptGzip      bool
-	NoCache         bool
-	ContentDispUTF8 bool
-	URISelector     string // inorder, feedback, adaptive
-	UserAgent       string
-	Referer         string
-	Headers         http.Header
-	HTTPUser        string
-	HTTPPasswd      string
-	MaxTries        int
-	RetryWait       time.Duration
-	Timeout         time.Duration
-	LowestSpeed     int64 // bytes/sec minimum before recycling connection
-	MaxFileNotFound       int
-	NoFileAllocationLimit int64
-	RetryOn400            bool
-	RetryOn403            bool
-	RetryOn406            bool
-	RetryOnUnknown        bool
+	URIs                   []string
+	Dir                    string
+	Out                    string
+	Split                  int
+	MaxConnPerServ         int
+	MinSplitSize           int64
+	FileAllocation         string // none, trunc, falloc, prealloc
+	Continue               bool
+	AllowOverwrite         bool
+	AutoFileRename         bool
+	RemoveControl          bool
+	CheckIntegrity         bool
+	Checksum               checksum.Spec
+	DryRun                 bool
+	RemoteTime             bool
+	ConditionalGet         bool
+	AcceptGzip             bool
+	NoCache                bool
+	ContentDispUTF8        bool
+	URISelector            string // inorder, feedback, adaptive
+	UserAgent              string
+	Referer                string
+	Headers                http.Header
+	HTTPUser               string
+	HTTPPasswd             string
+	MaxTries               int
+	RetryWait              time.Duration
+	Timeout                time.Duration
+	LowestSpeed            int64 // bytes/sec minimum before recycling connection
+	MaxFileNotFound        int
+	NoFileAllocationLimit  int64
+	RetryOn400             bool
+	RetryOn403             bool
+	RetryOn406             bool
+	RetryOnUnknown         bool
 	UseHead                bool
 	AlwaysResume           *bool
 	MaxResumeFailureTries  int
@@ -383,6 +385,15 @@ func Execute(ctx context.Context, cfg JobConfig) (*Result, error) {
 		return nil, err
 	}
 
+	if resumed && probeRangeStart > 0 && resp.StatusCode == http.StatusOK {
+		resp.Body.Close()
+		selector.Release(probeIdx)
+		if cfg.AlwaysResume != nil && *cfg.AlwaysResume {
+			return nil, fmt.Errorf("%w: resume is required", errRangeIgnored)
+		}
+		return restartWithoutRanges(ctx, cfg, outPath)
+	}
+
 	etag := resp.Header.Get("ETag")
 	lastMod := resp.Header.Get("Last-Modified")
 
@@ -467,7 +478,7 @@ func Execute(ctx context.Context, cfg JobConfig) (*Result, error) {
 			openFlags = os.O_CREATE | os.O_WRONLY
 			writeOffset = probeRangeStart
 		} else {
-			if resumed && cfg.AlwaysResume != nil && !*cfg.AlwaysResume && cfg.MaxResumeFailureTries > 0 {
+			if resumed && cfg.AlwaysResume != nil && *cfg.AlwaysResume {
 				return nil, fmt.Errorf("server does not support resume for %s", probeURI)
 			}
 			openFlags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
@@ -765,6 +776,12 @@ func runSegmentedWorkers(
 ) (*Result, error) {
 	jobCtx, cancelJob := context.WithCancel(ctx)
 	defer cancelJob()
+	if initialResp != nil {
+		// The initial probe used the parent's context. Close its body on worker
+		// cancellation too, so a stalled probe cannot block fallback forever.
+		stopClose := context.AfterFunc(jobCtx, func() { initialResp.Body.Close() })
+		defer stopClose()
+	}
 
 	var downloaded atomic.Int64
 	var firstErr error
@@ -783,7 +800,9 @@ func runSegmentedWorkers(
 
 	// Periodic checkpointing every 3s for long downloads (zero overhead for fast <3s downloads).
 	stopCheckpoint := make(chan struct{})
+	checkpointDone := make(chan struct{})
 	go func() {
+		defer close(checkpointDone)
 		saveInterval := 3 * time.Second
 		if cfg.AutoSaveInterval > 0 {
 			saveInterval = cfg.AutoSaveInterval
@@ -859,6 +878,17 @@ func runSegmentedWorkers(
 
 	wg.Wait()
 	close(stopCheckpoint)
+	<-checkpointDone
+	stopProgress()
+
+	if ctx.Err() == nil && errors.Is(firstErr, errRangeIgnored) && !(resumed && cfg.AlwaysResume != nil && *cfg.AlwaysResume) {
+		// All segment writers, checkpoint saves, and progress callbacks must be
+		// stopped before discarding their state and opening the same path again.
+		if err := f.Close(); err != nil {
+			return nil, err
+		}
+		return restartWithoutRanges(ctx, cfg, outPath)
+	}
 
 	if firstErr != nil || ctx.Err() != nil || !sched.Done() {
 		// Save checkpoint for seamless resume.
@@ -983,6 +1013,22 @@ func fetchSegmentWithRetries(
 			continue
 		}
 
+		if resp.StatusCode == http.StatusOK && start > 0 {
+			// A full-file body cannot be written at a segment's offset. Some
+			// origins temporarily ignore Range while preparing/caching a file.
+			resp.Body.Close()
+			selector.Release(mirrorIdx)
+			lastErr = fmt.Errorf("%w: HTTP 200 for %s (requested bytes %d-%d)", errRangeIgnored, uri, start, end-1)
+			attempt++
+			if attempt >= cfg.MaxTries {
+				return lastErr
+			}
+			if err := sleepRetry(ctx, cfg.RetryWait, attempt-1); err != nil {
+				return err
+			}
+			continue
+		}
+
 		if resp.StatusCode != http.StatusPartialContent && !(resp.StatusCode == http.StatusOK && start == 0) {
 			resp.Body.Close()
 			lastErr = &HTTPStatusError{StatusCode: resp.StatusCode, URI: uri}
@@ -1031,6 +1077,40 @@ func fetchSegmentWithRetries(
 		}
 	}
 	return lastErr
+}
+
+// Reuse the single-stream engine once, with resume and caller-supplied range
+// headers disabled. Split=1 and Continue=false prevent recursive fallback.
+func restartWithoutRanges(ctx context.Context, cfg JobConfig, outPath string) (*Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := os.Truncate(outPath, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if err := state.RemoveAll(outPath); err != nil {
+		return nil, err
+	}
+	cfg.Dir = filepath.Dir(outPath)
+	cfg.Out = filepath.Base(outPath)
+	cfg.Split = 1
+	cfg.MaxConnPerServ = 1
+	cfg.Continue = false
+	cfg.AllowOverwrite = true
+	cfg.AutoFileRename = false
+	cfg.ConditionalGet = false
+	cfg.UseHead = false
+	headers := make(http.Header, len(cfg.Headers))
+	for key, values := range cfg.Headers {
+		switch {
+		case strings.EqualFold(key, "Range"), strings.EqualFold(key, "If-Range"),
+			strings.EqualFold(key, "If-Modified-Since"), strings.EqualFold(key, "If-None-Match"):
+			continue
+		}
+		headers[key] = values
+	}
+	cfg.Headers = headers
+	return Execute(ctx, cfg)
 }
 
 // streamSegmentFromResp copies bytes from resp.Body into f at seg.Offset(),
@@ -1629,9 +1709,11 @@ func startProgressLoop(
 		tick = 250 * time.Millisecond
 	}
 	done := make(chan struct{})
+	exited := make(chan struct{})
 	var once sync.Once
 
 	go func() {
+		defer close(exited)
 		ticker := time.NewTicker(tick)
 		defer ticker.Stop()
 		var lastBytes int64
@@ -1686,5 +1768,6 @@ func startProgressLoop(
 
 	return func() {
 		once.Do(func() { close(done) })
+		<-exited
 	}
 }
